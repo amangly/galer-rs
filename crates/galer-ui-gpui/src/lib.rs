@@ -108,6 +108,16 @@ pub struct DragPanState {
     pub velocity_bars_per_sec: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ChatScrollFingerprint {
+    thread_id: String,
+    in_chat_view: bool,
+    entries_len: usize,
+    tools_len: usize,
+    is_working: bool,
+    has_approval: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PanInertiaState {
     cell_idx: usize,
@@ -220,6 +230,11 @@ pub struct GalerWorkstationView {
     pub quant_attachment: Option<String>,
     pub acp_handshake_status: String,
     pub focus_handle: Option<gpui::FocusHandle>,
+    pub chat_scroll: gpui::ScrollHandle,
+    chat_autoscroll_frames: u8,
+    chat_pinned_bottom: bool,
+    chat_last_max_scroll_y: f32,
+    chat_scroll_fp: ChatScrollFingerprint,
     pub show_settings_modal: bool,
     pub show_palette_modal: bool,
     pub show_tray_popover: bool,
@@ -391,6 +406,11 @@ impl GalerWorkstationView {
             quant_attachment: None,
             acp_handshake_status: "Ready (ACP v1 · zero auth)".to_owned(),
             focus_handle: None,
+            chat_scroll: gpui::ScrollHandle::new(),
+            chat_autoscroll_frames: 4,
+            chat_pinned_bottom: true,
+            chat_last_max_scroll_y: 0.0,
+            chat_scroll_fp: ChatScrollFingerprint::default(),
             show_settings_modal: false,
             show_palette_modal: false,
             show_tray_popover: false,
@@ -675,6 +695,63 @@ impl GalerWorkstationView {
                     } else if this.working_started_at.is_some() {
                         this.working_started_at = None;
                         dirty = true;
+                    }
+
+                    // 0b. Universal sticky-bottom AI chat auto-scroll:
+                    // - Follows every prompt, response, shimmer, approval card, quiz card, snapshot,
+                    //   swarm spawn, or thread switch smoothly to the bottom.
+                    // - Respects manual upward scrolling so users can freely read earlier turns,
+                    //   and re-pins automatically when scrolled back near bottom or on new messages.
+                    {
+                        let active_fp = {
+                            let active_t = this.orchestrator.active_thread();
+                            ChatScrollFingerprint {
+                                thread_id: this.orchestrator.active_thread_id.clone(),
+                                in_chat_view: this.quant_panel_view == QuantPanelView::Chat
+                                    && this.engine.workspace.quant_chat_open,
+                                entries_len: active_t.map_or(0, |t| t.entries.len()),
+                                tools_len: active_t.map_or(0, |t| {
+                                    t.entries.iter().map(|e| e.tool_calls.len()).sum()
+                                }),
+                                is_working: active_t
+                                    .is_some_and(|t| t.status == galer_acp::ThreadStatus::Working),
+                                has_approval: active_t
+                                    .is_some_and(|t| t.pending_approval.is_some()),
+                            }
+                        };
+                        let max_y = f32::from(this.chat_scroll.max_offset().y).max(0.0);
+                        let off_y = f32::from(this.chat_scroll.offset().y);
+                        let near_bottom = max_y <= 1.0 || (max_y + off_y).abs() <= 36.0;
+                        if this.chat_autoscroll_frames == 0 && active_fp.in_chat_view {
+                            this.chat_pinned_bottom = near_bottom;
+                        }
+                        if active_fp != this.chat_scroll_fp {
+                            let switched_view_or_thread = active_fp.thread_id
+                                != this.chat_scroll_fp.thread_id
+                                || (active_fp.in_chat_view && !this.chat_scroll_fp.in_chat_view);
+                            let grew = active_fp.entries_len > this.chat_scroll_fp.entries_len
+                                || active_fp.tools_len > this.chat_scroll_fp.tools_len
+                                || (active_fp.is_working && !this.chat_scroll_fp.is_working)
+                                || (active_fp.has_approval && !this.chat_scroll_fp.has_approval);
+                            this.chat_scroll_fp = active_fp;
+                            if switched_view_or_thread || (grew && this.chat_pinned_bottom) {
+                                this.chat_pinned_bottom = true;
+                                this.chat_autoscroll_frames = 6;
+                            }
+                        } else if this.chat_pinned_bottom
+                            && active_fp.in_chat_view
+                            && max_y > this.chat_last_max_scroll_y + 1.0
+                        {
+                            this.chat_scroll.scroll_to_bottom();
+                            dirty = true;
+                        }
+                        if this.chat_autoscroll_frames > 0 {
+                            this.chat_scroll.scroll_to_bottom();
+                            this.chat_autoscroll_frames =
+                                this.chat_autoscroll_frames.saturating_sub(1);
+                            dirty = true;
+                        }
+                        this.chat_last_max_scroll_y = max_y;
                     }
 
                     // 1. Backlog-free 60 FPS coalesced WebSocket drain (0ms @bookTicker + 100ms @depth20 +
@@ -1388,22 +1465,24 @@ impl GalerWorkstationView {
         {
             self.selected_workflow_run_id = first_run.run_id.clone();
         }
-        if let Some(ref db_path) = self.db_path
-            && let Ok(storage) = GalerStorage::open(db_path)
-        {
-            let _ = self.engine.persist_to_storage(&storage);
-        }
+        self.chat_pinned_bottom = true;
+        self.chat_autoscroll_frames = 6;
+        self.flush_storage_async(cx);
         match prep {
             AsyncPromptPrep::Immediate(status) => {
                 self.materialize_pending_snapshots();
                 self.status_banner = status;
                 self.persist_orchestrator();
+                self.chat_pinned_bottom = true;
+                self.chat_autoscroll_frames = 6;
                 cx.notify();
             }
             AsyncPromptPrep::Background(job) => {
                 self.working_started_at = Some(std::time::Instant::now());
                 self.shimmer_tick = self.shimmer_tick.wrapping_add(1);
                 self.status_banner = format!("Running {}…", job.provider.label);
+                self.chat_pinned_bottom = true;
+                self.chat_autoscroll_frames = 4;
                 cx.notify();
                 cx.spawn(async move |weak, cx| {
                     let outcome = cx
@@ -1417,12 +1496,11 @@ impl GalerWorkstationView {
                             .finish_async_prompt_with_engine(&mut this.engine, outcome);
                         this.materialize_pending_snapshots();
                         this.status_banner = status;
-                        if let Some(ref db_path) = this.db_path
-                            && let Ok(storage) = GalerStorage::open(db_path)
-                        {
-                            let _ = this.engine.persist_to_storage(&storage);
-                        }
+                        this.flush_storage_async(cx);
                         this.persist_orchestrator();
+                        if this.chat_pinned_bottom {
+                            this.chat_autoscroll_frames = 6;
+                        }
                         if sym_changed && !this.offline_mode {
                             this.restart_ws_stream();
                             this.trigger_live_sync(cx);
@@ -1900,109 +1978,14 @@ impl GalerWorkstationView {
             .flex_shrink_0()
             .w_full()
             .h(px(38.0))
-            .px(px(12.0))
+            .pl(px(12.0))
+            .pr(px(8.0))
             .gap(px(8.0))
             .overflow_hidden()
             .bg(to_gpui_rgba(pal.bg))
             .border_b_1()
             .border_color(to_gpui_rgba(pal.chrome_line))
-            // Sleek macOS / T3-style top-left window controls (Close, Minimize, Maximize)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .pr(px(4.0))
-                    .child(
-                        div()
-                            .id("win-ctrl-close")
-                            .w(px(12.0))
-                            .h(px(12.0))
-                            .rounded(px(99.0))
-                            .bg(to_gpui_rgba(Rgba8::from_hex(0xFF5F57)))
-                            .border_1()
-                            .border_color(to_gpui_rgba(Rgba8::from_hex(0xE0443E)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgba(Rgba8::rgba(0, 0, 0, 0)))
-                            .hover(|s| {
-                                s.bg(to_gpui_rgba(Rgba8::from_hex(0xFF736B)))
-                                    .text_color(to_gpui_rgba(Rgba8::rgba(77, 0, 0, 220)))
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.remove_window();
-                                }),
-                            )
-                            .child("×"),
-                    )
-                    .child(
-                        div()
-                            .id("win-ctrl-min")
-                            .w(px(12.0))
-                            .h(px(12.0))
-                            .rounded(px(99.0))
-                            .bg(to_gpui_rgba(Rgba8::from_hex(0xFEBC2E)))
-                            .border_1()
-                            .border_color(to_gpui_rgba(Rgba8::from_hex(0xD89E24)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgba(Rgba8::rgba(0, 0, 0, 0)))
-                            .hover(|s| {
-                                s.bg(to_gpui_rgba(Rgba8::from_hex(0xFFCA4B)))
-                                    .text_color(to_gpui_rgba(Rgba8::rgba(92, 58, 0, 220)))
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                }),
-                            )
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .id("win-ctrl-max")
-                            .w(px(12.0))
-                            .h(px(12.0))
-                            .rounded(px(99.0))
-                            .bg(to_gpui_rgba(Rgba8::from_hex(0x28C840)))
-                            .border_1()
-                            .border_color(to_gpui_rgba(Rgba8::from_hex(0x1AAB29)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(to_gpui_rgba(Rgba8::rgba(0, 0, 0, 0)))
-                            .hover(|s| {
-                                s.bg(to_gpui_rgba(Rgba8::from_hex(0x36D94E)))
-                                    .text_color(to_gpui_rgba(Rgba8::rgba(0, 77, 16, 220)))
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                }),
-                            )
-                            .child("+"),
-                    ),
-            )
-            .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
-            // Crisp pure-Rust vector brand mark `/` GALER wordmark (draggable title region)
+            // Crisp pure-Rust vector brand mark + GALER wordmark (draggable title region)
             .child(
                 div()
                     .id("hdr-brand-drag")
@@ -2340,6 +2323,89 @@ impl GalerWorkstationView {
                     this.open_popover(PopoverKind::ConnectAgentModal, None, cx);
                 }))
                 .child(format!("ACP · {ready_agents} Ready")),
+        )
+        .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
+        // Native top-right window controls (Minimize, Maximize, Close)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .id("win-ctrl-min")
+                        .w(px(28.0))
+                        .h(px(26.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .hover(move |s| {
+                            s.bg(to_gpui_rgba(pal.surface_elev))
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.minimize_window();
+                            }),
+                        )
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-max")
+                        .w(px(28.0))
+                        .h(px(26.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .hover(move |s| {
+                            s.bg(to_gpui_rgba(pal.surface_elev))
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.zoom_window();
+                            }),
+                        )
+                        .child("□"),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-close")
+                        .w(px(28.0))
+                        .h(px(26.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.0))
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .hover(|s| {
+                            s.bg(to_gpui_rgba(Rgba8::from_hex(0xE5484D)))
+                                .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.remove_window();
+                            }),
+                        )
+                        .child("×"),
+                ),
         )
     }
 

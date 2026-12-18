@@ -1771,6 +1771,7 @@ impl GalerWorkstationView {
 
         let mut feed = div()
             .id("quant-chat-transcript")
+            .track_scroll(&self.chat_scroll)
             .flex()
             .flex_col()
             .flex_1()

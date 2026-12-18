@@ -5,12 +5,28 @@
 <h1 align="center">GALER</h1>
 
 <p align="center">
-  Local-first Rust charting workstation, multi-venue orderbook aggregator, and agentic execution router built on GPUI.
+  <strong>Global Agentic Liquidity &amp; Execution Router</strong><br />
+  Local-first Rust charting workstation, multi-venue orderbook aggregator, and AI trading desk built on GPUI.
 </p>
 
 <p align="center">
-  <img src="assets/agent-decision.png" alt="GALER AI agent analyzing BTCUSDT 15m trend, drawing resistance, support, trendline, demand order block, and a 2.5R long setup next to the live order book" width="960" />
+  <img src="assets/galer-hero.png" alt="GALER workstation showing live WebSocket charting, synced 2.5R AI chart markup, AI BUY recommendation card, and multi-venue order book" width="960" />
 </p>
+
+<table>
+  <tr>
+    <td align="center" width="42%">
+      <img src="assets/ai-recommendation.png" alt="AI Decision card recommending BUY BTCUSDT with AI Pick badge, entry, stop loss, take profit, and A-D actions" height="420" />
+      <br />
+      <sub><strong>AI recommendation &amp; confirmation</strong><br />One directional call (BUY, SELL, or WAIT) with entry, stop loss, 2.5R target, and A-D actions.</sub>
+    </td>
+    <td align="center" width="58%">
+      <img src="assets/ai-providers.png" alt="Local BYOS model picker supporting Antigravity, Claude Code, Codex, and OpenCode with effort and permission controls" height="420" />
+      <br />
+      <sub><strong>Local BYOS agents</strong><br />Uses your installed Antigravity, Claude Code, Codex, and OpenCode CLIs over ACP with no separate login.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Install on Windows
 
@@ -36,36 +52,10 @@ Uninstall at any time:
 
 Download `GALER-0.1.0-windows-x64-portable.zip` from the [latest release](https://github.com/amangly/galer-rs/releases/latest), unzip it anywhere, and launch `galer-desktop.exe`.
 
-## What the AI agent does
-
-Ask a plain question such as `analyze what next move trends for 15mins` or `where should i buy or sell` and the desk handles the full loop locally:
-
-- Switches the chart timeframe, clears stale drawings, and plots support, resistance, pivot trendlines, order blocks, and a 2.5R setup box matched to the verdict.
-- Computes regime, ATR stop distance, risk-gated position size, VaR/CVaR, and multi-venue NBBO across Binance, OKX, Bybit, and Kraken.
-- Commits to one directional call (`BUY`, `SELL`, or `WAIT`) with exact entry, stop loss, take profit, and an `A-D` confirmation card before paper execution (`ExecutionMode::Paper` by default).
-- Connects to your existing local coding agent CLIs (Antigravity, Claude Code, Codex, OpenCode) over ACP with no separate login or hosted backend.
-
-## Screenshots
-
-### Live agent thinking and tool calls
-
-<img src="assets/agent-thinking.png" alt="GALER AI agent showing live working timer, thinking state, tooling preparation, and streaming provider call" width="960" />
-
-### 4-specialist swarm (`/swarm`)
-
-<img src="assets/agent-swarm.png" alt="GALER 4-specialist TradingAgents swarm with Bull vs Bear debate, risk sizing, and marked levels" width="960" />
-
-### Local BYOS model and permission picker
-
-<img src="assets/agent-providers.png" alt="GALER model picker showing Antigravity, Claude, Codex, and OpenCode providers with per-model effort levels and permission modes" width="960" />
-
-### Real-time 60 FPS WebSockets and multi-venue order book
-
-<img src="assets/galer-preview.png" alt="GALER real-time WebSocket feed with live latency, message rate, candlesticks, and consolidated order book" width="960" />
-
 ## What it includes
 
 - Live GPUI charting with 12 price styles, multi-pane layouts, 26 drawing tools, and bar replay, driven by Binance WebSockets (`@bookTicker`, `@aggTrade`, `@kline`, `@depth20@100ms`) at 60 FPS alongside multi-venue L2 depth from Binance, OKX, Bybit, and Kraken.
+- Local AI trading desk that analyzes live bars and orderbook liquidity, plots resistance, support, trendlines, order blocks, and synced 2.5R setups onto the chart, and outputs one decisive `BUY`, `SELL`, or `WAIT` recommendation with confirmation before execution.
 - Paper smart order router (`ExecutionMode::Paper` by default) with pre-trade notional, slippage, and latency checks, local `redb` persistence, and a Pine Script v6 backtester.
 - 20 pure-Rust crates with `#![forbid(unsafe_code)]`, native Windows GUI startup with no background console windows, and no Electron or browser runtime.
 
