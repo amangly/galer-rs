@@ -793,6 +793,16 @@ pub struct AcpStdioClient {
     pub auth_methods: Vec<String>,
 }
 
+#[cfg(windows)]
+fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn apply_no_window(_cmd: &mut Command) {}
+
 impl AcpStdioClient {
     pub fn spawn(program: &str, args: &[&str], cwd: &str) -> GalerResult<Self> {
         let mcp_servers: Vec<Value> = discover_galer_mcp_server().into_iter().collect();
@@ -805,11 +815,13 @@ impl AcpStdioClient {
         cwd: &str,
         mcp_servers: &[Value],
     ) -> GalerResult<Self> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| GalerError::Network(format!("spawn ACP agent '{program}' failed: {e}")))?;
 
@@ -876,11 +888,13 @@ impl AcpStdioClient {
     /// Performs a lightweight ACP v1 `initialize`-only probe against an external ACP stdio binary
     /// to verify liveness, protocol version, and declared `authMethods` without opening a full session.
     pub fn probe_initialize(program: &str, args: &[&str]) -> GalerResult<AcpHandshakeInfo> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| GalerError::Network(format!("spawn ACP agent '{program}' failed: {e}")))?;
 

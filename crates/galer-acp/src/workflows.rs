@@ -1981,6 +1981,16 @@ fn parse_launch_args(raw: &str) -> Vec<String> {
     out
 }
 
+#[cfg(windows)]
+fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn apply_no_window(_cmd: &mut Command) {}
+
 fn run_cli_with_timeout_env(
     bin: &str,
     args: &[String],
@@ -1993,6 +2003,7 @@ fn run_cli_with_timeout_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
     for ev in env_vars {
         let k = ev.key.trim();
         if !k.is_empty() {
@@ -2942,12 +2953,13 @@ pub fn launch_provider_signin(provider: &ProviderInstance) -> Result<String, Str
     }
     if cfg!(windows) {
         let title = format!("GALER Sign In — {}", provider.label);
-        Command::new("cmd")
-            .args(["/C", "start", &title, "cmd", "/K", login_cmd])
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", &title, "cmd", "/K", login_cmd])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("Failed to launch '{login_cmd}': {e}"))?;
         Ok(format!(
             "Opened `{login_cmd}` — complete browser sign-in, then click Probe / Refresh Auth."
