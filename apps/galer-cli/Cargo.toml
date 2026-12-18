@@ -1,0 +1,17 @@
+[package]
+name = "galer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-engine.workspace = true
+galer-acp.workspace = true
+galer-storage.workspace = true
+galer-render-cpu.workspace = true
+galer-render-wgpu.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

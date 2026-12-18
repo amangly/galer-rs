@@ -1,0 +1,24 @@
+[package]
+name = "galer-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-series.workspace = true
+galer-liquidity.workspace = true
+galer-router.workspace = true
+galer-indicators.workspace = true
+galer-data.workspace = true
+galer-storage.workspace = true
+galer-engine.workspace = true
+galer-acp.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

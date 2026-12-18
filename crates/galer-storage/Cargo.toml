@@ -1,0 +1,18 @@
+[package]
+name = "galer-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-workspace.workspace = true
+galer-drawings.workspace = true
+galer-alerts.workspace = true
+galer-router.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "galer-ui-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-theme.workspace = true
+galer-series.workspace = true
+galer-liquidity.workspace = true
+galer-router.workspace = true
+galer-workspace.workspace = true
+galer-drawings.workspace = true
+galer-indicators.workspace = true
+galer-backtest.workspace = true
+galer-alerts.workspace = true
+galer-data.workspace = true
+galer-storage.workspace = true
+galer-engine.workspace = true
+galer-acp.workspace = true
+galer-render-cpu.workspace = true
+gpui.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

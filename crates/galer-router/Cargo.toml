@@ -1,0 +1,13 @@
+[package]
+name = "galer-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-liquidity.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

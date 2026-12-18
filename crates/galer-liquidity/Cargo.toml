@@ -1,0 +1,12 @@
+[package]
+name = "galer-liquidity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

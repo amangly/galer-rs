@@ -1,0 +1,470 @@
+# Machine-checked parity catalog for galer-rs (verified by `cargo xtask parity`).
+# Every implemented command MUST exist in `galer-engine::commands::all_commands()`.
+
+# --- Chart Navigation & View ---
+[[commands]]
+id = "chart:setSymbol"
+category = "chart"
+label = "Change active chart symbol"
+status = "implemented"
+shortcut = "Mod+K"
+
+[[commands]]
+id = "chart:setTimeframe"
+category = "chart"
+label = "Change active chart timeframe"
+status = "implemented"
+
+[[commands]]
+id = "chart:goTo"
+category = "chart"
+label = "Jump chart viewport to timestamp range"
+status = "implemented"
+shortcut = "Alt+G"
+
+[[commands]]
+id = "chart:zoom"
+category = "chart"
+label = "Zoom chart visible bar window in or out"
+status = "implemented"
+shortcut = "Mod+="
+
+[[commands]]
+id = "chart:pan"
+category = "chart"
+label = "Pan chart viewport left or right by bar delta"
+status = "implemented"
+
+[[commands]]
+id = "chart:setLayout"
+category = "chart"
+label = "Change multi-chart grid layout (1..16 cells)"
+status = "implemented"
+
+[[commands]]
+id = "chart:setPriceStyle"
+category = "chart"
+label = "Switch price representation (candles, hollow, bars, line, area, heikin-ashi)"
+status = "implemented"
+
+[[commands]]
+id = "chart:priceStyles"
+category = "chart"
+label = "List available price styles and current style"
+status = "implemented"
+
+[[commands]]
+id = "chart:snapshot"
+category = "chart"
+label = "Describe or trigger deterministic chart snapshot"
+status = "implemented"
+shortcut = "Mod+Shift+S"
+
+[[commands]]
+id = "chart:undo"
+category = "chart"
+label = "Undo last workspace or drawing command"
+status = "implemented"
+shortcut = "Mod+Z"
+
+[[commands]]
+id = "chart:redo"
+category = "chart"
+label = "Redo last undone command"
+status = "implemented"
+shortcut = "Mod+Shift+Z"
+
+[[commands]]
+id = "chart:actions"
+category = "chart"
+label = "List all registered command palette actions"
+status = "implemented"
+shortcut = "Mod+Shift+P"
+
+[[commands]]
+id = "chart:shortcuts"
+category = "chart"
+label = "List all registered keyboard shortcut bindings"
+status = "implemented"
+
+[[commands]]
+id = "chart:openSettings"
+category = "chart"
+label = "Open chart or application settings section"
+status = "implemented"
+shortcut = "Mod+,"
+
+[[commands]]
+id = "chart:addLibraryIndicator"
+category = "indicators"
+label = "Attach a built-in or library indicator to the active cell"
+status = "implemented"
+shortcut = "/"
+
+[[commands]]
+id = "chart:removeIndicator"
+category = "indicators"
+label = "Remove an attached indicator from the active cell"
+status = "implemented"
+
+# --- Drawing Tools ---
+[[commands]]
+id = "chart:drawingTools"
+category = "drawings"
+label = "List drawing tools and current arming state"
+status = "implemented"
+
+[[commands]]
+id = "chart:setTool"
+category = "drawings"
+label = "Arm or disarm a drawing tool"
+status = "implemented"
+
+[[commands]]
+id = "chart:setFavorite"
+category = "drawings"
+label = "Toggle a drawing tool in the favorites bar"
+status = "implemented"
+
+[[commands]]
+id = "chart:setFavoritesBar"
+category = "drawings"
+label = "Show or hide the drawing favorites toolbar"
+status = "implemented"
+
+[[commands]]
+id = "chart:setSnap"
+category = "drawings"
+label = "Set OHLC magnet snap mode (off, weak, strong)"
+status = "implemented"
+
+[[commands]]
+id = "chart:setStay"
+category = "drawings"
+label = "Toggle stay-in-drawing mode"
+status = "implemented"
+
+[[commands]]
+id = "chart:setMode"
+category = "drawings"
+label = "Toggle measure or eraser drawing mode"
+status = "implemented"
+
+[[commands]]
+id = "chart:addDrawing"
+category = "drawings"
+label = "Place a drawing object onto the active instrument"
+status = "implemented"
+
+[[commands]]
+id = "chart:removeDrawing"
+category = "drawings"
+label = "Delete a drawing object by ID"
+status = "implemented"
+
+# --- Workspace, Tabs, Theme & Shell ---
+[[commands]]
+id = "workspace:open"
+category = "workspace"
+label = "Open or switch to a workspace tab by ID"
+status = "implemented"
+
+[[commands]]
+id = "workspace:newTab"
+category = "workspace"
+label = "Create a new workspace tab"
+status = "implemented"
+shortcut = "Mod+T"
+
+[[commands]]
+id = "workspace:closeTab"
+category = "workspace"
+label = "Close a workspace tab by ID"
+status = "implemented"
+shortcut = "Mod+W"
+
+[[commands]]
+id = "theme:set"
+category = "theme"
+label = "Switch dark or light UI theme"
+status = "implemented"
+
+[[commands]]
+id = "view:set"
+category = "workspace"
+label = "Switch between chart and agentic chat views"
+status = "implemented"
+
+[[commands]]
+id = "inspector:set"
+category = "workspace"
+label = "Switch or toggle right dock panel (watchlist, alerts, trading, orderbook, journal, pine, objects, data, tables)"
+status = "implemented"
+
+[[commands]]
+id = "quant:toggle"
+category = "quant"
+label = "Show or hide the left collapsible ACP Quant chat column"
+status = "implemented"
+
+[[commands]]
+id = "chart:setRange"
+category = "chart"
+label = "Apply bottom range bar preset (1D, 7D, 1M, 3M, 6M, YTD, 1Y, 5Y, ALL)"
+status = "implemented"
+
+[[commands]]
+id = "orderbook:subtab"
+category = "liquidity"
+label = "Switch Order Book sub-tab (book, dom, trades)"
+status = "implemented"
+
+[[commands]]
+id = "watchlist:filter"
+category = "workspace"
+label = "Filter Watchlist rows (all, gainers, losers)"
+status = "implemented"
+
+[[commands]]
+id = "drawings:toggleRail"
+category = "drawings"
+label = "Collapse or expand the left chart drawing toolbar"
+status = "implemented"
+
+[[commands]]
+id = "bottom:set"
+category = "workspace"
+label = "Switch or toggle bottom drawer tab (backtest, orders, console)"
+status = "implemented"
+
+[[commands]]
+id = "window:open"
+category = "shell"
+label = "Register or open a detached desktop workspace window"
+status = "implemented"
+shortcut = "Mod+N"
+
+[[commands]]
+id = "tabs:dragStart"
+category = "shell"
+label = "Begin dragging a workspace tab"
+status = "implemented"
+
+[[commands]]
+id = "tabs:dragEnd"
+category = "shell"
+label = "Complete or cancel a workspace tab drag"
+status = "implemented"
+
+[[commands]]
+id = "tabs:release"
+category = "shell"
+label = "Detach or transfer a workspace tab to another window"
+status = "implemented"
+
+[[commands]]
+id = "tray:openSymbol"
+category = "shell"
+label = "Open a symbol clicked from the watchlist tray popover"
+status = "implemented"
+
+[[commands]]
+id = "tray:pin"
+category = "shell"
+label = "Pin or unpin a symbol in the watchlist tray"
+status = "implemented"
+
+[[commands]]
+id = "settings:set"
+category = "shell"
+label = "Update desktop preference (openAtLogin, trayEnabled, keepRunning, depthOverlay)"
+status = "implemented"
+
+# --- Quant, Backtesting & Alerts ---
+[[commands]]
+id = "quant:backtest"
+category = "quant"
+label = "Run deterministic strategy backtest on active series"
+status = "implemented"
+
+[[commands]]
+id = "quant:backtestTrades"
+category = "quant"
+label = "Fetch paginated trades from the latest backtest run"
+status = "implemented"
+
+[[commands]]
+id = "quant:saveStrategy"
+category = "quant"
+label = "Persist a named strategy configuration"
+status = "implemented"
+
+[[commands]]
+id = "alerts:create"
+category = "alerts"
+label = "Register a price or crossover alert rule"
+status = "implemented"
+
+[[commands]]
+id = "alerts:evaluate"
+category = "alerts"
+label = "Evaluate active alert rules against latest bars"
+status = "implemented"
+
+# --- GALER Agentic Liquidity & Execution Router ---
+[[commands]]
+id = "liquidity:nbbo"
+category = "liquidity"
+label = "Compute consolidated multi-venue NBBO and spread"
+status = "implemented"
+
+[[commands]]
+id = "liquidity:depth"
+category = "liquidity"
+label = "Inspect aggregated multi-venue orderbook depth"
+status = "implemented"
+
+[[commands]]
+id = "router:plan"
+category = "router"
+label = "Compute risk-checked multi-venue smart order route plan"
+status = "implemented"
+
+[[commands]]
+id = "router:executePaper"
+category = "router"
+label = "Execute a validated route plan against the paper simulator"
+status = "implemented"
+
+[[commands]]
+id = "router:positions"
+category = "router"
+label = "Inspect live paper positions and execution receipts"
+status = "implemented"
+
+[[commands]]
+id = "router:cancelOrder"
+category = "router"
+label = "Cancel a resting pending limit or stop order"
+status = "implemented"
+
+[[commands]]
+id = "router:closePosition"
+category = "router"
+label = "Close an open paper position at market NBBO"
+status = "implemented"
+
+[[commands]]
+id = "trading:open"
+category = "router"
+label = "Open order ticket or positions dock"
+status = "implemented"
+
+# --- Market Simulation & Diagnostics ---
+[[commands]]
+id = "market:tick"
+category = "market"
+label = "Advance live simulated market tick and update L2 venues"
+status = "implemented"
+
+[[commands]]
+id = "market:syncLive"
+category = "market"
+label = "Synchronize or inspect live market feed ingestion status"
+status = "implemented"
+
+[[commands]]
+id = "diagnostics:collect"
+category = "diagnostics"
+label = "Collect runtime diagnostics and workspace telemetry snapshot"
+status = "implemented"
+
+[[commands]]
+id = "chart:addCompare"
+category = "chart"
+label = "Add comparison symbol overlay to active chart cell"
+status = "implemented"
+
+[[commands]]
+id = "chart:removeCompare"
+category = "chart"
+label = "Remove comparison symbol overlay from active cell"
+status = "implemented"
+
+[[commands]]
+id = "chart:setYZoom"
+category = "chart"
+label = "Set manual vertical price-axis scale zoom or reset Auto Scale"
+status = "implemented"
+
+[[commands]]
+id = "chart:toggleIndicatorVisibility"
+category = "indicators"
+label = "Hide or show an attached indicator on the active cell"
+status = "implemented"
+
+[[commands]]
+id = "chart:toggleFavoriteTf"
+category = "chart"
+label = "Pin or unpin a timeframe to the top toolbar"
+status = "implemented"
+
+[[commands]]
+id = "chart:toggleFavoriteIndicator"
+category = "indicators"
+label = "Star or unstar an indicator in Favorite Indicators"
+status = "implemented"
+
+[[commands]]
+id = "chart:saveTemplate"
+category = "indicators"
+label = "Save active cell indicators as a named Indicator Template"
+status = "implemented"
+
+[[commands]]
+id = "chart:applyTemplate"
+category = "indicators"
+label = "Apply a saved Indicator Template to the active chart cell"
+status = "implemented"
+
+[[commands]]
+id = "chart:updateSettings"
+category = "settings"
+label = "Update live Chart Settings (Symbol, Status line, Scales, Canvas, Advanced)"
+status = "implemented"
+
+[[commands]]
+id = "replay:control"
+category = "chart"
+label = "Control interactive Bar Replay (start, play/pause, step, cut, speed, exit)"
+status = "implemented"
+
+[[commands]]
+id = "orderbook:config"
+category = "liquidity"
+label = "Update Order Book venue filter, tick grouping, and display settings"
+status = "implemented"
+
+[[commands]]
+id = "watchlist:config"
+category = "workspace"
+label = "Update Watchlist view options (display, grouping, sorting, add/remove symbols)"
+status = "implemented"
+
+[[commands]]
+id = "layout:setSync"
+category = "workspace"
+label = "Toggle multi-chart layout sync flags (symbol, interval, crosshair, time, style)"
+status = "implemented"
+
+[[commands]]
+id = "journal:add"
+category = "quant"
+label = "Add a trade journal entry with symbol, tag, and note"
+status = "implemented"
+
+[[commands]]
+id = "pine:updateScript"
+category = "quant"
+label = "Update Pine / Strategy editor script source"
+status = "implemented"

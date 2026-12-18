@@ -1,0 +1,17 @@
+[package]
+name = "galer-render-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-theme.workspace = true
+galer-series.workspace = true
+galer-drawings.workspace = true
+galer-indicators.workspace = true
+galer-liquidity.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true

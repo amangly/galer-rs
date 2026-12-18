@@ -1,0 +1,13 @@
+[package]
+name = "galer-alerts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-types.workspace = true
+galer-series.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

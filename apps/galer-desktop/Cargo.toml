@@ -1,0 +1,19 @@
+[package]
+name = "galer-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+galer-engine.workspace = true
+galer-storage.workspace = true
+galer-ui-gpui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true
