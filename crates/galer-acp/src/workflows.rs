@@ -5,16 +5,21 @@ use crate::contracts::{
     ChartSnapshotArtifact, ChatQuiz, ProviderEnvVar, ProviderOptionChoice,
     ProviderOptionDescriptor, ToolCategory, ToolMetricBadge, ToolPreviewTable,
 };
-use crate::{AcpAgent, AcpStdioClient, JsonRpcRequest, discover_subscription_agents};
+use crate::evidence::{DecisionMemory, DecisionRecord};
+use crate::{
+    AcpAgent, AcpPermissionPolicy, AcpStdioClient, JsonRpcRequest, discover_subscription_agents,
+};
 use galer_engine::GalerEngine;
 use galer_indicators::{atr, ema, macd, rsi, smc_fvg, smc_ob, supertrend};
 use galer_types::Bar;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Reasoning effort level mirroring T3 Code's exact `ComposerModelEffort` spectrum.
@@ -694,6 +699,66 @@ pub struct AgentThread {
     pub context_window_override: Option<String>,
     #[serde(default)]
     pub active_subagent_status: Option<String>,
+    /// Native provider CLI session/thread ID (Claude `--resume <id>`, Codex `exec resume <id>`).
+    #[serde(default)]
+    pub native_session_id: Option<String>,
+    /// Cumulative `(input_tokens, output_tokens)` reported by external provider streaming turns.
+    #[serde(default)]
+    pub token_usage: Option<(u64, u64)>,
+}
+
+/// Incremental streaming event emitted while a BYOS CLI or ACP subprocess turn runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnStreamEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolStart {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        summary: String,
+        ok: bool,
+    },
+    SessionId(String),
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    Status(String),
+}
+
+/// Completed streaming payload returned by [`execute_external_byos_prompt_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedByosResult {
+    pub text: String,
+    pub thinking: Option<String>,
+    pub session_id: Option<String>,
+    pub token_usage: Option<(u64, u64)>,
+}
+
+/// Outcome of a cancellable streaming external BYOS CLI / ACP subprocess invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ByosStreamOutcome {
+    Completed(StreamedByosResult),
+    Cancelled,
+    Failed(String),
+}
+
+/// Per-specialist result produced by [`run_parallel_specialist_swarm`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialistSwarmOutput {
+    pub spec_id: String,
+    pub label: String,
+    pub text: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub model_badge: String,
+    pub used_external_llm: bool,
+    pub elapsed_ms: u64,
 }
 
 /// Workflow run status matching `packages/contracts/src/workflow.ts`.
@@ -779,7 +844,7 @@ pub struct WorkflowChoice {
 }
 
 /// Open question (`Needs You`) asked by an `ask` step inside a `WorkflowRun`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowQuestion {
     pub run_id: String,
     pub name: String,
@@ -789,10 +854,22 @@ pub struct WorkflowQuestion {
     pub choices: Vec<WorkflowChoice>,
     pub asked_at: String,
     pub thread_id: Option<String>,
+    /// Planned order side (`"buy"` or `"sell"`), or `None` for `HOLD` / `VETO`.
+    #[serde(default)]
+    pub order_side: Option<String>,
+    /// Risk gate verdict (`"PASS"`, `"REDUCE_50PCT"`, `"WARN"`, `"VETO"`).
+    #[serde(default)]
+    pub risk_verdict: Option<String>,
+    /// Protective stop-loss price preserved on approved order execution.
+    #[serde(default)]
+    pub stop_loss: Option<f64>,
+    /// Take-profit target price preserved on approved order execution.
+    #[serde(default)]
+    pub take_profit: Option<f64>,
 }
 
 /// One live or historical Agentic Workflow Run (supports nested parallel swarm `children`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowRun {
     pub run_id: String,
     pub workflow: String,
@@ -878,10 +955,115 @@ pub struct WorkflowCounts {
     pub total: usize,
 }
 
+/// Cooperative + OS-level cancellation handle for an in-flight BYOS CLI / ACP turn.
+///
+/// Cloning produces a handle sharing the same atomic cancellation flag and active child-process slot.
+/// Calling [`TurnCancelHandle::cancel`] immediately sets the flag and terminates any spawned CLI or
+/// ACP subprocess (`Child::kill` + best-effort Windows process-tree cleanup with `CREATE_NO_WINDOW`).
+#[derive(Debug, Clone)]
+pub struct TurnCancelHandle {
+    turn_id: u64,
+    cancelled: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Child>>>,
+}
+
+impl TurnCancelHandle {
+    pub fn new(turn_id: u64) -> Self {
+        Self {
+            turn_id,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            active_child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub const fn turn_id(&self) -> u64 {
+        self.turn_id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Marks the turn cancelled and immediately terminates any running spawned subprocess.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_child.lock()
+            && let Some(ref mut child) = *guard
+        {
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                kill_windows_process_tree_async(pid);
+            }
+            let _ = child.kill();
+        }
+    }
+
+    /// Atomically registers a newly spawned `Child` unless already cancelled (in which case it
+    /// kills and reaps the child immediately and returns `false`).
+    pub(crate) fn register_child(&self, mut child: Child) -> bool {
+        if let Ok(mut guard) = self.active_child.lock() {
+            if self.is_cancelled() {
+                #[cfg(windows)]
+                kill_windows_process_tree_async(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            *guard = Some(child);
+            true
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
+
+    pub(crate) fn child_slot(&self) -> Arc<Mutex<Option<Child>>> {
+        Arc::clone(&self.active_child)
+    }
+
+    fn take_and_kill_child(&self) {
+        if let Ok(mut guard) = self.active_child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            #[cfg(windows)]
+            kill_windows_process_tree_async(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Terminal execution state of an off-thread prompt turn (`BgPromptOutcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BgTurnState {
+    /// Completed with a live external BYOS CLI / ACP model response.
+    Completed,
+    /// Completed via local deterministic Rust Quant Engine fallback.
+    Fallback,
+    /// Explicitly cancelled via [`TurnCancelHandle::cancel`]; caller must discard output & tools.
+    Cancelled,
+}
+
+/// Outcome of executing a local BYOS CLI / ACP subprocess with cancellation support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ByosExecOutcome {
+    /// Subprocess succeeded and returned non-empty output.
+    Completed(String),
+    /// Subprocess was explicitly cancelled and terminated.
+    Cancelled,
+    /// Subprocess failed, timed out, or offline mode was active.
+    Failed(String),
+}
+
 /// Self-contained, `Send + 'static` job prepared by [`AgentOrchestrator::begin_async_prompt`]
 /// for off-thread execution on GPUI's background executor so real local BYOS CLIs never freeze UI.
 #[derive(Debug, Clone)]
 pub struct BgPromptJob {
+    pub turn_id: u64,
+    pub cancel_handle: TurnCancelHandle,
     pub thread_id: String,
     pub provider: ProviderInstance,
     pub model_id: String,
@@ -900,11 +1082,23 @@ pub struct BgPromptJob {
     pub local_thinking: String,
     pub model_badge: String,
     pub fallback_quiz: Option<ChatQuiz>,
+    /// `true` when the bars currently analyzed are synthetic PRNG / offline seed data.
+    pub is_synthetic_data: bool,
+    /// `true` when an automatic symbol/timeframe switch hit an uncached series and needs live fetch.
+    pub needs_live_sync: bool,
+    /// Timeframe switched to during `begin_async_prompt` (if any).
+    pub switched_timeframe: Option<String>,
+    /// Existing native provider session ID for multi-turn `--resume` / `exec resume`.
+    pub native_session_id: Option<String>,
+    /// Optional rendered chart snapshot PNG path for multimodal/vision CLI attachments.
+    pub snapshot_image_path: Option<String>,
 }
 
 /// Completed off-thread result passed back into [`AgentOrchestrator::finish_async_prompt_with_engine`].
 #[derive(Debug, Clone)]
 pub struct BgPromptOutcome {
+    pub turn_id: u64,
+    pub state: BgTurnState,
     pub thread_id: String,
     pub permission_mode: RuntimePermissionMode,
     pub text: String,
@@ -917,6 +1111,16 @@ pub struct BgPromptOutcome {
     pub used_external_cli: bool,
     pub status_banner: String,
     pub quiz: Option<ChatQuiz>,
+    /// Native provider session/thread ID captured from streaming output for follow-up turns.
+    pub native_session_id: Option<String>,
+    /// `(input_tokens, output_tokens)` reported by the external CLI for this turn.
+    pub token_usage: Option<(u64, u64)>,
+}
+
+impl BgPromptOutcome {
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.state, BgTurnState::Cancelled)
+    }
 }
 
 /// Result of [`AgentOrchestrator::begin_async_prompt`].
@@ -1128,8 +1332,18 @@ pub struct AgentOrchestrator {
     pub runs: Vec<WorkflowRun>,
     #[serde(default)]
     pub last_probe: Option<AcpProbeResult>,
+    /// Persistent TradingAgents decision & outcome memory for closed-loop lesson recall.
+    #[serde(default)]
+    pub decision_memory: DecisionMemory,
+    /// Path to the most recently rendered chart snapshot PNG for vision-capable CLIs.
+    #[serde(default)]
+    pub latest_snapshot_path: Option<String>,
     #[serde(default)]
     next_seq: u64,
+    #[serde(skip)]
+    active_turns: BTreeMap<u64, (String, TurnCancelHandle)>,
+    #[serde(skip)]
+    cancelled_turn_ids: BTreeSet<u64>,
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -1138,33 +1352,121 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn detect_local_auth(provider_id: &str, installed: bool) -> (ProviderStatus, String) {
+fn has_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn has_non_empty_env(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+}
+
+fn claude_json_has_auth_marker(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("oauthAccount")
+        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+        || val
+            .get("primaryApiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Checks for real, non-empty credential or session marker files for a provider under `home`
+/// (or an isolated `profile_dir`). Merely existing empty `~/.claude`, `~/.codex`, or `~/.gemini`
+/// directories are NEVER treated as signed in.
+pub fn detect_local_auth_in_home(
+    provider_id: &str,
+    installed: bool,
+    home: Option<&Path>,
+    profile_dir: Option<&Path>,
+    check_env_keys: bool,
+) -> (ProviderStatus, String) {
     if !installed {
         return (
             ProviderStatus::NotInstalled,
             "CLI binary not found on PATH".to_owned(),
         );
     }
-    let home = user_home_dir();
-    let has_creds = match (provider_id, home) {
-        ("antigravity", Some(h)) => {
-            h.join(".gemini").exists()
-                || h.join("AppData").join("Local").join("agy").exists()
-                || std::env::var_os("GOOGLE_API_KEY").is_some()
+    let family = provider_driver_family(provider_id);
+    let has_creds = match family {
+        "antigravity" => {
+            let dir = profile_dir
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|h| h.join(".gemini")));
+            let dir_ok = dir.as_deref().is_some_and(|d| {
+                has_non_empty_file(&d.join("oauth_creds.json"))
+                    || has_non_empty_file(&d.join("google_accounts.json"))
+                    || has_non_empty_file(&d.join("credentials.json"))
+                    || has_non_empty_file(&d.join("auth.json"))
+                    || has_non_empty_file(&d.join("antigravity").join("auth.json"))
+            });
+            let appdata_ok = profile_dir.is_none()
+                && home.is_some_and(|h| {
+                    let agy = h.join("AppData").join("Local").join("agy");
+                    has_non_empty_file(&agy.join("auth.json"))
+                        || has_non_empty_file(&agy.join("credentials.json"))
+                        || has_non_empty_file(&agy.join("oauth_creds.json"))
+                        || has_non_empty_file(&agy.join("tokens.json"))
+                });
+            dir_ok
+                || appdata_ok
+                || (check_env_keys
+                    && (has_non_empty_env("GOOGLE_API_KEY")
+                        || has_non_empty_env("GEMINI_API_KEY")))
         }
-        ("claude-code", Some(h)) => {
-            h.join(".claude").exists() || std::env::var_os("ANTHROPIC_API_KEY").is_some()
+        "claude-code" => {
+            let dir = profile_dir
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|h| h.join(".claude")));
+            let dir_ok = dir.as_deref().is_some_and(|d| {
+                has_non_empty_file(&d.join(".credentials.json"))
+                    || has_non_empty_file(&d.join("credentials.json"))
+                    || has_non_empty_file(&d.join("auth.json"))
+                    || claude_json_has_auth_marker(&d.join(".claude.json"))
+            });
+            let root_marker =
+                profile_dir.is_none() && home.is_some_and(|h| claude_json_has_auth_marker(&h.join(".claude.json")));
+            dir_ok || root_marker || (check_env_keys && has_non_empty_env("ANTHROPIC_API_KEY"))
         }
-        ("codex", Some(h)) => {
-            h.join(".codex").exists() || std::env::var_os("OPENAI_API_KEY").is_some()
+        "codex" => {
+            let dir = profile_dir
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|h| h.join(".codex")));
+            let dir_ok = dir.as_deref().is_some_and(|d| {
+                has_non_empty_file(&d.join("auth.json"))
+                    || has_non_empty_file(&d.join("credentials.json"))
+            });
+            dir_ok || (check_env_keys && has_non_empty_env("OPENAI_API_KEY"))
         }
-        ("gemini-cli", Some(h)) => {
-            h.join(".gemini").exists() || std::env::var_os("GEMINI_API_KEY").is_some()
+        "gemini-cli" => {
+            let dir = profile_dir
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|h| h.join(".gemini")));
+            let dir_ok = dir.as_deref().is_some_and(|d| {
+                has_non_empty_file(&d.join("oauth_creds.json"))
+                    || has_non_empty_file(&d.join("google_accounts.json"))
+                    || has_non_empty_file(&d.join("credentials.json"))
+            });
+            dir_ok
+                || (check_env_keys
+                    && (has_non_empty_env("GEMINI_API_KEY")
+                        || has_non_empty_env("GOOGLE_API_KEY")))
         }
-        ("opencode", Some(h)) => {
-            h.join(".config").join("opencode").exists()
-                || h.join(".local").join("share").join("opencode").exists()
-                || h.join(".opencode").exists()
+        "opencode" => {
+            if let Some(pd) = profile_dir {
+                has_non_empty_file(&pd.join("auth.json"))
+                    || has_non_empty_file(&pd.join("credentials.json"))
+            } else {
+                home.is_some_and(|h| {
+                    has_non_empty_file(&h.join(".local").join("share").join("opencode").join("auth.json"))
+                        || has_non_empty_file(&h.join(".config").join("opencode").join("auth.json"))
+                        || has_non_empty_file(&h.join(".opencode").join("auth.json"))
+                })
+            }
         }
         _ => false,
     };
@@ -1176,9 +1478,14 @@ fn detect_local_auth(provider_id: &str, installed: bool) -> (ProviderStatus, Str
     } else {
         (
             ProviderStatus::NeedsSignIn,
-            "Binary found — click Sign in to authenticate via local CLI".to_owned(),
+            "Binary found — no verified credentials yet (click Sign in or Probe)".to_owned(),
         )
     }
+}
+
+fn detect_local_auth(provider_id: &str, installed: bool) -> (ProviderStatus, String) {
+    let home = user_home_dir();
+    detect_local_auth_in_home(provider_id, installed, home.as_deref(), None, true)
 }
 
 fn models_for_provider(provider_id: &str) -> Vec<AgentModelOption> {
@@ -1883,6 +2190,9 @@ pub fn discover_provider_instances() -> Vec<ProviderInstance> {
         .collect()
 }
 
+pub const ACP_REGISTRY_URL: &str =
+    "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+
 pub fn default_acp_registry() -> Vec<AcpRegistryEntry> {
     let raw = [
         ("antigravity-acp", "Antigravity ACP (agy)", "1.6.0", "Google Antigravity native ACP stdio server (Gemini 4 Neon/Carbon & multi-model via Google OAuth)", "binary", "agy", vec!["acp", "--stdio"], true),
@@ -1909,6 +2219,234 @@ pub fn default_acp_registry() -> Vec<AcpRegistryEntry> {
             added,
         })
         .collect()
+}
+
+/// Parses a live ACP Registry JSON payload (`{ "agents": [...] }` or top-level array) into
+/// [`AcpRegistryEntry`] rows, preserving `added` status from `existing` and keeping `galer-acp`.
+pub fn parse_acp_registry_json(
+    raw: &str,
+    existing: &[AcpRegistryEntry],
+) -> Result<Vec<AcpRegistryEntry>, String> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid ACP registry JSON: {e}"))?;
+    let items = val
+        .as_array()
+        .or_else(|| val.get("agents").and_then(Value::as_array))
+        .or_else(|| val.get("entries").and_then(Value::as_array))
+        .or_else(|| val.get("registry").and_then(Value::as_array))
+        .ok_or_else(|| "ACP registry JSON missing 'agents' array".to_owned())?;
+
+    let added_ids: BTreeSet<&str> = existing
+        .iter()
+        .filter(|e| e.added)
+        .map(|e| e.id.as_str())
+        .collect();
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned();
+        let version = item
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("latest")
+            .to_owned();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let (distribution, command, args) = parse_registry_distribution(item, id);
+        let added = added_ids.contains(id)
+            || existing
+                .iter()
+                .find(|e| e.id == id)
+                .is_some_and(|e| e.added);
+
+        out.push(AcpRegistryEntry {
+            id: id.to_owned(),
+            name,
+            version,
+            description,
+            distribution,
+            command,
+            args,
+            added,
+        });
+    }
+    if out.is_empty() {
+        return Err("ACP registry JSON contained 0 valid agent entries".to_owned());
+    }
+    if !out.iter().any(|e| e.id == "galer-acp") {
+        out.push(AcpRegistryEntry {
+            id: "galer-acp".to_owned(),
+            name: "GALER Built-In ACP".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            description: "Zero-latency in-process Rust liquidity, backtest & smart router agent"
+                .to_owned(),
+            distribution: "binary".to_owned(),
+            command: "galer-cli".to_owned(),
+            args: vec!["acp".to_owned()],
+            added: true,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_registry_distribution(item: &Value, fallback_id: &str) -> (String, String, Vec<String>) {
+    if let Some(dist_str) = item.get("distribution").and_then(Value::as_str) {
+        let cmd = item
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_id)
+            .to_owned();
+        let args = item
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return (dist_str.to_owned(), cmd, args);
+    }
+    if let Some(dist_obj) = item.get("distribution").and_then(Value::as_object) {
+        if let Some(npx) = dist_obj.get("npx").and_then(Value::as_object) {
+            let pkg = npx
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_id);
+            let mut args = vec!["-y".to_owned(), pkg.to_owned()];
+            if let Some(extra) = npx.get("args").and_then(Value::as_array) {
+                for a in extra.iter().filter_map(Value::as_str) {
+                    args.push(a.to_owned());
+                }
+            }
+            return ("npx".to_owned(), "npx".to_owned(), args);
+        }
+        if let Some(uvx) = dist_obj.get("uvx").and_then(Value::as_object) {
+            let pkg = uvx
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_id);
+            let mut args = vec![pkg.to_owned()];
+            if let Some(extra) = uvx.get("args").and_then(Value::as_array) {
+                for a in extra.iter().filter_map(Value::as_str) {
+                    args.push(a.to_owned());
+                }
+            }
+            return ("uvx".to_owned(), "uvx".to_owned(), args);
+        }
+        if let Some(bin) = dist_obj.get("binary").and_then(Value::as_object) {
+            let platform_key = if cfg!(windows) {
+                "windows-x86_64"
+            } else if cfg!(target_os = "macos") {
+                if cfg!(target_arch = "aarch64") {
+                    "darwin-aarch64"
+                } else {
+                    "darwin-x86_64"
+                }
+            } else {
+                "linux-x86_64"
+            };
+            let target = bin
+                .get(platform_key)
+                .or_else(|| bin.values().next())
+                .and_then(Value::as_object);
+            let cmd = target
+                .and_then(|t| t.get("cmd").or_else(|| t.get("command")))
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_id)
+                .to_owned();
+            let args = target
+                .and_then(|t| t.get("args"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            return ("binary".to_owned(), cmd, args);
+        }
+    }
+    (
+        "binary".to_owned(),
+        item.get("command")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_id)
+            .to_owned(),
+        Vec::new(),
+    )
+}
+
+/// Fetches the live official ACP Registry catalog from [`ACP_REGISTRY_URL`] with timeout and
+/// `CREATE_NO_WINDOW`, falling back cleanly to [`default_acp_registry`] when offline or unreachable.
+///
+/// Returns `(entries, is_live, status_message)`.
+pub fn fetch_live_acp_registry(
+    existing: &[AcpRegistryEntry],
+) -> (Vec<AcpRegistryEntry>, bool, String) {
+    let fallback = || {
+        let mut defaults = default_acp_registry();
+        for e in &mut defaults {
+            if let Some(prev) = existing.iter().find(|x| x.id == e.id) {
+                e.added = prev.added;
+            }
+        }
+        defaults
+    };
+    if std::env::var("GALER_OFFLINE_ACP").is_ok() {
+        return (
+            fallback(),
+            false,
+            "Offline ACP mode — using built-in registry catalog".to_owned(),
+        );
+    }
+    let curl_args = vec![
+        "--silent".to_owned(),
+        "--show-error".to_owned(),
+        "--fail".to_owned(),
+        "--location".to_owned(),
+        "--max-time".to_owned(),
+        "6".to_owned(),
+        ACP_REGISTRY_URL.to_owned(),
+    ];
+    match run_cli_with_timeout_env("curl", &curl_args, &[], Duration::from_secs(7), false) {
+        Ok(raw) => match parse_acp_registry_json(&raw, existing) {
+            Ok(entries) => {
+                let count = entries.len();
+                (
+                    entries,
+                    true,
+                    format!("Fetched {count} live agents from ACP Registry"),
+                )
+            }
+            Err(err) => (
+                fallback(),
+                false,
+                format!("Live ACP Registry parse error ({err}) — using built-in catalog"),
+            ),
+        },
+        Err(err) => (
+            fallback(),
+            false,
+            format!("Live ACP Registry unreachable ({err}) — using built-in catalog"),
+        ),
+    }
 }
 
 pub fn default_workflow_definitions() -> Vec<WorkflowDefinition> {
@@ -1991,15 +2529,54 @@ fn apply_no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn apply_no_window(_cmd: &mut Command) {}
 
-fn run_cli_with_timeout_env(
+#[cfg(windows)]
+fn kill_windows_process_tree_async(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("galer-taskkill".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply_no_window(&mut cmd);
+            if let Ok(mut child) = cmd.spawn() {
+                let _ = child.wait();
+            }
+        });
+}
+
+fn sanitize_args_for_platform_bin(bin: &str, args: &[String]) -> Vec<String> {
+    let lower = bin.trim().to_ascii_lowercase();
+    if cfg!(windows) && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+        // Rust 1.77+ rejects embedded CR/LF in arguments passed to `.cmd`/`.bat` shims on Windows
+        // (CVE-2024-24576). Flatten newlines to spaces so npm-installed `.cmd` CLI wrappers work.
+        args.iter()
+            .map(|a| a.replace("\r\n", " ").replace(['\r', '\n'], " "))
+            .collect()
+    } else {
+        args.to_vec()
+    }
+}
+
+fn run_cli_with_timeout_env_cancellable(
     bin: &str,
     args: &[String],
     env_vars: &[ProviderEnvVar],
     timeout: Duration,
     allow_stderr_fallback: bool,
-) -> Result<String, String> {
+    cancel: Option<&TurnCancelHandle>,
+) -> ByosExecOutcome {
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosExecOutcome::Cancelled;
+    }
+
+    let safe_args = sanitize_args_for_platform_bin(bin, args);
     let mut cmd = Command::new(bin);
-    cmd.args(args)
+    cmd.args(&safe_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2010,9 +2587,10 @@ fn run_cli_with_timeout_env(
             cmd.env(k, &ev.value);
         }
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn '{bin}' failed: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ByosExecOutcome::Failed(format!("spawn '{bin}' failed: {e}")),
+    };
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -2032,29 +2610,78 @@ fn run_cli_with_timeout_env(
         buf
     });
 
+    let owned_slot = match cancel {
+        Some(handle) => {
+            if !handle.register_child(child) {
+                return ByosExecOutcome::Cancelled;
+            }
+            handle.child_slot()
+        }
+        None => Arc::new(Mutex::new(Some(child))),
+    };
+
     let started = Instant::now();
     let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!("byos-cli-timeout-{}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+            if let Some(handle) = cancel {
+                handle.take_and_kill_child();
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+            return ByosExecOutcome::Cancelled;
+        }
+        let poll_res = if let Ok(mut guard) = owned_slot.lock() {
+            if let Some(ref mut c) = *guard {
+                match c.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = guard.take();
+                        Ok(Some(status))
+                    }
+                    Ok(None) => {
+                        if started.elapsed() >= timeout {
+                            if let Some(mut timed_out) = guard.take() {
+                                #[cfg(windows)]
+                                kill_windows_process_tree_async(timed_out.id());
+                                let _ = timed_out.kill();
+                                let _ = timed_out.wait();
+                            }
+                            Err(format!("byos-cli-timeout-{}s", timeout.as_secs()))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(mut failed_child) = guard.take() {
+                            let _ = failed_child.kill();
+                            let _ = failed_child.wait();
+                        }
+                        Err(format!("wait '{bin}' failed: {e}"))
+                    }
+                }
+            } else if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                return ByosExecOutcome::Cancelled;
+            } else {
+                Err(format!("wait '{bin}' failed: child slot unexpectedly empty"))
+            }
+        } else {
+            Err(format!("wait '{bin}' failed: process slot lock poisoned"))
+        };
+
+        match poll_res {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(err_msg) => {
+                if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                    return ByosExecOutcome::Cancelled;
+                }
                 let _ = out_handle.join();
                 let _ = err_handle.join();
-                return Err(format!("wait '{bin}' failed: {e}"));
+                return ByosExecOutcome::Failed(err_msg);
             }
         }
     };
+
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosExecOutcome::Cancelled;
+    }
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
@@ -2062,19 +2689,863 @@ fn run_cli_with_timeout_env(
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
     if exit_status.success() {
         if !stdout_text.is_empty() {
-            Ok(stdout_text)
+            ByosExecOutcome::Completed(stdout_text)
         } else if allow_stderr_fallback && !stderr_text.is_empty() {
             // Some auth probes (e.g. `codex login status`) write status text to stderr with exit code 0.
-            Ok(stderr_text)
+            ByosExecOutcome::Completed(stderr_text)
         } else if !stderr_text.is_empty() {
             let preview: String = stderr_text.chars().take(240).collect();
-            Err(format!("byos-cli-no-stdout: {preview}"))
+            ByosExecOutcome::Failed(format!("byos-cli-no-stdout: {preview}"))
         } else {
-            Err("byos-cli-empty-output".to_owned())
+            ByosExecOutcome::Failed("byos-cli-empty-output".to_owned())
         }
     } else {
         let preview: String = stderr_text.chars().take(240).collect();
-        Err(format!("byos-cli-exit-{exit_status}: {preview}"))
+        ByosExecOutcome::Failed(format!("byos-cli-exit-{exit_status}: {preview}"))
+    }
+}
+
+fn run_cli_with_timeout_env(
+    bin: &str,
+    args: &[String],
+    env_vars: &[ProviderEnvVar],
+    timeout: Duration,
+    allow_stderr_fallback: bool,
+) -> Result<String, String> {
+    match run_cli_with_timeout_env_cancellable(
+        bin,
+        args,
+        env_vars,
+        timeout,
+        allow_stderr_fallback,
+        None,
+    ) {
+        ByosExecOutcome::Completed(out) => Ok(out),
+        ByosExecOutcome::Cancelled => Err("byos-cli-cancelled".to_owned()),
+        ByosExecOutcome::Failed(err) => Err(err),
+    }
+}
+
+/// Returns the effective environment variables for a [`ProviderInstance`], automatically wiring
+/// `profile_dir` isolation (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `OPENCODE_CONFIG_DIR`)
+/// alongside user-configured `env_vars` without overriding explicit user entries.
+pub fn effective_provider_env_vars(provider: &ProviderInstance) -> Vec<ProviderEnvVar> {
+    let mut vars = provider.env_vars.clone();
+    if let Some(dir) = provider
+        .profile_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let key_opt = match provider_driver_family(&provider.id) {
+            "claude-code" => Some("CLAUDE_CONFIG_DIR"),
+            "codex" => Some("CODEX_HOME"),
+            "antigravity" | "gemini-cli" => Some("GEMINI_CLI_HOME"),
+            "opencode" => Some("OPENCODE_CONFIG_DIR"),
+            _ => None,
+        };
+        if let Some(key) = key_opt
+            && !vars.iter().any(|ev| ev.key.trim().eq_ignore_ascii_case(key))
+        {
+            vars.push(ProviderEnvVar {
+                key: key.to_owned(),
+                value: dir.to_owned(),
+                sensitive: false,
+            });
+        }
+    }
+    vars
+}
+
+/// Parses one NDJSON line emitted by Claude Code CLI (`--output-format stream-json --verbose
+/// --include-partial-messages`) into structured [`TurnStreamEvent`] items.
+pub fn parse_claude_stream_json_line(line: &str) -> Vec<TurnStreamEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+
+    if let Some(sid) = val
+        .get("session_id")
+        .or_else(|| val.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(TurnStreamEvent::SessionId(sid.to_owned()));
+    }
+
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "system" => {
+            let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("init");
+            let model = val.get("model").and_then(Value::as_str).unwrap_or("");
+            let msg = if model.is_empty() {
+                format!("Claude {subtype}")
+            } else {
+                format!("Claude {subtype} ({model})")
+            };
+            events.push(TurnStreamEvent::Status(msg));
+        }
+        "stream_event" => {
+            if let Some(evt) = val.get("event") {
+                let evt_type = evt.get("type").and_then(Value::as_str).unwrap_or("");
+                match evt_type {
+                    "content_block_delta" => {
+                        if let Some(delta) = evt.get("delta") {
+                            let dtype = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                            if dtype == "text_delta"
+                                && let Some(txt) = delta.get("text").and_then(Value::as_str)
+                                && !txt.is_empty()
+                            {
+                                events.push(TurnStreamEvent::TextDelta(txt.to_owned()));
+                            } else if dtype == "thinking_delta"
+                                && let Some(th) = delta.get("thinking").and_then(Value::as_str)
+                                && !th.is_empty()
+                            {
+                                events.push(TurnStreamEvent::ThinkingDelta(th.to_owned()));
+                            }
+                        }
+                    }
+                    "content_block_start" => {
+                        if let Some(cb) = evt.get("content_block")
+                            && cb.get("type").and_then(Value::as_str) == Some("tool_use")
+                        {
+                            let id = cb
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let name = cb
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let args = cb
+                                .get("input")
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "{}".to_owned());
+                            events.push(TurnStreamEvent::ToolStart { id, name, args });
+                        }
+                    }
+                    "message_delta" | "message_start" => {
+                        let usage = evt
+                            .get("usage")
+                            .or_else(|| evt.get("message").and_then(|m| m.get("usage")));
+                        if let Some(u) = usage
+                            && let Some(ev) = extract_token_usage(u)
+                        {
+                            events.push(ev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "assistant" => {
+            if let Some(msg) = val.get("message") {
+                if let Some(content) = msg.get("content").and_then(Value::as_array) {
+                    for block in content {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let id = block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_owned();
+                                let args = block
+                                    .get("input")
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "{}".to_owned());
+                                events.push(TurnStreamEvent::ToolStart { id, name, args });
+                            }
+                            Some("tool_result") => {
+                                let id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let ok = !block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let summary = extract_tool_result_text(block);
+                                events.push(TurnStreamEvent::ToolEnd {
+                                    id,
+                                    name: String::new(),
+                                    summary,
+                                    ok,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(u) = msg.get("usage")
+                    && let Some(ev) = extract_token_usage(u)
+                {
+                    events.push(ev);
+                }
+            }
+        }
+        "user" => {
+            if let Some(content) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in content {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let ok = !block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let summary = extract_tool_result_text(block);
+                        events.push(TurnStreamEvent::ToolEnd {
+                            id,
+                            name: String::new(),
+                            summary,
+                            ok,
+                        });
+                    }
+                }
+            }
+        }
+        "result" => {
+            if let Some(u) = val.get("usage")
+                && let Some(ev) = extract_token_usage(u)
+            {
+                events.push(ev);
+            }
+            let subtype = val
+                .get("subtype")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            events.push(TurnStreamEvent::Status(format!("Claude {subtype}")));
+        }
+        _ => {}
+    }
+
+    events
+}
+
+fn extract_claude_fallback_text(line: &str) -> (Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+        return (None, None);
+    };
+    match val.get("type").and_then(Value::as_str) {
+        Some("result") => {
+            let txt = val
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            (txt, None)
+        }
+        Some("assistant") => {
+            let mut texts = Vec::new();
+            let mut thoughts = Vec::new();
+            if let Some(arr) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            {
+                for b in arr {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                texts.push(t.to_owned());
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                thoughts.push(t.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let text_opt = (!texts.is_empty()).then(|| texts.join(""));
+            let think_opt = (!thoughts.is_empty()).then(|| thoughts.join(""));
+            (text_opt, think_opt)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Parses one JSONL event line emitted by Codex CLI (`codex exec --json` / `codex exec resume <id> --json`)
+/// into structured [`TurnStreamEvent`] items.
+pub fn parse_codex_jsonl_line(line: &str) -> Vec<TurnStreamEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+
+    if let Some(tid) = val
+        .get("thread_id")
+        .or_else(|| val.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(TurnStreamEvent::SessionId(tid.to_owned()));
+    }
+
+    match kind {
+        "thread.started" => {
+            events.push(TurnStreamEvent::Status("Codex thread started".to_owned()));
+        }
+        "turn.started" => {
+            events.push(TurnStreamEvent::Status("Codex turn running".to_owned()));
+        }
+        "item.delta" | "agent_message.delta" | "response.output_text.delta" => {
+            if let Some(delta) = val
+                .get("delta")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                events.push(TurnStreamEvent::TextDelta(delta.to_owned()));
+            }
+        }
+        "reasoning.delta" | "response.reasoning_summary_text.delta" => {
+            if let Some(delta) = val
+                .get("delta")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                events.push(TurnStreamEvent::ThinkingDelta(delta.to_owned()));
+            }
+        }
+        "item.started" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    itype,
+                    "command_execution" | "mcp_tool_call" | "function_call" | "tool_call"
+                ) {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = item
+                        .get("tool")
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(itype)
+                        .to_owned();
+                    let args = item
+                        .get("arguments")
+                        .or_else(|| item.get("command"))
+                        .map(|v| {
+                            v.as_str()
+                                .map_or_else(|| v.to_string(), str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    events.push(TurnStreamEvent::ToolStart { id, name, args });
+                }
+            }
+        }
+        "item.completed" => {
+            if let Some(item) = val.get("item") {
+                let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match itype {
+                    "agent_message" | "message" => {
+                        if let Some(txt) = extract_codex_item_text(item) {
+                            events.push(TurnStreamEvent::TextDelta(txt));
+                        }
+                    }
+                    "reasoning" => {
+                        if let Some(txt) = extract_codex_item_text(item) {
+                            events.push(TurnStreamEvent::ThinkingDelta(txt));
+                        }
+                    }
+                    "command_execution" | "mcp_tool_call" | "function_call" | "tool_call" => {
+                        let id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = item
+                            .get("tool")
+                            .or_else(|| item.get("name"))
+                            .or_else(|| item.get("command"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(itype)
+                            .to_owned();
+                        let ok = item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .map_or_else(
+                                || item.get("status").and_then(Value::as_str) != Some("failed"),
+                                |code| code == 0,
+                            );
+                        let summary = item
+                            .get("aggregated_output")
+                            .or_else(|| item.get("result"))
+                            .or_else(|| item.get("output"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(if ok { "completed" } else { "failed" })
+                            .chars()
+                            .take(200)
+                            .collect();
+                        events.push(TurnStreamEvent::ToolEnd {
+                            id,
+                            name,
+                            summary,
+                            ok,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "turn.completed" => {
+            if let Some(u) = val.get("usage")
+                && let Some(ev) = extract_token_usage(u)
+            {
+                events.push(ev);
+            }
+            events.push(TurnStreamEvent::Status("Codex turn completed".to_owned()));
+        }
+        "error" | "turn.failed" => {
+            let msg = val
+                .get("message")
+                .or_else(|| val.get("error").and_then(|e| e.get("message")))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex error");
+            events.push(TurnStreamEvent::Status(format!("Error: {msg}")));
+        }
+        _ => {}
+    }
+
+    events
+}
+
+fn extract_token_usage(usage: &Value) -> Option<TurnStreamEvent> {
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            usage
+                .get("cache_read_input_tokens")
+                .or_else(|| usage.get("cached_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+        .saturating_add(
+            usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    let output_tokens = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input_tokens > 0 || output_tokens > 0 {
+        Some(TurnStreamEvent::Usage {
+            input_tokens,
+            output_tokens,
+        })
+    } else {
+        None
+    }
+}
+
+fn extract_tool_result_text(block: &Value) -> String {
+    if let Some(s) = block.get("content").and_then(Value::as_str) {
+        return s.chars().take(200).collect();
+    }
+    if let Some(arr) = block.get("content").and_then(Value::as_array) {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return joined.join(" ").chars().take(200).collect();
+        }
+    }
+    "ok".to_owned()
+}
+
+fn extract_codex_item_text(item: &Value) -> Option<String> {
+    if let Some(t) = item.get("text").and_then(Value::as_str)
+        && !t.is_empty()
+    {
+        return Some(t.to_owned());
+    }
+    if let Some(arr) = item.get("content").and_then(Value::as_array) {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join(""));
+        }
+    }
+    None
+}
+
+/// Formats the most recent prior turns on `thread` into a compact conversation-history summary
+/// so multi-turn follow-ups retain context even when starting fresh or using stateless CLIs.
+pub fn build_conversation_history_context(thread: &AgentThread, max_turns: usize) -> Option<String> {
+    if max_turns == 0 || thread.entries.len() <= 1 {
+        return None;
+    }
+    // Exclude the trailing user prompt that was just appended for the current turn.
+    let history_slice = thread
+        .entries
+        .get(..thread.entries.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let mut lines = Vec::new();
+    let start = history_slice.len().saturating_sub(max_turns);
+    for entry in history_slice.get(start..).unwrap_or(&[]) {
+        let txt = entry.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let clipped: String = txt.replace('\n', " ").chars().take(360).collect();
+        lines.push(format!("- [{}]: {clipped}", entry.role));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "=== RECENT CONVERSATION HISTORY ({} prior turn(s)) ===\n{}",
+        lines.len(),
+        lines.join("\n")
+    ))
+}
+
+/// Spawns an external CLI with `CREATE_NO_WINDOW`, streams stdout line-by-line immediately into
+/// `on_event` (parsing Claude `stream-json`, Codex JSONL, or incremental text lines), and enforces
+/// both `timeout` and real process termination via `cancel`.
+pub fn run_cli_streaming_cancellable<F>(
+    bin: &str,
+    args: &[String],
+    env_vars: &[ProviderEnvVar],
+    timeout: Duration,
+    family: &str,
+    cancel: Option<&TurnCancelHandle>,
+    mut on_event: F,
+) -> ByosStreamOutcome
+where
+    F: FnMut(TurnStreamEvent),
+{
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosStreamOutcome::Cancelled;
+    }
+
+    let safe_args = sanitize_args_for_platform_bin(bin, args);
+    let mut cmd = Command::new(bin);
+    cmd.args(&safe_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+    for ev in env_vars {
+        let k = ev.key.trim();
+        if !k.is_empty() {
+            cmd.env(k, &ev.value);
+        }
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ByosStreamOutcome::Failed(format!("spawn '{bin}' failed: {e}")),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let out_handle = std::thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line_tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let owned_slot = match cancel {
+        Some(handle) => {
+            if !handle.register_child(child) {
+                return ByosStreamOutcome::Cancelled;
+            }
+            handle.child_slot()
+        }
+        None => Arc::new(Mutex::new(Some(child))),
+    };
+
+    let started = Instant::now();
+    let mut text_buf = String::new();
+    let mut thinking_buf = String::new();
+    let mut fallback_text: Option<String> = None;
+    let mut fallback_thinking: Option<String> = None;
+    let mut raw_non_json_lines: Vec<String> = Vec::new();
+    let mut session_id: Option<String> = None;
+    let mut total_in_tokens: u64 = 0;
+    let mut total_out_tokens: u64 = 0;
+    let mut has_usage = false;
+    let mut seen_tool_starts: BTreeSet<String> = BTreeSet::new();
+    let mut stdout_eof = false;
+
+    let mut process_line = |raw_line: &str| {
+        match family {
+            "claude-code" => {
+                let events = parse_claude_stream_json_line(raw_line);
+                if events.is_empty() {
+                    let trimmed = raw_line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                        raw_non_json_lines.push(raw_line.to_owned());
+                    }
+                }
+                let (fb_t, fb_th) = extract_claude_fallback_text(raw_line);
+                if let Some(t) = fb_t {
+                    fallback_text = Some(t);
+                }
+                if let Some(th) = fb_th {
+                    fallback_thinking = Some(th);
+                }
+                for ev in events {
+                    match &ev {
+                        TurnStreamEvent::TextDelta(d) => text_buf.push_str(d),
+                        TurnStreamEvent::ThinkingDelta(d) => thinking_buf.push_str(d),
+                        TurnStreamEvent::SessionId(sid) => session_id = Some(sid.clone()),
+                        TurnStreamEvent::Usage {
+                            input_tokens,
+                            output_tokens,
+                        } => {
+                            has_usage = true;
+                            total_in_tokens = total_in_tokens.max(*input_tokens);
+                            total_out_tokens = total_out_tokens.max(*output_tokens);
+                        }
+                        TurnStreamEvent::ToolStart { id, .. }
+                            if !id.is_empty() && !seen_tool_starts.insert(id.clone()) =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    on_event(ev);
+                }
+            }
+            "codex" => {
+                let events = parse_codex_jsonl_line(raw_line);
+                if events.is_empty() {
+                    let trimmed = raw_line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('{') {
+                        raw_non_json_lines.push(raw_line.to_owned());
+                    }
+                }
+                for ev in events {
+                    match &ev {
+                        TurnStreamEvent::TextDelta(d) => text_buf.push_str(d),
+                        TurnStreamEvent::ThinkingDelta(d) => thinking_buf.push_str(d),
+                        TurnStreamEvent::SessionId(sid) => session_id = Some(sid.clone()),
+                        TurnStreamEvent::Usage {
+                            input_tokens,
+                            output_tokens,
+                        } => {
+                            has_usage = true;
+                            total_in_tokens = total_in_tokens.saturating_add(*input_tokens);
+                            total_out_tokens = total_out_tokens.saturating_add(*output_tokens);
+                        }
+                        TurnStreamEvent::ToolStart { id, .. }
+                            if !id.is_empty() && !seen_tool_starts.insert(id.clone()) =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    on_event(ev);
+                }
+            }
+            _ => {
+                if !raw_line.is_empty() {
+                    text_buf.push_str(raw_line);
+                    on_event(TurnStreamEvent::TextDelta(raw_line.to_owned()));
+                }
+            }
+        }
+    };
+
+    let exit_status = loop {
+        if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+            if let Some(handle) = cancel {
+                handle.take_and_kill_child();
+            }
+            return ByosStreamOutcome::Cancelled;
+        }
+
+        if !stdout_eof {
+            match line_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(line) => {
+                    process_line(&line);
+                    while let Ok(more) = line_rx.try_recv() {
+                        process_line(&more);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdout_eof = true;
+                }
+            }
+        }
+
+        let poll_res = if let Ok(mut guard) = owned_slot.lock() {
+            if let Some(ref mut c) = *guard {
+                match c.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = guard.take();
+                        Ok(Some(status))
+                    }
+                    Ok(None) => {
+                        if started.elapsed() >= timeout {
+                            if let Some(mut timed_out) = guard.take() {
+                                #[cfg(windows)]
+                                kill_windows_process_tree_async(timed_out.id());
+                                let _ = timed_out.kill();
+                                let _ = timed_out.wait();
+                            }
+                            Err(format!("byos-cli-timeout-{}s", timeout.as_secs()))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(mut failed_child) = guard.take() {
+                            let _ = failed_child.kill();
+                            let _ = failed_child.wait();
+                        }
+                        Err(format!("wait '{bin}' failed: {e}"))
+                    }
+                }
+            } else if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                return ByosStreamOutcome::Cancelled;
+            } else {
+                Err(format!("wait '{bin}' failed: child slot unexpectedly empty"))
+            }
+        } else {
+            Err(format!("wait '{bin}' failed: process slot lock poisoned"))
+        };
+
+        match poll_res {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if stdout_eof {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Err(err_msg) => {
+                if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                    return ByosStreamOutcome::Cancelled;
+                }
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return ByosStreamOutcome::Failed(err_msg);
+            }
+        }
+    };
+
+    // Drain any final stdout lines flushed right as the child exited.
+    let _ = out_handle.join();
+    while let Ok(more) = line_rx.try_recv() {
+        process_line(&more);
+    }
+
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosStreamOutcome::Cancelled;
+    }
+
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+
+    if text_buf.trim().is_empty() {
+        if let Some(fb) = fallback_text {
+            on_event(TurnStreamEvent::TextDelta(fb.clone()));
+            text_buf = fb;
+        } else if !raw_non_json_lines.is_empty() {
+            let joined = raw_non_json_lines.join("");
+            if !joined.trim().is_empty() {
+                on_event(TurnStreamEvent::TextDelta(joined.clone()));
+                text_buf = joined;
+            }
+        }
+    }
+    if thinking_buf.trim().is_empty()
+        && let Some(fb_th) = fallback_thinking
+    {
+        thinking_buf = fb_th;
+    }
+
+    let final_text = text_buf.trim().to_owned();
+    let final_thinking = (!thinking_buf.trim().is_empty()).then(|| thinking_buf.trim().to_owned());
+    let token_usage = has_usage.then_some((total_in_tokens, total_out_tokens));
+
+    if exit_status.success() {
+        if !final_text.is_empty() {
+            ByosStreamOutcome::Completed(StreamedByosResult {
+                text: final_text,
+                thinking: final_thinking,
+                session_id,
+                token_usage,
+            })
+        } else if !stderr_text.is_empty() {
+            let preview: String = stderr_text.chars().take(240).collect();
+            ByosStreamOutcome::Failed(format!("byos-cli-no-stdout: {preview}"))
+        } else {
+            ByosStreamOutcome::Failed("byos-cli-empty-output".to_owned())
+        }
+    } else {
+        let preview: String = stderr_text.chars().take(240).collect();
+        ByosStreamOutcome::Failed(format!("byos-cli-exit-{exit_status}: {preview}"))
     }
 }
 
@@ -2084,9 +3555,12 @@ pub struct ByosPromptOptions {
     pub model_id: String,
     pub effort: ReasoningEffort,
     pub permission_mode: RuntimePermissionMode,
+    pub fast_mode: bool,
     pub service_tier: String,
     pub ultracode: bool,
     pub context_window_override: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub snapshot_image_path: Option<String>,
 }
 
 impl ByosPromptOptions {
@@ -2095,9 +3569,12 @@ impl ByosPromptOptions {
             model_id: model_id.into(),
             effort: ReasoningEffort::High,
             permission_mode: RuntimePermissionMode::ApprovalRequired,
+            fast_mode: false,
             service_tier: "Standard".to_owned(),
             ultracode: false,
             context_window_override: None,
+            resume_session_id: None,
+            snapshot_image_path: None,
         }
     }
 }
@@ -2182,8 +3659,11 @@ pub fn resolve_agy_cli_model_and_effort(
     (resolved_slug, Some(agy_flag))
 }
 
-/// Builds the exact external CLI argument list for a provider, honoring `launch_args`, `--model`,
-/// `--effort`, `Ultrathink:\n` prompt prefix (Claude), and permission `--mode`.
+/// Builds the exact external CLI argument list for a provider, honoring T3 Code's runtime flags:
+/// streaming NDJSON/JSONL output, multi-turn `--resume` / `exec resume`, `fast_mode`, `ultracode`,
+/// `service_tier`, exact `effort` (Claude `XHigh` -> `--effort xhigh`, `Ultrathink` -> `Ultrathink:\n`
+/// prefix omitting `--effort`, `claude-opus-4-6[1m]` default unless `200k` override; Codex `Max` -> `max`),
+/// `RuntimePermissionMode`, `profile_dir` (`--gemini-dir`), and vision snapshot `-i <path>`.
 pub fn build_byos_cli_args(
     provider: &ProviderInstance,
     opts: &ByosPromptOptions,
@@ -2194,20 +3674,37 @@ pub fn build_byos_cli_args(
     let has_model = !model_id.is_empty() && !model_id.starts_with("galer-");
     let model_meta = provider.models.iter().find(|m| m.id == model_id);
     let eff = model_meta.map_or(opts.effort, |m| m.clamp_effort(opts.effort));
+    let resume_id = opts
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let profile_dir = provider
+        .profile_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     match provider_driver_family(&provider.id) {
         "antigravity" => {
-            // Always run `agy -p` in read-only `--mode plan` for GALER trading turns:
-            // avoids Windows <24H2 `--mode auto` sandbox warnings and prevents `agy` from trying
-            // to invoke local OS shell `"command"` tools (which headless print mode auto-denies).
+            let agy_mode = match opts.permission_mode {
+                RuntimePermissionMode::PlanOnly => "plan",
+                RuntimePermissionMode::ApprovalRequired => "ask",
+                RuntimePermissionMode::AutoAcceptEdits => "edit",
+                RuntimePermissionMode::FullAccess => "auto",
+            };
             let mut args = vec![
                 "-p".to_owned(),
                 full_prompt.to_owned(),
                 "--output-format".to_owned(),
                 "text".to_owned(),
                 "--mode".to_owned(),
-                "plan".to_owned(),
+                agy_mode.to_owned(),
             ];
+            if let Some(dir) = profile_dir {
+                args.push("--gemini-dir".to_owned());
+                args.push(dir.to_owned());
+            }
             let (resolved_model, effort_flag) =
                 resolve_agy_cli_model_and_effort(provider, model_id, eff);
             if !resolved_model.is_empty() {
@@ -2224,7 +3721,8 @@ pub fn build_byos_cli_args(
         "claude-code" => {
             let allows_ultrathink = model_meta
                 .is_none_or(|m| m.effort_levels.contains(&ReasoningEffort::Ultrathink));
-            let effective_prompt = if opts.effort == ReasoningEffort::Ultrathink && allows_ultrathink {
+            let is_ultrathink = opts.effort == ReasoningEffort::Ultrathink && allows_ultrathink;
+            let effective_prompt = if is_ultrathink {
                 format!("Ultrathink:\n{full_prompt}")
             } else {
                 full_prompt.to_owned()
@@ -2239,21 +3737,37 @@ pub fn build_byos_cli_args(
                 "-p".to_owned(),
                 effective_prompt,
                 "--output-format".to_owned(),
-                "text".to_owned(),
-                "--no-session-persistence".to_owned(),
+                "stream-json".to_owned(),
+                "--verbose".to_owned(),
+                "--include-partial-messages".to_owned(),
                 "--permission-mode".to_owned(),
                 perm_mode.to_owned(),
                 "--tools".to_owned(),
                 String::new(),
             ];
+            if let Some(sid) = resume_id {
+                args.push("--resume".to_owned());
+                args.push(sid.to_owned());
+            }
             if has_model {
-                let effective_model = if model_meta
-                    .is_some_and(|m| !m.context_windows.is_empty())
-                    && opts
-                        .context_window_override
-                        .as_deref()
-                        .is_some_and(|cw| cw.eq_ignore_ascii_case("1m"))
-                {
+                let is_opus_46 = model_id == "claude-opus-4-6";
+                let wants_200k = opts
+                    .context_window_override
+                    .as_deref()
+                    .is_some_and(|cw| cw.eq_ignore_ascii_case("200k"));
+                let wants_1m = opts
+                    .context_window_override
+                    .as_deref()
+                    .is_some_and(|cw| cw.eq_ignore_ascii_case("1m"));
+                let supports_1m = is_opus_46
+                    || model_meta.is_some_and(|m| {
+                        m.context_windows
+                            .iter()
+                            .any(|cw| cw.eq_ignore_ascii_case("1m"))
+                    });
+                let effective_model = if model_id.ends_with("[1m]") {
+                    model_id.to_owned()
+                } else if (is_opus_46 && !wants_200k) || (supports_1m && wants_1m) {
                     format!("{model_id}[1m]")
                 } else {
                     model_id.to_owned()
@@ -2262,15 +3776,34 @@ pub fn build_byos_cli_args(
                 args.push(effective_model);
             }
             let supports_eff = model_meta.is_none_or(|m| m.supports_effort);
-            if supports_eff {
+            if supports_eff && !is_ultrathink {
                 let claude_eff = match eff {
                     ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
                     ReasoningEffort::Medium => "medium",
-                    ReasoningEffort::High | ReasoningEffort::XHigh => "high",
+                    ReasoningEffort::High => "high",
+                    ReasoningEffort::XHigh => "xhigh",
                     ReasoningEffort::Max | ReasoningEffort::Ultrathink => "max",
                 };
                 args.push("--effort".to_owned());
                 args.push(claude_eff.to_owned());
+            }
+            let fast_requested = opts.fast_mode
+                || opts.service_tier.eq_ignore_ascii_case("fast")
+                || opts.service_tier.eq_ignore_ascii_case("ultrafast");
+            let fast_allowed = model_meta
+                .is_none_or(|m| m.supports_fast || !m.service_tiers.is_empty());
+            let ultracode_allowed =
+                opts.ultracode && model_meta.is_none_or(|m| m.supports_ultracode);
+            if (fast_requested && fast_allowed) || ultracode_allowed {
+                let mut settings = serde_json::Map::new();
+                if fast_requested && fast_allowed {
+                    settings.insert("fastMode".to_owned(), Value::Bool(true));
+                }
+                if ultracode_allowed {
+                    settings.insert("ultracode".to_owned(), Value::Bool(true));
+                }
+                args.push("--settings".to_owned());
+                args.push(Value::Object(settings).to_string());
             }
             args.extend(extra);
             args
@@ -2284,13 +3817,25 @@ pub fn build_byos_cli_args(
                     "workspace-write"
                 }
             };
-            let mut args = vec![
-                "exec".to_owned(),
-                "--skip-git-repo-check".to_owned(),
-                "--ephemeral".to_owned(),
-                "-s".to_owned(),
-                sandbox.to_owned(),
-            ];
+            let mut args = if let Some(sid) = resume_id {
+                vec![
+                    "exec".to_owned(),
+                    "resume".to_owned(),
+                    sid.to_owned(),
+                    "--json".to_owned(),
+                    "--skip-git-repo-check".to_owned(),
+                    "-s".to_owned(),
+                    sandbox.to_owned(),
+                ]
+            } else {
+                vec![
+                    "exec".to_owned(),
+                    "--json".to_owned(),
+                    "--skip-git-repo-check".to_owned(),
+                    "-s".to_owned(),
+                    sandbox.to_owned(),
+                ]
+            };
             if has_model {
                 args.push("--model".to_owned());
                 args.push(model_id.to_owned());
@@ -2300,12 +3845,27 @@ pub fn build_byos_cli_args(
                 ReasoningEffort::Low => "low",
                 ReasoningEffort::Medium => "medium",
                 ReasoningEffort::High => "high",
-                ReasoningEffort::XHigh | ReasoningEffort::Max | ReasoningEffort::Ultrathink => {
-                    "xhigh"
-                }
+                ReasoningEffort::XHigh => "xhigh",
+                ReasoningEffort::Max | ReasoningEffort::Ultrathink => "max",
             };
             args.push("-c".to_owned());
             args.push(format!("model_reasoning_effort={codex_eff}"));
+            if opts.service_tier.eq_ignore_ascii_case("ultrafast") {
+                args.push("-c".to_owned());
+                args.push("service_tier=ultrafast".to_owned());
+            } else if opts.service_tier.eq_ignore_ascii_case("fast") || opts.fast_mode {
+                args.push("-c".to_owned());
+                args.push("service_tier=fast".to_owned());
+            }
+            if let Some(img_path) = opts
+                .snapshot_image_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            {
+                args.push("-i".to_owned());
+                args.push(img_path.to_owned());
+            }
             args.extend(extra);
             args.push(full_prompt.to_owned());
             args
@@ -2315,6 +3875,9 @@ pub fn build_byos_cli_args(
             if has_model {
                 args.push("--model".to_owned());
                 args.push(model_id.to_owned());
+            }
+            if opts.permission_mode == RuntimePermissionMode::FullAccess {
+                args.push("--yolo".to_owned());
             }
             args.extend(extra);
             args.push("-p".to_owned());
@@ -2339,22 +3902,58 @@ pub fn build_byos_cli_args(
     }
 }
 
-fn execute_external_byos_prompt_with_offline(
+/// Executes a live external BYOS CLI or ACP subprocess turn with real incremental streaming
+/// (`TurnStreamEvent`), `profile_dir` environment isolation, session resume, and `TurnCancelHandle`.
+pub fn execute_external_byos_prompt_streaming<F>(
+    provider: &ProviderInstance,
+    opts: &ByosPromptOptions,
+    prompt: &str,
+    market_context: &str,
+    cancel: Option<&TurnCancelHandle>,
+    on_event: F,
+) -> ByosStreamOutcome
+where
+    F: FnMut(TurnStreamEvent),
+{
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    execute_external_byos_prompt_streaming_inner(
+        provider,
+        opts,
+        prompt,
+        market_context,
+        offline,
+        Duration::from_secs(45),
+        cancel,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_external_byos_prompt_streaming_inner<F>(
     provider: &ProviderInstance,
     opts: &ByosPromptOptions,
     prompt: &str,
     market_context: &str,
     offline: bool,
-) -> Result<String, String> {
+    timeout: Duration,
+    cancel: Option<&TurnCancelHandle>,
+    mut on_event: F,
+) -> ByosStreamOutcome
+where
+    F: FnMut(TurnStreamEvent),
+{
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosStreamOutcome::Cancelled;
+    }
     if offline {
-        return Err("offline-acp-mode".to_owned());
+        return ByosStreamOutcome::Failed("offline-acp-mode".to_owned());
     }
     let bin = provider
         .effective_binary()
         .unwrap_or(&provider.binary)
         .trim();
     if bin.is_empty() || bin == "in-process" {
-        return Err("missing-external-binary".to_owned());
+        return ByosStreamOutcome::Failed("missing-external-binary".to_owned());
     }
 
     let full_prompt = format!(
@@ -2364,44 +3963,165 @@ fn execute_external_byos_prompt_with_offline(
         opts.effort.cli_flag_value(),
         opts.permission_mode.short_label(),
     );
-    let timeout = Duration::from_secs(45);
     let family = provider_driver_family(&provider.id);
+    let eff_env = effective_provider_env_vars(provider);
 
     if matches!(
         family,
         "antigravity" | "claude-code" | "codex" | "gemini-cli" | "opencode"
     ) {
         let args = build_byos_cli_args(provider, opts, &full_prompt);
-        let reply = run_cli_with_timeout_env(bin, &args, &provider.env_vars, timeout, false)?;
-        let low = reply.to_lowercase();
-        if low.contains("jetski: no output produced")
-            || low.starts_with("warning: --mode ")
-        {
-            return Err(format!(
-                "byos-cli-tool-denied: {}",
-                reply.chars().take(180).collect::<String>()
-            ));
+        match run_cli_streaming_cancellable(
+            bin,
+            &args,
+            &eff_env,
+            timeout,
+            family,
+            cancel,
+            on_event,
+        ) {
+            ByosStreamOutcome::Completed(res) => {
+                let low = res.text.to_lowercase();
+                if low.contains("jetski: no output produced")
+                    || low.starts_with("warning: --mode ")
+                {
+                    ByosStreamOutcome::Failed(format!(
+                        "byos-cli-tool-denied: {}",
+                        res.text.chars().take(180).collect::<String>()
+                    ))
+                } else {
+                    ByosStreamOutcome::Completed(res)
+                }
+            }
+            ByosStreamOutcome::Cancelled => ByosStreamOutcome::Cancelled,
+            ByosStreamOutcome::Failed(e) => ByosStreamOutcome::Failed(e),
         }
-        Ok(reply)
     } else {
         let (tx, rx) = mpsc::channel();
         let bin_owned = bin.to_owned();
         let mut acp_args = provider.acp_args.clone();
         acp_args.extend(parse_launch_args(&provider.launch_args));
+        let env_pairs: Vec<(String, String)> = eff_env
+            .iter()
+            .map(|ev| (ev.key.clone(), ev.value.clone()))
+            .collect();
+        let policy = AcpPermissionPolicy::from_runtime_mode(opts.permission_mode);
+        let cancel_clone = cancel.cloned();
         std::thread::spawn(move || {
             let arg_refs: Vec<&str> = acp_args.iter().map(String::as_str).collect();
-            let res = AcpStdioClient::spawn(&bin_owned, &arg_refs, ".")
-                .and_then(|mut client| client.prompt(&full_prompt))
-                .map(|entry| entry.text.trim().to_owned())
-                .map_err(|e| e.to_string());
+            let mcp_servers: Vec<Value> = crate::discover_galer_mcp_server().into_iter().collect();
+            let res = AcpStdioClient::spawn_with_options(
+                &bin_owned,
+                &arg_refs,
+                ".",
+                &mcp_servers,
+                &env_pairs,
+                cancel_clone.as_ref(),
+                policy,
+                None,
+            )
+            .and_then(|mut client| {
+                let sid = client.session_id.clone();
+                let entry = client.prompt(&full_prompt)?;
+                Ok((entry.text.trim().to_owned(), sid))
+            })
+            .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(reply)) if !reply.is_empty() => Ok(reply),
-            Ok(Ok(_)) => Err("acp-stdio-empty-output".to_owned()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("acp-stdio-timeout-45s".to_owned()),
+        let started = Instant::now();
+        loop {
+            if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                if let Some(handle) = cancel {
+                    handle.take_and_kill_child();
+                }
+                return ByosStreamOutcome::Cancelled;
+            }
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Ok((reply, sid))) if !reply.is_empty() => {
+                    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                        return ByosStreamOutcome::Cancelled;
+                    }
+                    if let Some(ref s) = sid {
+                        on_event(TurnStreamEvent::SessionId(s.clone()));
+                    }
+                    on_event(TurnStreamEvent::TextDelta(reply.clone()));
+                    return ByosStreamOutcome::Completed(StreamedByosResult {
+                        text: reply,
+                        thinking: None,
+                        session_id: sid,
+                        token_usage: None,
+                    });
+                }
+                Ok(Ok(_)) => {
+                    return ByosStreamOutcome::Failed("acp-stdio-empty-output".to_owned());
+                }
+                Ok(Err(e)) => {
+                    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                        return ByosStreamOutcome::Cancelled;
+                    }
+                    return ByosStreamOutcome::Failed(e);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if started.elapsed() >= timeout {
+                        if let Some(handle) = cancel {
+                            handle.take_and_kill_child();
+                        }
+                        return ByosStreamOutcome::Failed("acp-stdio-timeout-45s".to_owned());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+                        return ByosStreamOutcome::Cancelled;
+                    }
+                    return ByosStreamOutcome::Failed("acp-stdio-channel-closed".to_owned());
+                }
+            }
         }
+    }
+}
+
+fn execute_external_byos_prompt_with_offline_cancel(
+    provider: &ProviderInstance,
+    opts: &ByosPromptOptions,
+    prompt: &str,
+    market_context: &str,
+    offline: bool,
+    cancel: Option<&TurnCancelHandle>,
+) -> ByosExecOutcome {
+    match execute_external_byos_prompt_streaming_inner(
+        provider,
+        opts,
+        prompt,
+        market_context,
+        offline,
+        Duration::from_secs(45),
+        cancel,
+        |_| {},
+    ) {
+        ByosStreamOutcome::Completed(res) => ByosExecOutcome::Completed(res.text),
+        ByosStreamOutcome::Cancelled => ByosExecOutcome::Cancelled,
+        ByosStreamOutcome::Failed(e) => ByosExecOutcome::Failed(e),
+    }
+}
+
+fn execute_external_byos_prompt_with_offline(
+    provider: &ProviderInstance,
+    opts: &ByosPromptOptions,
+    prompt: &str,
+    market_context: &str,
+    offline: bool,
+) -> Result<String, String> {
+    match execute_external_byos_prompt_with_offline_cancel(
+        provider,
+        opts,
+        prompt,
+        market_context,
+        offline,
+        None,
+    ) {
+        ByosExecOutcome::Completed(reply) => Ok(reply),
+        ByosExecOutcome::Cancelled => Err("byos-cli-cancelled".to_owned()),
+        ByosExecOutcome::Failed(err) => Err(err),
     }
 }
 
@@ -2671,12 +4391,18 @@ fn probe_provider_auth_live_with_offline(
         };
     }
 
-    let cli_version = probe_cli_version(bin, &provider.env_vars);
+    let eff_env = effective_provider_env_vars(provider);
+    let profile_dir = provider
+        .profile_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cli_version = probe_cli_version(bin, &eff_env);
     let probe_timeout = Duration::from_secs(7);
     match provider_driver_family(&provider.id) {
         "claude-code" => {
             let args = vec!["auth".to_owned(), "status".to_owned()];
-            match run_cli_with_timeout_env(bin, &args, &provider.env_vars, probe_timeout, true) {
+            match run_cli_with_timeout_env(bin, &args, &eff_env, probe_timeout, true) {
                 Ok(out) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&out) {
                         let logged_in = v
@@ -2743,7 +4469,7 @@ fn probe_provider_auth_live_with_offline(
         }
         "codex" => {
             let args = vec!["login".to_owned(), "status".to_owned()];
-            match run_cli_with_timeout_env(bin, &args, &provider.env_vars, probe_timeout, true) {
+            match run_cli_with_timeout_env(bin, &args, &eff_env, probe_timeout, true) {
                 Ok(out) => {
                     let first_line = out.lines().next().unwrap_or(&out).trim().to_owned();
                     let ok = first_line.to_lowercase().contains("logged in");
@@ -2780,20 +4506,53 @@ fn probe_provider_auth_live_with_offline(
             }
         }
         "antigravity" => {
-            let models_args = vec!["models".to_owned()];
+            let mut models_args = vec!["models".to_owned()];
+            if let Some(dir) = profile_dir {
+                models_args.push("--gemini-dir".to_owned());
+                models_args.push(dir.to_owned());
+            }
             let discovered_models = run_cli_with_timeout_env(
                 bin,
                 &models_args,
-                &provider.env_vars,
+                &eff_env,
                 Duration::from_secs(8),
                 false,
             )
             .map(|out| parse_agy_models_output(&out))
             .unwrap_or_default();
 
-            let args = vec!["usage".to_owned()];
+            if !provider.usage_access {
+                let home = user_home_dir();
+                let (st, _) = detect_local_auth_in_home(
+                    &provider.id,
+                    true,
+                    home.as_deref(),
+                    profile_dir.map(Path::new),
+                    true,
+                );
+                let detail = if st == ProviderStatus::Ready {
+                    "Authenticated · Google account (usage access disabled)".to_owned()
+                } else {
+                    "Not authenticated · Sign in with Google (agy login)".to_owned()
+                };
+                return LiveProviderAuthProbe {
+                    provider_id: provider.id.clone(),
+                    status: st,
+                    auth_detail: detail,
+                    auth_methods: vec!["Google account".to_owned(), "Gemini API key".to_owned()],
+                    protocol_version: 1,
+                    cli_version,
+                    discovered_models,
+                };
+            }
+
+            let mut args = vec!["usage".to_owned()];
+            if let Some(dir) = profile_dir {
+                args.push("--gemini-dir".to_owned());
+                args.push(dir.to_owned());
+            }
             let agy_timeout = Duration::from_secs(16);
-            match run_cli_with_timeout_env(bin, &args, &provider.env_vars, agy_timeout, true) {
+            match run_cli_with_timeout_env(bin, &args, &eff_env, agy_timeout, true) {
                 Ok(out) => {
                     let mut summary_parts = Vec::new();
                     for line in out.lines().map(str::trim).filter(|l| !l.is_empty()).take(2) {
@@ -2858,7 +4617,7 @@ fn probe_provider_auth_live_with_offline(
             let discovered_models = run_cli_with_timeout_env(
                 bin,
                 &models_args,
-                &provider.env_vars,
+                &eff_env,
                 Duration::from_secs(6),
                 false,
             )
@@ -2866,7 +4625,7 @@ fn probe_provider_auth_live_with_offline(
             .unwrap_or_default();
 
             let args = vec!["auth".to_owned(), "list".to_owned()];
-            match run_cli_with_timeout_env(bin, &args, &provider.env_vars, probe_timeout, true) {
+            match run_cli_with_timeout_env(bin, &args, &eff_env, probe_timeout, true) {
                 Ok(out) => {
                     let empty_creds = out.to_lowercase().contains("0 credential")
                         || out.to_lowercase().contains("no credential");
@@ -2945,19 +4704,40 @@ fn probe_provider_auth_live_with_offline(
 }
 
 /// Launches the official interactive CLI OAuth sign-in flow for a BYOS provider (T3 Code pattern:
-/// the provider's own CLI drives browser OAuth / device code and persists its own auth store).
+/// the provider's own CLI drives browser OAuth / device code and persists its own auth store),
+/// propagating `profile_dir` isolation env vars and `--gemini-dir` when configured.
 pub fn launch_provider_signin(provider: &ProviderInstance) -> Result<String, String> {
-    let login_cmd = provider.login_command.trim();
-    if login_cmd.is_empty() {
+    let base_cmd = provider.login_command.trim();
+    if base_cmd.is_empty() {
         return Err(format!("No login command configured for {}", provider.label));
     }
+    let profile_dir = provider
+        .profile_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let login_cmd = if provider_driver_family(&provider.id) == "antigravity"
+        && let Some(dir) = profile_dir
+        && !base_cmd.contains("--gemini-dir")
+    {
+        format!("{base_cmd} --gemini-dir \"{dir}\"")
+    } else {
+        base_cmd.to_owned()
+    };
+    let eff_env = effective_provider_env_vars(provider);
     if cfg!(windows) {
         let title = format!("GALER Sign In — {}", provider.label);
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", &title, "cmd", "/K", login_cmd])
+        cmd.args(["/C", "start", &title, "cmd", "/K", &login_cmd])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for ev in &eff_env {
+            let k = ev.key.trim();
+            if !k.is_empty() {
+                cmd.env(k, &ev.value);
+            }
+        }
         apply_no_window(&mut cmd);
         cmd.spawn()
             .map_err(|e| format!("Failed to launch '{login_cmd}': {e}"))?;
@@ -2971,19 +4751,51 @@ pub fn launch_provider_signin(provider: &ProviderInstance) -> Result<String, Str
     }
 }
 
-/// Executes a provider's official CLI sign-out command (`agy logout`, `claude auth logout`, `codex logout`).
+/// Executes a provider's official CLI sign-out command (`agy logout`, `claude auth logout`, `codex logout`),
+/// honoring `profile_dir` isolation env vars and `--gemini-dir`.
 pub fn run_provider_signout(provider: &ProviderInstance) -> Result<String, String> {
     let Some(bin) = provider.effective_binary() else {
         return Err(format!("{} binary not installed", provider.label));
     };
-    let args: Vec<String> = match provider_driver_family(&provider.id) {
+    let mut args: Vec<String> = match provider_driver_family(&provider.id) {
         "antigravity" | "codex" => vec!["logout".to_owned()],
         "claude-code" => vec!["auth".to_owned(), "logout".to_owned()],
         "opencode" => vec!["auth".to_owned(), "logout".to_owned()],
         _ => return Err(format!("Sign-out is managed by `{}` CLI directly.", provider.binary)),
     };
-    let _ = run_cli_with_timeout_env(bin, &args, &provider.env_vars, Duration::from_secs(8), true);
+    if provider_driver_family(&provider.id) == "antigravity"
+        && let Some(dir) = provider
+            .profile_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        args.push("--gemini-dir".to_owned());
+        args.push(dir.to_owned());
+    }
+    let eff_env = effective_provider_env_vars(provider);
+    let _ = run_cli_with_timeout_env(bin, &args, &eff_env, Duration::from_secs(8), true);
     Ok(format!("Signed out of {}. Click Probe to verify.", provider.label))
+}
+
+/// Executes a live external BYOS local CLI or stdio ACP subprocess turn with full T3 runtime options
+/// and real cancellation support via [`TurnCancelHandle`].
+pub fn execute_external_byos_prompt_cancellable(
+    provider: &ProviderInstance,
+    opts: &ByosPromptOptions,
+    prompt: &str,
+    market_context: &str,
+    cancel: &TurnCancelHandle,
+) -> ByosExecOutcome {
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    execute_external_byos_prompt_with_offline_cancel(
+        provider,
+        opts,
+        prompt,
+        market_context,
+        offline,
+        Some(cancel),
+    )
 }
 
 /// Executes a live external BYOS local CLI or stdio ACP subprocess turn with full T3 runtime options.
@@ -2995,6 +4807,176 @@ pub fn execute_external_byos_prompt_with_options(
 ) -> Result<String, String> {
     let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
     execute_external_byos_prompt_with_offline(provider, opts, prompt, market_context, offline)
+}
+
+/// Executes all 4 `TradingAgents` specialists from [`crate::trading_agents::SPECIALIST_SPECS`]
+/// in parallel via `std::thread::scope` when at least one enabled BYOS provider is `Ready` and
+/// `GALER_OFFLINE_ACP` is not set. Any specialist whose provider is unavailable, offline, or fails
+/// falls back honestly to `"Rust Quant Engine · Deterministic"`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_specialist_swarm(
+    providers: &[ProviderInstance],
+    symbol: &str,
+    timeframe: &str,
+    goal: &str,
+    evidence_block: &str,
+    prior_lessons: Option<&str>,
+    snapshot_path: Option<&str>,
+    permission_mode: RuntimePermissionMode,
+    cancel: Option<&TurnCancelHandle>,
+) -> Vec<SpecialistSwarmOutput> {
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    let ready_providers: Vec<&ProviderInstance> = if offline {
+        Vec::new()
+    } else {
+        providers
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.status == ProviderStatus::Ready
+                    && p.effective_binary()
+                        .is_some_and(|b| !b.is_empty() && b != "in-process")
+            })
+            .collect()
+    };
+
+    if ready_providers.is_empty() || cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return crate::trading_agents::SPECIALIST_SPECS
+            .iter()
+            .map(|spec| SpecialistSwarmOutput {
+                spec_id: spec.id.to_owned(),
+                label: spec.label.to_owned(),
+                text: String::new(),
+                provider_id: "rust-quant-engine".to_owned(),
+                model_id: "deterministic".to_owned(),
+                model_badge: "Rust Quant Engine · Deterministic".to_owned(),
+                used_external_llm: false,
+                elapsed_ms: 0,
+            })
+            .collect();
+    }
+
+    let timeout = Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = crate::trading_agents::SPECIALIST_SPECS
+            .iter()
+            .enumerate()
+            .map(|(idx, spec)| {
+                let chosen = ready_providers
+                    .iter()
+                    .copied()
+                    .find(|p| provider_driver_family(&p.id) == spec.provider_hint)
+                    .or_else(|| ready_providers.get(idx % ready_providers.len()).copied());
+                let prompt = crate::trading_agents::build_specialist_prompt(
+                    spec,
+                    symbol,
+                    timeframe,
+                    goal,
+                    evidence_block,
+                    prior_lessons,
+                    snapshot_path,
+                );
+                let snapshot_owned = snapshot_path.map(str::to_owned);
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let Some(prov) = chosen else {
+                        return SpecialistSwarmOutput {
+                            spec_id: spec.id.to_owned(),
+                            label: spec.label.to_owned(),
+                            text: String::new(),
+                            provider_id: "rust-quant-engine".to_owned(),
+                            model_id: "deterministic".to_owned(),
+                            model_badge: "Rust Quant Engine · Deterministic".to_owned(),
+                            used_external_llm: false,
+                            elapsed_ms: 0,
+                        };
+                    };
+                    let model_id = if prov.default_model_id.is_empty() {
+                        prov.models
+                            .first()
+                            .map_or_else(|| "default".to_owned(), |m| m.id.clone())
+                    } else {
+                        prov.default_model_id.clone()
+                    };
+                    let opts = ByosPromptOptions {
+                        model_id: model_id.clone(),
+                        effort: ReasoningEffort::Medium,
+                        permission_mode: if permission_mode == RuntimePermissionMode::PlanOnly {
+                            RuntimePermissionMode::PlanOnly
+                        } else {
+                            RuntimePermissionMode::ApprovalRequired
+                        },
+                        fast_mode: false,
+                        service_tier: "Standard".to_owned(),
+                        ultracode: false,
+                        context_window_override: None,
+                        resume_session_id: None,
+                        snapshot_image_path: snapshot_owned,
+                    };
+                    match execute_external_byos_prompt_streaming_inner(
+                        prov,
+                        &opts,
+                        &prompt,
+                        evidence_block,
+                        false,
+                        timeout,
+                        cancel,
+                        |_| {},
+                    ) {
+                        ByosStreamOutcome::Completed(res) if !res.text.trim().is_empty() => {
+                            let elapsed_ms =
+                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            SpecialistSwarmOutput {
+                                spec_id: spec.id.to_owned(),
+                                label: spec.label.to_owned(),
+                                text: res.text,
+                                provider_id: prov.id.clone(),
+                                model_id: model_id.clone(),
+                                model_badge: format!("{} · {}", prov.label, model_id),
+                                used_external_llm: true,
+                                elapsed_ms,
+                            }
+                        }
+                        _ => {
+                            let elapsed_ms =
+                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            SpecialistSwarmOutput {
+                                spec_id: spec.id.to_owned(),
+                                label: spec.label.to_owned(),
+                                text: String::new(),
+                                provider_id: "rust-quant-engine".to_owned(),
+                                model_id: "deterministic".to_owned(),
+                                model_badge: "Rust Quant Engine · Deterministic".to_owned(),
+                                used_external_llm: false,
+                                elapsed_ms,
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                let fallback_spec = crate::trading_agents::SPECIALIST_SPECS.get(idx);
+                let (sid, slabel) = fallback_spec.map_or(("specialist", "Specialist"), |s| {
+                    (s.id, s.label)
+                });
+                h.join().unwrap_or_else(|_| SpecialistSwarmOutput {
+                    spec_id: sid.to_owned(),
+                    label: slabel.to_owned(),
+                    text: String::new(),
+                    provider_id: "rust-quant-engine".to_owned(),
+                    model_id: "deterministic".to_owned(),
+                    model_badge: "Rust Quant Engine · Deterministic".to_owned(),
+                    used_external_llm: false,
+                    elapsed_ms: 0,
+                })
+            })
+            .collect()
+    })
 }
 
 /// Executes a live external BYOS local CLI or stdio ACP subprocess turn with default options.
@@ -3077,8 +5059,16 @@ pub fn compute_live_technicals(engine: &mut GalerEngine) -> LiveQuantAnalysis {
             || sym.split(':').nth(1).unwrap_or(&sym).to_owned(),
             |s| s.symbol_part().to_owned(),
         );
-    let timeframe = engine.active_timeframe().label();
-    let live_feed_source = engine.live_feed_source.clone();
+    let active_tf = engine.active_timeframe();
+    let timeframe = active_tf.label();
+    let active_has_live = active_inst
+        .as_ref()
+        .is_some_and(|s| engine.has_live_series(s, active_tf));
+    let live_feed_source = if !active_has_live && engine.is_feed_live() {
+        "Synthetic PRNG Fallback (Pending Live Sync)".to_owned()
+    } else {
+        engine.live_feed_source.clone()
+    };
 
     let bars: Vec<Bar> = engine
         .active_series()
@@ -3138,7 +5128,7 @@ pub fn compute_live_technicals(engine: &mut GalerEngine) -> LiveQuantAnalysis {
 
     let mut venues = Vec::new();
     if let Some(ref inst) = active_inst {
-        for book in engine.liquidity.books_for(inst) {
+        for book in engine.liquidity.fresh_books_for(inst) {
             let formatted = format_venue_display(book.venue.as_str());
             if !formatted.is_empty() && !venues.contains(&formatted) {
                 venues.push(formatted);
@@ -3148,17 +5138,45 @@ pub fn compute_live_technicals(engine: &mut GalerEngine) -> LiveQuantAnalysis {
     let nbbo = active_inst
         .as_ref()
         .and_then(|s| engine.liquidity.nbbo(s).ok());
-    let best_bid = nbbo.as_ref().map(|n| n.best_bid);
-    let best_bid_venue = nbbo
-        .as_ref()
-        .map(|n| format_venue_display(n.best_bid_venue.as_str()));
-    let best_ask = nbbo.as_ref().map(|n| n.best_ask);
-    let best_ask_venue = nbbo
-        .as_ref()
-        .map(|n| format_venue_display(n.best_ask_venue.as_str()));
-    let mid_price = nbbo.as_ref().map(|n| n.mid_price);
-    let spread_bps = nbbo.as_ref().map(|n| n.spread_bps);
-    let venue_count = nbbo.as_ref().map_or(venues.len(), |n| n.venue_count);
+    let (best_bid, best_bid_venue, best_ask, best_ask_venue, mid_price, spread_bps, venue_count) =
+        if let Some(ref n) = nbbo {
+            (
+                Some(n.best_bid),
+                Some(format_venue_display(n.best_bid_venue.as_str())),
+                Some(n.best_ask),
+                Some(format_venue_display(n.best_ask_venue.as_str())),
+                Some(n.mid_price),
+                Some(n.spread_bps),
+                n.venue_count,
+            )
+        } else if let Some(ref q) = quote
+            && q.bid.is_finite()
+            && q.ask.is_finite()
+            && q.bid > 0.0
+            && q.ask > 0.0
+        {
+            let mid = (q.bid + q.ask) * 0.5;
+            let sp_bps = if mid > 0.0 {
+                ((q.ask - q.bid) / mid) * 10_000.0
+            } else {
+                0.0
+            };
+            let exchange_lbl = sym
+                .split_once(':')
+                .map_or("L1 Quote", |(ex, _)| ex)
+                .to_owned();
+            (
+                Some(q.bid),
+                Some(format!("{exchange_lbl} L1")),
+                Some(q.ask),
+                Some(format!("{exchange_lbl} L1")),
+                Some(mid),
+                Some(sp_bps),
+                0,
+            )
+        } else {
+            (None, None, None, None, None, None, venues.len())
+        };
 
     let open_positions_count = engine
         .router
@@ -3501,7 +5519,7 @@ impl AgentOrchestrator {
         } else {
             ready_providers.join(", ")
         };
-        let (default_pid, default_mid, default_model_name) =
+        let (default_pid, default_mid, _default_model_name) =
             preferred_default_provider(&providers);
 
         let tech = compute_live_technicals(engine);
@@ -3552,7 +5570,7 @@ impl AgentOrchestrator {
                     tech.bar_count
                 )),
                 tool_calls: vec![discover_tc],
-                model_badge: format!("{default_model_name} · High"),
+                model_badge: "Rust Quant Engine · Ready".to_owned(),
                 elapsed_ms: 4,
                 child_swarm_summary: None,
                 quiz: None,
@@ -3563,6 +5581,8 @@ impl AgentOrchestrator {
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         }];
 
         Self {
@@ -3573,7 +5593,11 @@ impl AgentOrchestrator {
             definitions: default_workflow_definitions(),
             runs: Vec::new(),
             last_probe: None,
+            decision_memory: DecisionMemory::new(),
+            latest_snapshot_path: None,
             next_seq: 2,
+            active_turns: BTreeMap::new(),
+            cancelled_turn_ids: BTreeSet::new(),
         }
     }
 
@@ -3614,6 +5638,11 @@ impl AgentOrchestrator {
         } else {
             0.0
         };
+        let atr_stop_dist = tech
+            .atr_14
+            .map_or_else(|| (vwap_px * 0.008).max(0.01), |a| (a * 1.5).max(0.01));
+        let seeded_sl = (vwap_px - atr_stop_dist).max(0.01);
+        let seeded_tp = vwap_px + atr_stop_dist * 2.5;
         let atr_stop_str = tech.atr_14.map_or_else(
             || "ATR warming up".to_owned(),
             |a| {
@@ -3686,13 +5715,15 @@ impl AgentOrchestrator {
                 ultracode: false,
                 context_window_override: None,
                 active_subagent_status: None,
+                native_session_id: None,
+                token_usage: None,
             },
             AgentThread {
                 id: w1_id.clone(),
                 title: format!("{sym_short} Structure Scanner"),
                 role: "Structure Scanner".to_owned(),
-                provider_id: "claude-code".to_owned(),
-                model_id: "claude-sonnet-5-5".to_owned(),
+                provider_id: "rust-quant-engine".to_owned(),
+                model_id: "deterministic".to_owned(),
                 effort: ReasoningEffort::High,
                 permission_mode: RuntimePermissionMode::PlanOnly,
                 fast_mode: false,
@@ -3720,7 +5751,7 @@ impl AgentOrchestrator {
                         "completed",
                         format!("{} · {} trades ({:+.2}%)", tech.supertrend_bias(), bt.total_trades, bt.net_profit_pct),
                     )],
-                    model_badge: "Claude Sonnet 5.5 · High".to_owned(),
+                    model_badge: "Rust Quant Engine · Deterministic".to_owned(),
                     elapsed_ms: 420,
                     child_swarm_summary: None,
                     quiz: None,
@@ -3731,16 +5762,18 @@ impl AgentOrchestrator {
                 ultracode: false,
                 context_window_override: None,
                 active_subagent_status: None,
+                native_session_id: None,
+                token_usage: None,
             },
             AgentThread {
                 id: w2_id.clone(),
                 title: format!("{sym_short} NBBO Liquidity"),
                 role: "NBBO Liquidity Analyst".to_owned(),
-                provider_id: "codex".to_owned(),
-                model_id: "gpt-6.3-astra".to_owned(),
+                provider_id: "rust-quant-engine".to_owned(),
+                model_id: "deterministic".to_owned(),
                 effort: ReasoningEffort::High,
                 permission_mode: RuntimePermissionMode::PlanOnly,
-                fast_mode: true,
+                fast_mode: false,
                 status: ThreadStatus::Completed,
                 parent_thread_id: Some(coord_id.clone()),
                 entries: vec![RichTurnEntry {
@@ -3757,24 +5790,26 @@ impl AgentOrchestrator {
                         "completed",
                         format!("{leg_count} legs · VWAP ${} · {slip_bps:.2} bps", format_px(vwap_px)),
                     )],
-                    model_badge: "GPT-6.3 Astra · High ⚡".to_owned(),
+                    model_badge: "Rust Quant Engine · Deterministic".to_owned(),
                     elapsed_ms: 310,
                     child_swarm_summary: None,
                     quiz: None,
                 }],
                 pending_approval: None,
                 queued_prompts: Vec::new(),
-                service_tier: "Fast".to_owned(),
+                service_tier: "Standard".to_owned(),
                 ultracode: false,
                 context_window_override: None,
                 active_subagent_status: None,
+                native_session_id: None,
+                token_usage: None,
             },
             AgentThread {
                 id: w3_id.clone(),
                 title: "Risk & Sizing Guard".to_owned(),
                 role: "Risk & Sizing Guard".to_owned(),
-                provider_id: "gemini-cli".to_owned(),
-                model_id: "gemini-2.5-pro".to_owned(),
+                provider_id: "rust-quant-engine".to_owned(),
+                model_id: "deterministic".to_owned(),
                 effort: ReasoningEffort::Medium,
                 permission_mode: RuntimePermissionMode::PlanOnly,
                 fast_mode: false,
@@ -3794,7 +5829,7 @@ impl AgentOrchestrator {
                         "completed",
                         format!("PASS · {margin_pct:.1}% margin · {slip_bps:.2} bps"),
                     )],
-                    model_badge: "Gemini 2.5 Pro · Med".to_owned(),
+                    model_badge: "Rust Quant Engine · Deterministic".to_owned(),
                     elapsed_ms: 280,
                     child_swarm_summary: None,
                     quiz: None,
@@ -3805,6 +5840,8 @@ impl AgentOrchestrator {
                 ultracode: false,
                 context_window_override: None,
                 active_subagent_status: None,
+                native_session_id: None,
+                token_usage: None,
             },
         ];
 
@@ -3833,7 +5870,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(w1_id.clone()),
                     agent_role: Some("Structure Scanner".to_owned()),
-                    provider_id: Some("claude-code".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some(format!("Bias: {}", tech.supertrend_bias())),
                     started_at: "2m ago".to_owned(),
                 },
@@ -3848,7 +5885,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(w2_id.clone()),
                     agent_role: Some("NBBO Liquidity Analyst".to_owned()),
-                    provider_id: Some("codex".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some(format!("Slippage {slip_bps:.2} bps")),
                     started_at: "1m ago".to_owned(),
                 },
@@ -3862,7 +5899,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(w3_id.clone()),
                     agent_role: Some("Risk & Sizing Guard".to_owned()),
-                    provider_id: Some("gemini-cli".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some("Risk check PASSED".to_owned()),
                     started_at: "48s ago".to_owned(),
                 },
@@ -3896,8 +5933,10 @@ impl AgentOrchestrator {
                 name: "approve-paper-execution".to_owned(),
                 title: format!("Approve {leg_count}-Venue Paper Route for {sym_short}?"),
                 prompt: format!(
-                    "Swarm consensus (3/3 agents PASS): BUY 0.50 {sym_short} routed across {route_venues_str} (live NBBO: {live_venues_str}) @ VWAP ${} (est. slippage {slip_bps:.2} bps, {margin_pct:.1}% equity). Choose execution action:",
+                    "Deterministic quant consensus (3/3 workers PASS): BUY 0.50 {sym_short} routed across {route_venues_str} (live NBBO: {live_venues_str}) @ VWAP ${} (SL ${} / TP ${}, est. slippage {slip_bps:.2} bps, {margin_pct:.1}% equity). Choose execution action:",
                     format_px(vwap_px),
+                    format_px(seeded_sl),
+                    format_px(seeded_tp),
                 ),
                 kind: "approval".to_owned(),
                 choices: vec![
@@ -3922,13 +5961,17 @@ impl AgentOrchestrator {
                 ],
                 asked_at: "30s ago".to_owned(),
                 thread_id: Some(coord_id.clone()),
+                order_side: Some("buy".to_owned()),
+                risk_verdict: Some("PASS".to_owned()),
+                stop_loss: Some(seeded_sl),
+                take_profit: Some(seeded_tp),
             }],
             children: vec![
                 WorkflowRun {
                     run_id: "run-001-a".to_owned(),
                     workflow: "structure-scanner".to_owned(),
                     version: 1,
-                    title: "Worker · Structure Scanner (Claude)".to_owned(),
+                    title: "Worker · Structure Scanner (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!("{} · RSI {rsi_text}", tech.supertrend_bias())),
@@ -3943,7 +5986,7 @@ impl AgentOrchestrator {
                             detail: None,
                             thread_id: Some(w1_id.clone()),
                             agent_role: Some("Structure Scanner".to_owned()),
-                            provider_id: Some("claude-code".to_owned()),
+                            provider_id: Some("rust-quant-engine".to_owned()),
                             result_summary: Some(format!("{} bars", tech.bar_count)),
                             started_at: "2m ago".to_owned(),
                         },
@@ -3955,7 +5998,7 @@ impl AgentOrchestrator {
                             detail: None,
                             thread_id: Some(w1_id),
                             agent_role: Some("Structure Scanner".to_owned()),
-                            provider_id: Some("claude-code".to_owned()),
+                            provider_id: Some("rust-quant-engine".to_owned()),
                             result_summary: Some(format!("{} FVGs · {} OBs", tech.fvg_total(), tech.ob_total())),
                             started_at: "1m ago".to_owned(),
                         },
@@ -3970,7 +6013,7 @@ impl AgentOrchestrator {
                     run_id: "run-001-b".to_owned(),
                     workflow: "nbbo-liquidity".to_owned(),
                     version: 1,
-                    title: "Worker · NBBO Liquidity (Codex)".to_owned(),
+                    title: "Worker · NBBO Liquidity (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!("VWAP ${} · {slip_bps:.2} bps", format_px(vwap_px))),
@@ -3985,7 +6028,7 @@ impl AgentOrchestrator {
                             detail: None,
                             thread_id: Some(w2_id.clone()),
                             agent_role: Some("NBBO Liquidity Analyst".to_owned()),
-                            provider_id: Some("codex".to_owned()),
+                            provider_id: Some("rust-quant-engine".to_owned()),
                             result_summary: Some(format!("{} venues ({live_venues_str})", tech.venue_count)),
                             started_at: "1m ago".to_owned(),
                         },
@@ -3997,7 +6040,7 @@ impl AgentOrchestrator {
                             detail: None,
                             thread_id: Some(w2_id),
                             agent_role: Some("NBBO Liquidity Analyst".to_owned()),
-                            provider_id: Some("codex".to_owned()),
+                            provider_id: Some("rust-quant-engine".to_owned()),
                             result_summary: Some(format!("{leg_count} legs ready")),
                             started_at: "52s ago".to_owned(),
                         },
@@ -4012,7 +6055,7 @@ impl AgentOrchestrator {
                     run_id: "run-001-c".to_owned(),
                     workflow: "risk-guard".to_owned(),
                     version: 1,
-                    title: "Worker · Risk Guard (Gemini)".to_owned(),
+                    title: "Worker · Risk Guard (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!("{margin_pct:.1}% equity · {atr_stop_str}")),
@@ -4026,7 +6069,7 @@ impl AgentOrchestrator {
                         detail: None,
                         thread_id: Some(w3_id),
                         agent_role: Some("Risk & Sizing Guard".to_owned()),
-                        provider_id: Some("gemini-cli".to_owned()),
+                        provider_id: Some("rust-quant-engine".to_owned()),
                         result_summary: Some("PASS".to_owned()),
                         started_at: "48s ago".to_owned(),
                     }],
@@ -4151,7 +6194,11 @@ impl AgentOrchestrator {
             definitions: default_workflow_definitions(),
             runs: vec![run_1, run_2, run_3],
             last_probe: None,
+            decision_memory: DecisionMemory::new(),
+            latest_snapshot_path: None,
             next_seq: 10,
+            active_turns: BTreeMap::new(),
+            cancelled_turn_ids: BTreeSet::new(),
         }
     }
 
@@ -4388,6 +6435,8 @@ impl AgentOrchestrator {
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         });
         self.active_thread_id = id.clone();
         id
@@ -4494,6 +6543,7 @@ impl AgentOrchestrator {
             service_tier,
             ultracode,
             context_window_override,
+            native_session_id,
         ) = match self.active_thread() {
             Some(t) => (
                 t.id.clone(),
@@ -4510,6 +6560,7 @@ impl AgentOrchestrator {
                 },
                 t.ultracode,
                 t.context_window_override.clone(),
+                t.native_session_id.clone(),
             ),
             None => {
                 let (def_pid, def_mid, def_mname) = preferred_default_provider(&self.providers);
@@ -4523,6 +6574,7 @@ impl AgentOrchestrator {
                     false,
                     "Standard".to_owned(),
                     false,
+                    None,
                     None,
                 )
             }
@@ -4569,18 +6621,36 @@ impl AgentOrchestrator {
 
         let lower = trimmed.to_lowercase();
         let wants_paper_exec = crate::tools::is_imperative_order_request(trimmed);
-        let side = if lower.contains("sell") || lower.contains("short") {
-            "sell"
-        } else {
-            "buy"
-        };
-        let qty = trimmed
-            .split_whitespace()
-            .find_map(|tok| tok.parse::<f64>().ok())
-            .filter(|q| q.is_finite() && *q > 0.0)
+        let parsed_order = crate::tools::parse_order_intent(trimmed);
+        let side = parsed_order.as_ref().map_or_else(
+            || {
+                if lower.contains("sell") || lower.contains("short") {
+                    "sell"
+                } else {
+                    "buy"
+                }
+            },
+            |i| i.side.as_str(),
+        );
+        let qty = parsed_order
+            .as_ref()
+            .map(|i| i.quantity)
+            .or_else(|| {
+                trimmed
+                    .split_whitespace()
+                    .find_map(|tok| tok.parse::<f64>().ok())
+                    .filter(|q| q.is_finite() && *q > 0.0)
+            })
             .unwrap_or(0.5);
+        let order_sl = parsed_order.as_ref().and_then(|i| i.stop_loss);
+        let order_tp = parsed_order.as_ref().and_then(|i| i.take_profit);
 
         let tech = compute_live_technicals(engine);
+        let order_sym = parsed_order
+            .as_ref()
+            .and_then(|i| i.symbol.as_deref())
+            .and_then(|raw| crate::tools::resolve_instrument_id_opt(engine, raw))
+            .map_or_else(|| tech.sym.clone(), |id| id.as_str().to_owned());
 
         // T3 Supervised (`ApprovalRequired`) & `AutoAcceptEdits`: financial order execution pauses
         // behind Approve / Allow Session / Decline. Chart drawing, indicators, Pine v6, and alerts run live!
@@ -4593,7 +6663,7 @@ impl AgentOrchestrator {
             let plan_val = engine
                 .dispatch(
                     "router:plan",
-                    json!({ "symbol": tech.sym, "side": side, "quantity": qty }),
+                    json!({ "symbol": order_sym, "side": side, "quantity": qty }),
                 )
                 .ok();
             let plan = parse_route_plan(plan_val.as_ref(), &tech, qty);
@@ -4602,14 +6672,35 @@ impl AgentOrchestrator {
             } else {
                 plan.venues.join(", ")
             };
+            let mut exec_payload = if !plan.plan_id.is_empty() {
+                json!({ "planId": plan.plan_id })
+            } else {
+                json!({ "symbol": order_sym, "side": side, "quantity": qty })
+            };
+            if let Some(obj) = exec_payload.as_object_mut() {
+                if let Some(sl) = order_sl {
+                    obj.insert("stopLoss".to_owned(), json!(sl));
+                }
+                if let Some(tp) = order_tp {
+                    obj.insert("takeProfit".to_owned(), json!(tp));
+                }
+            }
+            let bracket_summary = match (order_sl, order_tp) {
+                (Some(sl), Some(tp)) => {
+                    format!(" · SL ${} / TP ${}", format_px(sl), format_px(tp))
+                }
+                (Some(sl), None) => format!(" · SL ${}", format_px(sl)),
+                (None, Some(tp)) => format!(" · TP ${}", format_px(tp)),
+                (None, None) => String::new(),
+            };
             let approval = PendingApproval {
                 request_id: req_id,
-                title: format!("Execute Paper {} {qty:.2} {}", side.to_uppercase(), tech.sym),
+                title: format!("Execute Paper {} {qty:.3} {order_sym}", side.to_uppercase()),
                 tool_name: "router:executePaper".to_owned(),
                 command_id: "router:executePaper".to_owned(),
-                payload: json!({ "planId": plan.plan_id }),
+                payload: exec_payload,
                 summary: format!(
-                    "{}-venue smart route ({} across {venues_str}) · Est. VWAP ${} · Slippage {:.2} bps",
+                    "{}-venue smart route ({} across {venues_str}) · Est. VWAP ${} · Slippage {:.2} bps{bracket_summary}",
                     plan.leg_count,
                     plan.plan_id,
                     format_px(plan.vwap_price),
@@ -4631,11 +6722,18 @@ impl AgentOrchestrator {
             tc.category = ToolCategory::Execution;
             tc.elapsed_ms = 12;
             tc.args_json = approval.payload.clone();
-            tc.key_metrics = vec![
-                ToolMetricBadge::new("Order", format!("{} {qty:.2}", side.to_uppercase()), "warn"),
+            let mut metrics = vec![
+                ToolMetricBadge::new("Order", format!("{} {qty:.3}", side.to_uppercase()), "warn"),
                 ToolMetricBadge::new("VWAP", format!("${}", format_px(plan.vwap_price)), "neutral"),
                 ToolMetricBadge::new("Slip", format!("{:.2} bps", plan.slippage_bps), "neutral"),
             ];
+            if let Some(sl) = order_sl {
+                metrics.push(ToolMetricBadge::new("SL", format!("${}", format_px(sl)), "negative"));
+            }
+            if let Some(tp) = order_tp {
+                metrics.push(ToolMetricBadge::new("TP", format!("${}", format_px(tp)), "positive"));
+            }
+            tc.key_metrics = metrics;
             if let Some(t) = self.active_thread_mut() {
                 t.status = ThreadStatus::NeedsApproval;
                 t.pending_approval = Some(approval);
@@ -4649,13 +6747,48 @@ impl AgentOrchestrator {
                         perm.label()
                     )),
                     tool_calls: vec![tc],
-                    model_badge: badge,
+                    model_badge: "GALER Executor · Supervised".to_owned(),
                     elapsed_ms: 12,
                     child_swarm_summary: None,
                     quiz: None,
                 });
             }
             return AsyncPromptPrep::Immediate("Awaiting approval in composer".to_owned());
+        }
+
+        // FullAccess imperative paper order execution: execute immediately via ACP router with
+        // exact side, quantity, SL, and TP (do not require literal "execute"/"paper" substring,
+        // and never offload to a BYOS CLI that could double-execute).
+        if perm == RuntimePermissionMode::FullAccess && wants_paper_exec {
+            let started = Instant::now();
+            let (reply_opt, acp_thoughts, acp_tools) =
+                self.run_acp_prompt_step(acp, engine, session_id, trimmed);
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let reply_text = reply_opt.unwrap_or_else(|| {
+                format!(
+                    "Executed FullAccess paper order: {} {qty:.3} {order_sym}.",
+                    side.to_uppercase()
+                )
+            });
+            let thinking_txt = if acp_thoughts.is_empty() {
+                Some("FullAccess permission active: executed paper route with brackets immediately.".to_owned())
+            } else {
+                Some(acp_thoughts.join(" "))
+            };
+            if let Some(t) = self.active_thread_mut() {
+                t.status = ThreadStatus::Idle;
+                t.entries.push(RichTurnEntry {
+                    role: "GALER Executor".to_owned(),
+                    text: reply_text.clone(),
+                    thinking: thinking_txt,
+                    tool_calls: acp_tools,
+                    model_badge: "GALER Executor · Full Access".to_owned(),
+                    elapsed_ms: elapsed_ms.max(1),
+                    child_swarm_summary: None,
+                    quiz: None,
+                });
+            }
+            return AsyncPromptPrep::Immediate(reply_text);
         }
 
         // Mark active thread as `Working` before running local tools / offloading BYOS CLI
@@ -4670,12 +6803,23 @@ impl AgentOrchestrator {
         let mut thinking_notes: Vec<String> = Vec::new();
         let mut fallback_tool_calls: Vec<crate::tools::AgentToolCall> = Vec::new();
         let mut tools_already_executed = false;
+        let mut switched_timeframe: Option<String> = None;
+        let mut needs_live_sync = false;
+        let mut synthetic_tf_warning: Option<String> = None;
 
         if perm == RuntimePermissionMode::PlanOnly && wants_paper_exec {
             let plan_res = engine.dispatch(
                 "router:plan",
-                json!({ "symbol": tech.sym, "side": side, "quantity": qty }),
+                json!({ "symbol": order_sym, "side": side, "quantity": qty }),
             );
+            let bracket_note = match (order_sl, order_tp) {
+                (Some(sl), Some(tp)) => {
+                    format!(" · SL ${} / TP ${}", format_px(sl), format_px(tp))
+                }
+                (Some(sl), None) => format!(" · SL ${}", format_px(sl)),
+                (None, Some(tp)) => format!(" · TP ${}", format_px(tp)),
+                (None, None) => String::new(),
+            };
             let plan_summary = match plan_res {
                 Ok(v) => {
                     let plan = parse_route_plan(Some(&v), &tech, qty);
@@ -4690,10 +6834,9 @@ impl AgentOrchestrator {
                         0.0
                     };
                     format!(
-                        "Proposed {}-venue {} plan on {} ({qty:.2} @ VWAP ${}, net ${}, slip {:.2} bps across {venues_str}; notional ${:.2} = {margin_pct:.1}% of paper equity). Switch Permissions from Plan -> Supervised or Full Access to execute.",
+                        "Proposed {}-venue {} plan on {order_sym} ({qty:.3} @ VWAP ${}, net ${}, slip {:.2} bps across {venues_str}; notional ${:.2} = {margin_pct:.1}% of paper equity{bracket_note}). Switch Permissions from Plan -> Supervised or Full Access to execute.",
                         plan.leg_count,
                         side.to_uppercase(),
-                        tech.sym,
                         format_px(plan.vwap_price),
                         format_px(plan.net_vwap_price),
                         plan.slippage_bps,
@@ -4713,7 +6856,7 @@ impl AgentOrchestrator {
             tc.category = ToolCategory::Execution;
             tc.key_metrics = vec![
                 ToolMetricBadge::new("Mode", "Plan-Only", "accent"),
-                ToolMetricBadge::new("Order", format!("{} {qty:.2}", side.to_uppercase()), "neutral"),
+                ToolMetricBadge::new("Order", format!("{} {qty:.3}", side.to_uppercase()), "neutral"),
             ];
             tool_calls.push(tc);
             local_sections.push(plan_summary);
@@ -4758,24 +6901,21 @@ impl AgentOrchestrator {
                 tool_calls.extend(acp_tools);
             }
             tools_already_executed = true;
-        } else if wants_paper_exec {
-            // FullAccess paper execution
-            let (reply_opt, acp_thoughts, acp_tools) =
-                self.run_acp_prompt_step(acp, engine, session_id, trimmed);
-            if let Some(reply) = reply_opt {
-                local_sections.push(reply);
-            }
-            thinking_notes.extend(acp_thoughts);
-            tool_calls.extend(acp_tools);
-            tools_already_executed = true;
         } else {
             // Auto-switch chart timeframe BEFORE computing pivots/market_context when the user
             // names a timeframe naturally (e.g. "analyze what next move trends for 15mins"),
-            // so BOTH external BYOS CLIs and local chart drawings analyze real target-TF candles!
+            // and transparently flag synthetic PRNG fallback bars if live candles for the new
+            // timeframe are not yet cached!
             if perm != RuntimePermissionMode::PlanOnly
                 && let Some(req_tf) = crate::tools::detect_requested_timeframe(trimmed)
                 && !tech.timeframe.eq_ignore_ascii_case(req_tf)
             {
+                let parsed_req_tf = galer_types::Timeframe::parse(req_tf).ok();
+                let target_has_live = parsed_req_tf.is_some_and(|tf_val| {
+                    engine
+                        .active_symbol()
+                        .is_some_and(|s| engine.has_live_series(&s, tf_val))
+                });
                 let sw = crate::tools::execute_tool_call(
                     engine,
                     &crate::tools::AgentToolCall {
@@ -4785,9 +6925,19 @@ impl AgentOrchestrator {
                     perm,
                 );
                 tool_calls.push(sw.tool_call);
+                switched_timeframe = Some(req_tf.to_owned());
+                if !target_has_live {
+                    needs_live_sync = true;
+                    let warn_msg = format!(
+                        "Data Warning: Switched {} to {req_tf}, which currently holds synthetic PRNG fallback bars pending live market sync — do not treat these bars as live market data.",
+                        tech.sym_short
+                    );
+                    thinking_notes.push(warn_msg.clone());
+                    synthetic_tf_warning = Some(warn_msg);
+                }
             }
 
-            // Unified 32-tool Vela/TradingAgents planner (S/R hlines, trendlines, channels, Fibs,
+            // Unified 32-tool GALER/TradingAgents planner (S/R hlines, trendlines, channels, Fibs,
             // FVG/OB zones, Long/Short R:R setups, annotations, clear/list drawings, 27 indicators,
             // Pine v6 backtest, alerts, symbol/TF switching, chart snapshots)!
             let planned = crate::tools::plan_algorithmic_tools_for_prompt(engine, trimmed);
@@ -4902,9 +7052,26 @@ impl AgentOrchestrator {
             && !lower.contains("momentum");
 
         let mut fallback_quiz: Option<ChatQuiz> = None;
+        let mut recalled_lessons: Option<String> = None;
+        let latest_bar_ms = engine
+            .active_series()
+            .ok()
+            .and_then(|s| s.iter().last().map(|b| b.time_ms))
+            .unwrap_or(0);
+        if fresh_tech.close > 0.0 {
+            let _ = self.settle_decision_memory(&fresh_tech.sym, fresh_tech.close);
+        }
         if !is_pure_cmd && !is_pure_theme {
             let comm_started = Instant::now();
             let committee = crate::trading_agents::run_trading_agents_committee(engine, trimmed, perm);
+            recalled_lessons = self.recall_decision_lessons(&fresh_tech.sym, 3);
+            let _ = self.record_decision_from_committee(
+                &fresh_tech.sym,
+                &fresh_tech.timeframe,
+                fresh_tech.close,
+                latest_bar_ms,
+                &committee,
+            );
             local_sections.insert(0, committee.executive_synthesis.clone());
             let mut tc = TurnToolCall::simple(
                 format!(
@@ -4957,6 +7124,12 @@ impl AgentOrchestrator {
             }
         }
 
+        let is_synthetic_data = needs_live_sync
+            || !engine.active_series_is_live()
+            || crate::tools::is_offline_feed_source(&fresh_tech.live_feed_source);
+        if let Some(ref warn_msg) = synthetic_tf_warning {
+            local_sections.insert(0, warn_msg.clone());
+        }
         let local_fallback_text = local_sections.join("\n\n");
         let local_thinking = if thinking_notes.is_empty() {
             format!(
@@ -4966,10 +7139,46 @@ impl AgentOrchestrator {
         } else {
             thinking_notes.join(" ")
         };
-        let market_context =
+        let snapshot_image_path = self.latest_rendered_snapshot_path();
+        let conversation_history = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| build_conversation_history_context(t, 6));
+        let family_supports_native_resume = matches!(
+            provider_driver_family(&provider.id),
+            "claude-code" | "codex"
+        );
+        let mut market_context =
             crate::tools::build_byos_tool_context_for_prompt(engine, trimmed, perm);
+        if let Some(ref lessons) = recalled_lessons {
+            market_context.push_str("\n\n=== DECISION MEMORY (RECALLED PAST LESSONS) ===\n");
+            market_context.push_str(lessons);
+        }
+        if let Some(ref snap_path) = snapshot_image_path {
+            market_context.push_str(&format!(
+                "\n\n=== CAPTURED CHART SNAPSHOT ===\nLatest rendered chart PNG: {snap_path}"
+            ));
+        }
+        if (native_session_id.is_none() || !family_supports_native_resume)
+            && let Some(ref hist) = conversation_history
+        {
+            market_context.push_str("\n\n");
+            market_context.push_str(hist);
+        }
+        if let Some(ref warn_msg) = synthetic_tf_warning {
+            market_context = format!("[SYNTHETIC PRNG DATA WARNING] {warn_msg}\n\n{market_context}");
+        }
+
+        self.next_seq = self.next_seq.saturating_add(1);
+        let turn_id = self.next_seq;
+        let cancel_handle = TurnCancelHandle::new(turn_id);
+        self.active_turns
+            .insert(turn_id, (thread_id.clone(), cancel_handle.clone()));
 
         AsyncPromptPrep::Background(BgPromptJob {
+            turn_id,
+            cancel_handle,
             thread_id,
             provider,
             model_id,
@@ -4988,7 +7197,90 @@ impl AgentOrchestrator {
             local_thinking,
             model_badge: badge,
             fallback_quiz,
+            is_synthetic_data,
+            needs_live_sync,
+            switched_timeframe,
+            native_session_id,
+            snapshot_image_path,
         })
+    }
+
+    /// Cancels a specific in-flight background turn by `turn_id`: immediately kills any spawned
+    /// BYOS CLI / ACP child process, records `turn_id` in `cancelled_turn_ids` so any late
+    /// completion is silently discarded without appending entries or running `galer-tools`, and
+    /// transitions its thread back to `ThreadStatus::Idle` if no newer turn is running on it.
+    pub fn cancel_turn(&mut self, turn_id: u64) -> bool {
+        self.cancelled_turn_ids.insert(turn_id);
+        let Some((thread_id, handle)) = self.active_turns.remove(&turn_id) else {
+            return false;
+        };
+        handle.cancel();
+        let still_working_other = self
+            .active_turns
+            .values()
+            .any(|(tid, _)| tid == &thread_id);
+        if !still_working_other
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && t.status == ThreadStatus::Working
+        {
+            t.status = ThreadStatus::Idle;
+        }
+        true
+    }
+
+    /// Cancels every in-flight background turn on the currently active thread, immediately killing
+    /// any spawned CLI/ACP subprocesses and returning the cancelled `turn_id`s.
+    pub fn cancel_active_thread_turns(&mut self) -> Vec<u64> {
+        let active_id = self.active_thread_id.clone();
+        let matching_ids: Vec<u64> = self
+            .active_turns
+            .iter()
+            .filter_map(|(&tid, (thr_id, _))| (thr_id == &active_id).then_some(tid))
+            .collect();
+        for &tid in &matching_ids {
+            let _ = self.cancel_turn(tid);
+        }
+        if let Some(t) = self.active_thread_mut()
+            && t.status == ThreadStatus::Working
+        {
+            t.status = ThreadStatus::Idle;
+        }
+        matching_ids
+    }
+
+    /// Returns `true` if `turn_id` has been explicitly cancelled.
+    pub fn is_turn_cancelled(&self, turn_id: u64) -> bool {
+        self.cancelled_turn_ids.contains(&turn_id)
+    }
+
+    /// Returns the latest active `turn_id` currently running on `thread_id`, if any.
+    pub fn active_turn_id_for_thread(&self, thread_id: &str) -> Option<u64> {
+        self.active_turns
+            .iter()
+            .rev()
+            .find_map(|(&tid, (thr_id, _))| (thr_id == thread_id).then_some(tid))
+    }
+
+    /// Recomputes a [`BgPromptJob`]'s market context, deterministic fallback synthesis, and
+    /// AI Decision quiz after fresh live candles have been ingested into `engine` (e.g. following
+    /// a timeframe switch in `begin_async_prompt`).
+    pub fn refresh_job_after_live_sync(&self, engine: &mut GalerEngine, job: &mut BgPromptJob) {
+        let fresh_tech = compute_live_technicals(engine);
+        let committee = crate::trading_agents::run_trading_agents_committee(
+            engine,
+            &job.prompt,
+            job.permission_mode,
+        );
+        job.market_context = crate::tools::build_byos_tool_context_for_prompt(
+            engine,
+            &job.prompt,
+            job.permission_mode,
+        );
+        job.local_fallback_text = committee.executive_synthesis.clone();
+        job.fallback_quiz = Some(crate::tools::build_ai_decision_quiz(engine, &committee));
+        job.is_synthetic_data = !engine.active_series_is_live()
+            || crate::tools::is_offline_feed_source(&fresh_tech.live_feed_source);
+        job.needs_live_sync = !engine.active_series_is_live();
     }
 
     fn run_acp_prompt_step(
@@ -5067,13 +7359,50 @@ impl AgentOrchestrator {
         (reply, thoughts, tools)
     }
 
-    /// Executes a [`BgPromptJob`] off-thread with zero `&self` or `&mut GalerEngine` borrows.
-    ///
-    /// If the selected provider is a `Ready` external BYOS CLI (Antigravity, Claude Code, Codex,
-    /// Gemini CLI, OpenCode, or custom stdio ACP agent), invokes [`execute_external_byos_prompt_with_options`]
-    /// and falls back cleanly to live pure-Rust quant synthesis if the CLI fails or offline mode is active.
-    pub fn run_background_prompt_job(job: BgPromptJob) -> BgPromptOutcome {
+    /// Executes a [`BgPromptJob`] off-thread with zero `&self` or `&mut GalerEngine` borrows,
+    /// streaming incremental [`TurnStreamEvent`] deltas over `tx` as the local BYOS CLI responds.
+    pub fn run_background_prompt_job_streaming(
+        job: BgPromptJob,
+        tx: mpsc::Sender<TurnStreamEvent>,
+    ) -> BgPromptOutcome {
+        Self::run_background_prompt_job_with_callback(job, move |evt| {
+            let _ = tx.send(evt);
+        })
+    }
+
+    /// Executes a [`BgPromptJob`] off-thread and invokes `on_event` for every live
+    /// [`TurnStreamEvent`] emitted by the external BYOS CLI or fallback quant engine.
+    pub fn run_background_prompt_job_with_callback<F>(
+        job: BgPromptJob,
+        mut on_event: F,
+    ) -> BgPromptOutcome
+    where
+        F: FnMut(TurnStreamEvent) + Send,
+    {
         let started = Instant::now();
+        let make_cancelled = |elapsed_ms: u64| BgPromptOutcome {
+            turn_id: job.turn_id,
+            state: BgTurnState::Cancelled,
+            thread_id: job.thread_id.clone(),
+            permission_mode: job.permission_mode,
+            text: String::new(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            fallback_tool_calls: Vec::new(),
+            tools_already_executed: true,
+            model_badge: String::new(),
+            elapsed_ms,
+            used_external_cli: false,
+            status_banner: "Cancelled in-flight turn".to_owned(),
+            quiz: None,
+            native_session_id: job.native_session_id.clone(),
+            token_usage: None,
+        };
+
+        if job.cancel_handle.is_cancelled() {
+            return make_cancelled(0);
+        }
+
         let default_banner = if job.local_thinking.starts_with("Plan-only") {
             "Plan-only response generated".to_owned()
         } else {
@@ -5083,22 +7412,38 @@ impl AgentOrchestrator {
         let mut tool_calls = job.tool_calls;
 
         if job.provider.status == ProviderStatus::Ready {
+            on_event(TurnStreamEvent::Status(format!(
+                "Running {} ({})...",
+                job.provider.label, job.model_id
+            )));
             let opts = ByosPromptOptions {
                 model_id: job.model_id.clone(),
                 effort: job.effort,
                 permission_mode: job.permission_mode,
+                fast_mode: job.fast_mode,
                 service_tier: job.service_tier.clone(),
                 ultracode: job.ultracode,
                 context_window_override: job.context_window_override.clone(),
+                resume_session_id: job.native_session_id.clone(),
+                snapshot_image_path: job.snapshot_image_path.clone(),
             };
-            match execute_external_byos_prompt_with_options(
+            match execute_external_byos_prompt_streaming(
                 &job.provider,
                 &opts,
                 &job.prompt,
                 &job.market_context,
+                Some(&job.cancel_handle),
+                &mut on_event,
             ) {
-                Ok(cli_reply) => {
+                ByosStreamOutcome::Cancelled => {
                     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    return make_cancelled(elapsed_ms);
+                }
+                ByosStreamOutcome::Completed(streamed) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    if job.cancel_handle.is_cancelled() {
+                        return make_cancelled(elapsed_ms);
+                    }
                     let mut tc = TurnToolCall::simple(
                         format!("BYOS CLI · {}", job.provider.label),
                         format!("byos:{}", job.provider.id),
@@ -5107,26 +7452,47 @@ impl AgentOrchestrator {
                     );
                     tc.category = ToolCategory::Agent;
                     tc.elapsed_ms = elapsed_ms;
-                    tc.key_metrics = vec![
+                    let mut metrics = vec![
                         ToolMetricBadge::new("Model", job.model_id.clone(), "accent"),
                         ToolMetricBadge::new("Effort", job.effort.short_label(), "neutral"),
                         ToolMetricBadge::new("Latency", format!("{elapsed_ms}ms"), "neutral"),
                     ];
+                    if let Some((inp, out)) = streamed.token_usage {
+                        metrics.push(ToolMetricBadge::new(
+                            "Tokens",
+                            format!("{inp}in/{out}out"),
+                            "neutral",
+                        ));
+                    }
+                    tc.key_metrics = metrics;
                     tool_calls.push(tc);
-                    let thinking = format!(
-                        "{} Executed live local BYOS CLI ({} · {} · effort={}, tier={}, ultracode={}).",
-                        job.local_thinking,
-                        job.provider.label,
-                        job.model_id,
-                        job.effort.label(),
-                        job.service_tier,
-                        job.ultracode,
-                    );
+                    let thinking_body = match streamed.thinking {
+                        Some(ref th) if !th.is_empty() => format!(
+                            "{th}\n{} Executed live local BYOS CLI ({} · {} · effort={}, tier={}, ultracode={}).",
+                            job.local_thinking,
+                            job.provider.label,
+                            job.model_id,
+                            job.effort.label(),
+                            job.service_tier,
+                            job.ultracode,
+                        ),
+                        _ => format!(
+                            "{} Executed live local BYOS CLI ({} · {} · effort={}, tier={}, ultracode={}).",
+                            job.local_thinking,
+                            job.provider.label,
+                            job.model_id,
+                            job.effort.label(),
+                            job.service_tier,
+                            job.ultracode,
+                        ),
+                    };
                     return BgPromptOutcome {
+                        turn_id: job.turn_id,
+                        state: BgTurnState::Completed,
                         thread_id: job.thread_id,
                         permission_mode: job.permission_mode,
-                        text: cli_reply,
-                        thinking: Some(thinking.trim().to_owned()),
+                        text: streamed.text,
+                        thinking: Some(thinking_body.trim().to_owned()),
                         tool_calls,
                         fallback_tool_calls: job.fallback_tool_calls,
                         tools_already_executed: job.tools_already_executed,
@@ -5138,15 +7504,28 @@ impl AgentOrchestrator {
                             job.provider.label
                         ),
                         quiz: job.fallback_quiz,
+                        native_session_id: streamed.session_id.or(job.native_session_id),
+                        token_usage: streamed.token_usage,
                     };
                 }
-                Err(reason) => {
+                ByosStreamOutcome::Failed(reason) => {
                     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    if job.cancel_handle.is_cancelled() {
+                        return make_cancelled(elapsed_ms);
+                    }
+                    on_event(TurnStreamEvent::Status(format!(
+                        "BYOS fallback to Rust Quant Engine ({reason})"
+                    )));
+                    if !job.local_fallback_text.is_empty() {
+                        on_event(TurnStreamEvent::TextDelta(job.local_fallback_text.clone()));
+                    }
                     let thinking = format!(
                         "{} (BYOS CLI fallback: {reason})",
                         job.local_thinking
                     );
                     return BgPromptOutcome {
+                        turn_id: job.turn_id,
+                        state: BgTurnState::Fallback,
                         thread_id: job.thread_id,
                         permission_mode: job.permission_mode,
                         text: job.local_fallback_text,
@@ -5154,20 +7533,28 @@ impl AgentOrchestrator {
                         tool_calls,
                         fallback_tool_calls: job.fallback_tool_calls,
                         tools_already_executed: job.tools_already_executed,
-                        model_badge: job.model_badge,
+                        model_badge: "Rust Quant Engine · Deterministic".to_owned(),
                         elapsed_ms,
                         used_external_cli: false,
                         status_banner: default_banner,
                         quiz: job.fallback_quiz,
+                        native_session_id: job.native_session_id,
+                        token_usage: None,
                     };
                 }
             }
         }
 
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if job.cancel_handle.is_cancelled() {
+            return make_cancelled(elapsed_ms);
+        }
+        if !job.local_fallback_text.is_empty() {
+            on_event(TurnStreamEvent::TextDelta(job.local_fallback_text.clone()));
+        }
         let thinking = Some(
             format!(
-                "{} ({} status: {} — synthesized via live TradingAgents engine)",
+                "{} ({} status: {} — synthesized via deterministic Rust Quant Engine)",
                 job.local_thinking,
                 job.provider.label,
                 job.provider.status.label(),
@@ -5177,6 +7564,8 @@ impl AgentOrchestrator {
         );
 
         BgPromptOutcome {
+            turn_id: job.turn_id,
+            state: BgTurnState::Fallback,
             thread_id: job.thread_id,
             permission_mode: job.permission_mode,
             text: job.local_fallback_text,
@@ -5184,17 +7573,31 @@ impl AgentOrchestrator {
             tool_calls,
             fallback_tool_calls: job.fallback_tool_calls,
             tools_already_executed: job.tools_already_executed,
-            model_badge: job.model_badge,
+            model_badge: "Rust Quant Engine · Deterministic".to_owned(),
             elapsed_ms,
             used_external_cli: false,
             status_banner: default_banner,
             quiz: job.fallback_quiz,
+            native_session_id: job.native_session_id,
+            token_usage: None,
         }
+    }
+
+    /// Executes a [`BgPromptJob`] off-thread with zero `&self` or `&mut GalerEngine` borrows.
+    ///
+    /// If the selected provider is a `Ready` external BYOS CLI (Antigravity, Claude Code, Codex,
+    /// Gemini CLI, OpenCode, or custom stdio ACP agent), invokes [`execute_external_byos_prompt_streaming`]
+    /// and falls back cleanly to live pure-Rust quant synthesis if the CLI fails or offline mode is active.
+    pub fn run_background_prompt_job(job: BgPromptJob) -> BgPromptOutcome {
+        Self::run_background_prompt_job_with_callback(job, |_| {})
     }
 
     /// Commits a completed [`BgPromptOutcome`] AND executes any structured ` ```galer-tools ... ``` `
     /// JSON tool calls emitted by external BYOS CLIs (`Claude Code`, `Codex`, `Gemini`, `OpenCode`)
     /// or deferred fallback charting tools live against [`GalerEngine`]!
+    ///
+    /// If the turn was cancelled (via [`TurnCancelHandle::cancel`] or [`AgentOrchestrator::cancel_turn`]),
+    /// returns immediately with zero tool mutations and zero transcript entries appended.
     ///
     /// Returns `(status_banner, symbol_changed)`.
     pub fn finish_async_prompt_with_engine(
@@ -5202,6 +7605,20 @@ impl AgentOrchestrator {
         engine: &mut GalerEngine,
         mut outcome: BgPromptOutcome,
     ) -> (String, bool) {
+        self.active_turns.remove(&outcome.turn_id);
+        if outcome.is_cancelled() || self.is_turn_cancelled(outcome.turn_id) {
+            let still_working_other = self
+                .active_turns
+                .values()
+                .any(|(tid, _)| tid == &outcome.thread_id);
+            if !still_working_other
+                && let Some(t) = self.threads.iter_mut().find(|t| t.id == outcome.thread_id)
+                && t.status == ThreadStatus::Working
+            {
+                t.status = ThreadStatus::Idle;
+            }
+            return ("Cancelled in-flight turn".to_owned(), false);
+        }
         let mut symbol_changed = false;
         let mut pending_appr: Option<PendingApproval> = None;
         let mut executed_results: Vec<crate::tools::ToolExecResult> = Vec::new();
@@ -5310,12 +7727,37 @@ impl AgentOrchestrator {
 
     /// Commits a completed [`BgPromptOutcome`] onto its target thread, transitions the thread
     /// back to `ThreadStatus::Idle`, and returns `outcome.status_banner`.
+    /// Silently discards cancelled turns without appending any entry.
     pub fn finish_async_prompt(&mut self, outcome: BgPromptOutcome) -> String {
+        self.active_turns.remove(&outcome.turn_id);
+        if outcome.is_cancelled() || self.is_turn_cancelled(outcome.turn_id) {
+            let still_working_other = self
+                .active_turns
+                .values()
+                .any(|(tid, _)| tid == &outcome.thread_id);
+            if !still_working_other
+                && let Some(t) = self.threads.iter_mut().find(|t| t.id == outcome.thread_id)
+                && t.status == ThreadStatus::Working
+            {
+                t.status = ThreadStatus::Idle;
+            }
+            return "Cancelled in-flight turn".to_owned();
+        }
         if let Some(thread) = self
             .threads
             .iter_mut()
             .find(|t| t.id == outcome.thread_id)
         {
+            if let Some(sid) = outcome.native_session_id
+                && !sid.trim().is_empty()
+            {
+                thread.native_session_id = Some(sid);
+            }
+            if let Some((inp, out)) = outcome.token_usage {
+                let (prev_in, prev_out) = thread.token_usage.unwrap_or((0, 0));
+                thread.token_usage =
+                    Some((prev_in.saturating_add(inp), prev_out.saturating_add(out)));
+            }
             let role = thread.provider_id.clone();
             thread.entries.push(RichTurnEntry {
                 role,
@@ -5474,6 +7916,45 @@ impl AgentOrchestrator {
         let sym = tech.sym.clone();
         let sym_short = tech.sym_short.clone();
         let tf = tech.timeframe.clone();
+        let latest_bar_ms = engine
+            .active_series()
+            .ok()
+            .and_then(|s| s.iter().last().map(|b| b.time_ms))
+            .unwrap_or(0);
+        if tech.close > 0.0 {
+            let _ = self.settle_decision_memory(&sym, tech.close);
+        }
+        let prior_lessons = self.recall_decision_lessons(&sym, 3);
+        let _ = self.record_decision_from_committee(
+            &sym,
+            &tf,
+            tech.close,
+            latest_bar_ms,
+            &committee,
+        );
+        let snapshot_path = self.latest_rendered_snapshot_path();
+        let specialist_outputs = run_parallel_specialist_swarm(
+            &self.providers,
+            &sym,
+            &tf,
+            goal,
+            &committee.evidence_block,
+            prior_lessons.as_deref(),
+            snapshot_path.as_deref(),
+            active_perm,
+            None,
+        );
+        let find_spec = |id: &str| -> Option<&SpecialistSwarmOutput> {
+            specialist_outputs.iter().find(|s| s.spec_id == id)
+        };
+        let sp_quant = find_spec("quant");
+        let sp_macro = find_spec("macro-liquidity");
+        let sp_debate = find_spec("thesis-review");
+        let sp_risk = find_spec("risk");
+        let live_llm_count = specialist_outputs
+            .iter()
+            .filter(|s| s.used_external_llm)
+            .count();
 
         // Automatically mark key Resistance & Support pivot levels on chart when not in Plan-Only!
         let mut swarm_chart_marked = false;
@@ -5516,23 +7997,49 @@ impl AgentOrchestrator {
             active_perm,
         );
 
-        // Compute real ATR-sized quantity from `committee.sized_units` (clamped cleanly within policy)
+        // Respect Risk Gate VETO and directional verdict (BUY/OVERWEIGHT vs SELL/UNDERWEIGHT vs HOLD).
+        // NEVER hardcode `"side": "buy"`, NEVER overwrite VETO with `"PASS"`, and NEVER substitute 0.5 qty.
+        let is_veto = committee.risk_verdict.eq_ignore_ascii_case("VETO");
+        let order_side: Option<&str> = if is_veto {
+            None
+        } else {
+            match committee.rating {
+                crate::trading_agents::InstitutionalRating::Buy
+                | crate::trading_agents::InstitutionalRating::Overweight => Some("buy"),
+                crate::trading_agents::InstitutionalRating::Sell
+                | crate::trading_agents::InstitutionalRating::Underweight => Some("sell"),
+                crate::trading_agents::InstitutionalRating::Hold => None,
+            }
+        };
+        let direction_label = match (is_veto, order_side) {
+            (true, _) => "HOLD (VETO)",
+            (false, Some("buy")) => "BUY",
+            (false, Some("sell")) => "SELL",
+            _ => "HOLD",
+        };
+
         let ref_px = tech.reference_price().max(1e-6);
         let max_policy_units = (engine.router.policy.max_order_notional * 0.85) / ref_px;
-        let raw_units = if committee.sized_units.is_finite() && committee.sized_units > 0.0 {
-            committee.sized_units
+        let (sized_qty, half_qty) = if is_veto || order_side.is_none() {
+            (0.0, 0.0)
+        } else if committee.sized_units.is_finite() && committee.sized_units > 0.0 {
+            let full = ((committee.sized_units.min(max_policy_units) * 10_000.0).round() / 10_000.0)
+                .max(0.0001);
+            let half = ((full * 0.5 * 10_000.0).round() / 10_000.0).max(0.0001);
+            (full, half)
         } else {
-            0.5
+            (0.0, 0.0)
         };
-        let sized_qty = ((raw_units.min(max_policy_units) * 10_000.0).round() / 10_000.0).max(0.01);
-        let half_qty = ((sized_qty * 0.5 * 10_000.0).round() / 10_000.0).max(0.01);
 
-        let plan_val = engine
-            .dispatch(
-                "router:plan",
-                json!({ "symbol": sym, "side": "buy", "quantity": sized_qty }),
-            )
-            .ok();
+        let plan_val = match order_side {
+            Some(side_str) if sized_qty > 0.0 => engine
+                .dispatch(
+                    "router:plan",
+                    json!({ "symbol": sym, "side": side_str, "quantity": sized_qty }),
+                )
+                .ok(),
+            _ => None,
+        };
         let plan = parse_route_plan(plan_val.as_ref(), &tech, sized_qty);
         let vwap = plan.vwap_price;
         let net_vwap = plan.net_vwap_price;
@@ -5543,6 +8050,23 @@ impl AgentOrchestrator {
             live_venues_str.clone()
         } else {
             plan.venues.join(", ")
+        };
+
+        let stop_dist_eff = committee.atr_stop_dist.max(vwap * 0.005).max(0.01);
+        let (planned_sl, planned_tp) = match order_side {
+            Some("buy") if sized_qty > 0.0 => (
+                Some((vwap - stop_dist_eff).max(0.01)),
+                Some(vwap + stop_dist_eff * 2.5),
+            ),
+            Some("sell") if sized_qty > 0.0 => (
+                Some(vwap + stop_dist_eff),
+                Some((vwap - stop_dist_eff * 2.5).max(0.01)),
+            ),
+            _ => (None, None),
+        };
+        let bracket_text = match (planned_sl, planned_tp) {
+            (Some(sl), Some(tp)) => format!("SL ${} / TP ${}", format_px(sl), format_px(tp)),
+            _ => "Flat (no active bracket)".to_owned(),
         };
 
         let bt_val = engine.dispatch("quant:backtest", json!({})).ok();
@@ -5610,8 +8134,24 @@ impl AgentOrchestrator {
         };
         let max_slip = engine.router.policy.max_slippage_bps;
         let max_notional = engine.router.policy.max_order_notional;
-        let risk_pass = slip <= max_slip && order_notional <= max_notional;
-        let risk_verdict = if risk_pass { "PASS" } else { "WARN" };
+        let router_risk_ok = slip <= max_slip && order_notional <= max_notional;
+        let risk_verdict: &str = if is_veto {
+            "VETO"
+        } else if !router_risk_ok {
+            "WARN"
+        } else if committee.risk_verdict.eq_ignore_ascii_case("REDUCE_50PCT") {
+            "REDUCE_50PCT"
+        } else {
+            "PASS"
+        };
+        let risk_pass = risk_verdict == "PASS";
+        let risk_tone = if is_veto {
+            "negative"
+        } else if risk_pass {
+            "positive"
+        } else {
+            "warn"
+        };
         let atr_stop_str = tech.atr_14.map_or_else(
             || "ATR(14) warming up".to_owned(),
             |a| {
@@ -5621,7 +8161,10 @@ impl AgentOrchestrator {
                 } else {
                     0.0
                 };
-                let stop_px = (vwap - stop_dist).max(0.0);
+                let stop_px = match order_side {
+                    Some("sell") => vwap + stop_dist,
+                    _ => (vwap - stop_dist).max(0.01),
+                };
                 format!(
                     "ATR(14) ${} -> 1.5x stop distance ${} ({stop_pct:.2}%, stop ~${})",
                     format_px(a),
@@ -5667,12 +8210,19 @@ impl AgentOrchestrator {
             ),
             ToolMetricBadge::new("Sharpe", format!("{:.2}", bt.sharpe_ratio), "neutral"),
         ];
+        let quant_prov = sp_quant.map_or("rust-quant-engine", |s| s.provider_id.as_str());
+        let quant_model = sp_quant.map_or("deterministic", |s| s.model_id.as_str());
+        let quant_badge = sp_quant.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let quant_llm_note = sp_quant
+            .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
+            .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
+            .unwrap_or_default();
         self.threads.push(AgentThread {
             id: t_quant.clone(),
             title: format!("Swarm · Quant Research ({sym_short})"),
             role: "Quant Research".to_owned(),
-            provider_id: "claude-code".to_owned(),
-            model_id: "claude-sonnet-5-5".to_owned(),
+            provider_id: quant_prov.to_owned(),
+            model_id: quant_model.to_owned(),
             effort: ReasoningEffort::High,
             permission_mode: RuntimePermissionMode::PlanOnly,
             fast_mode: false,
@@ -5681,7 +8231,7 @@ impl AgentOrchestrator {
             entries: vec![RichTurnEntry {
                 role: "Quant Research".to_owned(),
                 text: format!(
-                    "Swarm task ({goal}): Analyzed {sym_short} {tf} ({} bars, close ${}). {} (EMA20 {ema20_str}, EMA50 {ema50_str}) | RSI-14 {rsi_str} | MACD hist {macd_hist_str} | Supertrend {st_str} | SMC {} FVGs / {} OBs. Pine v6 {bt_summary_str}.\n\n{}",
+                    "Swarm task ({goal}): Analyzed {sym_short} {tf} ({} bars, close ${}). {} (EMA20 {ema20_str}, EMA50 {ema50_str}) | RSI-14 {rsi_str} | MACD hist {macd_hist_str} | Supertrend {st_str} | SMC {} FVGs / {} OBs. Pine v6 {bt_summary_str}.\n\n{}{quant_llm_note}",
                     tech.bar_count,
                     format_px(tech.close),
                     tech.ema_alignment(),
@@ -5693,8 +8243,8 @@ impl AgentOrchestrator {
                     "Computed live EMA-20/50 alignment, RSI-14, MACD(12,26,9), Supertrend(10,3), SMC FVG/OB zones, and Pine v6 strategy backtest KPIs.".to_owned(),
                 ),
                 tool_calls: vec![quant_tc],
-                model_badge: "Claude Sonnet 5.5 · High".to_owned(),
-                elapsed_ms,
+                model_badge: quant_badge.to_owned(),
+                elapsed_ms: sp_quant.map_or(elapsed_ms, |s| s.elapsed_ms.max(elapsed_ms)),
                 child_swarm_summary: None,
                 quiz: None,
             }],
@@ -5704,13 +8254,15 @@ impl AgentOrchestrator {
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         });
 
         // 2. Worker 2: Macro & Liquidity
         let mut macro_tc = TurnToolCall::simple(
-            format!("Compute {leg_count}-Venue NBBO Split ({sized_qty:.4})"),
+            format!("Compute {leg_count}-Venue NBBO Split ({direction_label} {sized_qty:.4})"),
             "router:plan",
-            if plan.available { "completed" } else { "fallback" },
+            if plan.available { "completed" } else { "skipped" },
             format!(
                 "Mid {nbbo_mid_str} ({nbbo_spread_str}) · VWAP ${} · {slip:.2} bps",
                 format_px(vwap)
@@ -5721,26 +8273,34 @@ impl AgentOrchestrator {
         macro_tc.agent_role = Some("Macro & Liquidity".to_owned());
         macro_tc.elapsed_ms = elapsed_ms;
         macro_tc.key_metrics = vec![
+            ToolMetricBadge::new("Direction", direction_label, "accent"),
             ToolMetricBadge::new("Size", format!("{sized_qty:.4} {sym_short}"), "accent"),
             ToolMetricBadge::new("VWAP", format!("${}", format_px(vwap)), "neutral"),
             ToolMetricBadge::new("Slip", format!("{slip:.2} bps"), "neutral"),
             ToolMetricBadge::new("Venues", format!("{}", tech.venue_count), "neutral"),
         ];
+        let macro_prov = sp_macro.map_or("rust-quant-engine", |s| s.provider_id.as_str());
+        let macro_model = sp_macro.map_or("deterministic", |s| s.model_id.as_str());
+        let macro_badge = sp_macro.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let macro_llm_note = sp_macro
+            .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
+            .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
+            .unwrap_or_default();
         self.threads.push(AgentThread {
             id: t_macro.clone(),
             title: format!("Swarm · Macro & Liquidity ({sym_short})"),
             role: "Macro & Liquidity".to_owned(),
-            provider_id: "codex".to_owned(),
-            model_id: "gpt-6.3-astra".to_owned(),
+            provider_id: macro_prov.to_owned(),
+            model_id: macro_model.to_owned(),
             effort: ReasoningEffort::High,
             permission_mode: RuntimePermissionMode::PlanOnly,
-            fast_mode: true,
+            fast_mode: false,
             status: ThreadStatus::Completed,
             parent_thread_id: Some(parent_thr.clone()),
             entries: vec![RichTurnEntry {
                 role: "Macro & Liquidity".to_owned(),
                 text: format!(
-                    "Live NBBO for {sym_short}: {top_of_book_str}, mid {nbbo_mid_str}, spread {nbbo_spread_str} across {} live venues [{live_venues_str}]. ATR-sized smart route for {sized_qty:.4} {sym_short} ({leg_count} leg(s) via {route_venues_str}): VWAP ${} (net ${}, fees ${:.2}), slippage {slip:.2} bps.\n\n{}",
+                    "Live NBBO for {sym_short}: {top_of_book_str}, mid {nbbo_mid_str}, spread {nbbo_spread_str} across {} live venues [{live_venues_str}]. ATR-sized smart route ({direction_label}) for {sized_qty:.4} {sym_short} ({leg_count} leg(s) via {route_venues_str}): VWAP ${} (net ${}, fees ${:.2}), slippage {slip:.2} bps · {bracket_text}.\n\n{}{macro_llm_note}",
                     tech.venue_count,
                     format_px(vwap),
                     format_px(net_vwap),
@@ -5748,20 +8308,22 @@ impl AgentOrchestrator {
                     committee.macro_liquidity_report,
                 ),
                 thinking: Some(format!(
-                    "Aggregated live L2 resting depth across {live_venues_str} and simulated fee-adjusted smart route for {sized_qty:.4} {sym_short}."
+                    "Aggregated live L2 resting depth across {live_venues_str} and simulated fee-adjusted smart route ({direction_label}) for {sized_qty:.4} {sym_short}."
                 )),
                 tool_calls: vec![macro_tc],
-                model_badge: "GPT-6.3 Astra · High ⚡".to_owned(),
-                elapsed_ms,
+                model_badge: macro_badge.to_owned(),
+                elapsed_ms: sp_macro.map_or(elapsed_ms, |s| s.elapsed_ms.max(elapsed_ms)),
                 child_swarm_summary: None,
                 quiz: None,
             }],
             pending_approval: None,
             queued_prompts: Vec::new(),
-            service_tier: "Fast".to_owned(),
+            service_tier: "Standard".to_owned(),
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         });
 
         // 3. Worker 3: Bull vs Bear · Devil's Advocate
@@ -5783,12 +8345,19 @@ impl AgentOrchestrator {
             ToolMetricBadge::new("Res", format!("${:.2}", committee.resistance_price), "negative"),
             ToolMetricBadge::new("Sup", format!("${:.2}", committee.support_price), "positive"),
         ];
+        let debate_prov = sp_debate.map_or("rust-quant-engine", |s| s.provider_id.as_str());
+        let debate_model = sp_debate.map_or("deterministic", |s| s.model_id.as_str());
+        let debate_badge = sp_debate.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let debate_llm_note = sp_debate
+            .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
+            .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
+            .unwrap_or_default();
         self.threads.push(AgentThread {
             id: t_debate.clone(),
             title: format!("Swarm · Bull vs Bear ({sym_short})"),
             role: "Bull vs Bear · Devil's Advocate".to_owned(),
-            provider_id: "antigravity".to_owned(),
-            model_id: "gemini-4-neon".to_owned(),
+            provider_id: debate_prov.to_owned(),
+            model_id: debate_model.to_owned(),
             effort: ReasoningEffort::XHigh,
             permission_mode: RuntimePermissionMode::PlanOnly,
             fast_mode: false,
@@ -5797,7 +8366,7 @@ impl AgentOrchestrator {
             entries: vec![RichTurnEntry {
                 role: "Bull vs Bear · Devil's Advocate".to_owned(),
                 text: format!(
-                    "Adversarial Thesis Stress-Test ({sym_short} {tf} · Rating {} / {}):\n{}",
+                    "Adversarial Thesis Stress-Test ({sym_short} {tf} · Rating {} / {}):\n{}{debate_llm_note}",
                     committee.rating.label(),
                     committee.horizon,
                     committee.thesis_devils_advocate_report,
@@ -5806,8 +8375,8 @@ impl AgentOrchestrator {
                     "Stress-tested bull continuation against bear pre-mortem invalidation using shared [e1]..[e4] evidence.".to_owned(),
                 ),
                 tool_calls: vec![debate_tc],
-                model_badge: "Gemini 4 Neon · XHigh".to_owned(),
-                elapsed_ms,
+                model_badge: debate_badge.to_owned(),
+                elapsed_ms: sp_debate.map_or(elapsed_ms, |s| s.elapsed_ms.max(elapsed_ms)),
                 child_swarm_summary: None,
                 quiz: None,
             }],
@@ -5817,6 +8386,8 @@ impl AgentOrchestrator {
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         });
 
         // 4. Worker 4: Risk & Sizing Guard
@@ -5825,7 +8396,7 @@ impl AgentOrchestrator {
             "diagnostics:collect",
             "completed",
             format!(
-                "{risk_verdict} · {sized_qty:.4} {sym_short} (${order_notional:.2}, {margin_pct:.1}% equity)"
+                "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} (${order_notional:.2}, {margin_pct:.1}% equity)"
             ),
         );
         risk_tc.category = ToolCategory::Compute;
@@ -5833,21 +8404,24 @@ impl AgentOrchestrator {
         risk_tc.agent_role = Some("Risk & Sizing Guard".to_owned());
         risk_tc.elapsed_ms = elapsed_ms;
         risk_tc.key_metrics = vec![
-            ToolMetricBadge::new(
-                "Gate",
-                risk_verdict,
-                if risk_pass { "positive" } else { "warn" },
-            ),
+            ToolMetricBadge::new("Gate", risk_verdict, risk_tone),
             ToolMetricBadge::new("Units", format!("{sized_qty:.4}"), "accent"),
             ToolMetricBadge::new("Notional", format!("${order_notional:.2}"), "neutral"),
             ToolMetricBadge::new("Equity %", format!("{margin_pct:.1}%"), "neutral"),
         ];
+        let risk_prov = sp_risk.map_or("rust-quant-engine", |s| s.provider_id.as_str());
+        let risk_model = sp_risk.map_or("deterministic", |s| s.model_id.as_str());
+        let risk_badge = sp_risk.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let risk_llm_note = sp_risk
+            .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
+            .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
+            .unwrap_or_default();
         self.threads.push(AgentThread {
             id: t_risk.clone(),
             title: format!("Swarm · Risk & Sizing ({sym_short})"),
             role: "Risk & Sizing Guard".to_owned(),
-            provider_id: "gemini-cli".to_owned(),
-            model_id: "gemini-2.5-pro".to_owned(),
+            provider_id: risk_prov.to_owned(),
+            model_id: risk_model.to_owned(),
             effort: ReasoningEffort::Medium,
             permission_mode: RuntimePermissionMode::PlanOnly,
             fast_mode: false,
@@ -5856,7 +8430,7 @@ impl AgentOrchestrator {
             entries: vec![RichTurnEntry {
                 role: "Risk & Sizing Guard".to_owned(),
                 text: format!(
-                    "Risk check {risk_verdict} for ATR-sized {sized_qty:.4} {sym_short}: order notional ${order_notional:.2} ({margin_pct:.1}% of ${paper_equity:.2} Paper Equity; realized {:+.2}, {} open positions) | slippage {slip:.2} bps vs {max_slip:.1} bps cap | {atr_stop_str}. {} Routed to Workflows Inbox for operator sign-off.",
+                    "Risk check {risk_verdict} for ATR-sized {direction_label} {sized_qty:.4} {sym_short}: order notional ${order_notional:.2} ({margin_pct:.1}% of ${paper_equity:.2} Paper Equity; realized {:+.2}, {} open positions) | slippage {slip:.2} bps vs {max_slip:.1} bps cap | {atr_stop_str} | {bracket_text}. {} Routed to Workflows Inbox for operator sign-off.{risk_llm_note}",
                     tech.total_realized_pnl,
                     tech.open_positions_count,
                     committee.risk_report,
@@ -5865,8 +8439,8 @@ impl AgentOrchestrator {
                     "Computed 1% risk-budget ATR-sized units, order notional, margin % of Paper Equity, 95% VaR/CVaR, and RiskPolicy limits.".to_owned(),
                 ),
                 tool_calls: vec![risk_tc],
-                model_badge: "Gemini 2.5 Pro · Med".to_owned(),
-                elapsed_ms,
+                model_badge: risk_badge.to_owned(),
+                elapsed_ms: sp_risk.map_or(elapsed_ms, |s| s.elapsed_ms.max(elapsed_ms)),
                 child_swarm_summary: None,
                 quiz: None,
             }],
@@ -5876,7 +8450,67 @@ impl AgentOrchestrator {
             ultracode: false,
             context_window_override: None,
             active_subagent_status: None,
+            native_session_id: None,
+            token_usage: None,
         });
+
+        let question_choices = if is_veto {
+            vec![WorkflowChoice {
+                id: "hold".to_owned(),
+                label: "1 · Acknowledge VETO & Stay Flat".to_owned(),
+                description: "Risk Gate VETO blocked trade execution — archive findings without trading"
+                    .to_owned(),
+                tone: "danger".to_owned(),
+            }]
+        } else if let Some(side_str) = order_side
+            && sized_qty > 0.0
+        {
+            let side_upper = side_str.to_uppercase();
+            vec![
+                WorkflowChoice {
+                    id: "execute-100".to_owned(),
+                    label: format!("1 · Execute {side_upper} 100% ({sized_qty:.4})"),
+                    description: format!(
+                        "Fill full ATR-sized {side_upper} {sized_qty:.4} {sym_short} ({bracket_text}) across {leg_count} venue(s)"
+                    ),
+                    tone: "primary".to_owned(),
+                },
+                WorkflowChoice {
+                    id: "execute-50".to_owned(),
+                    label: format!("2 · Scale {side_upper} 50% ({half_qty:.4})"),
+                    description: format!(
+                        "Fill half-size {side_upper} ({half_qty:.4} {sym_short}, {bracket_text}) on best resting liquidity"
+                    ),
+                    tone: "neutral".to_owned(),
+                },
+                WorkflowChoice {
+                    id: "hold".to_owned(),
+                    label: "3 · Hold & Dismiss".to_owned(),
+                    description: "Archive swarm findings without trading".to_owned(),
+                    tone: "danger".to_owned(),
+                },
+            ]
+        } else {
+            vec![WorkflowChoice {
+                id: "hold".to_owned(),
+                label: "1 · Stay Flat (HOLD)".to_owned(),
+                description: "Committee verdict is HOLD — archive findings without entering a position"
+                    .to_owned(),
+                tone: "neutral".to_owned(),
+            }]
+        };
+        let question_title = if is_veto {
+            format!("Swarm Risk Gate VETO · Stay Flat on {sym_short}")
+        } else if let Some(side_str) = order_side
+            && sized_qty > 0.0
+        {
+            format!(
+                "Swarm Ready · Execute {} {sized_qty:.4} {sym_short} Paper Route?",
+                side_str.to_uppercase()
+            )
+        } else {
+            format!("Swarm Verdict HOLD · Stay Flat on {sym_short}")
+        };
 
         let new_run = WorkflowRun {
             run_id: run_id.clone(),
@@ -5886,13 +8520,14 @@ impl AgentOrchestrator {
             symbol: sym.clone(),
             status: WorkflowRunStatus::Waiting,
             detail: Some(format!(
-                "4/4 swarm specialists completed · awaiting approval ({sized_qty:.4} {sym_short} @ VWAP ${}, {slip:.2} bps)",
+                "4/4 deterministic quant workers completed · {risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({slip:.2} bps · {bracket_text})",
                 format_px(vwap),
             )),
             parent_run_id: None,
             tags: vec![
                 "swarm".to_owned(),
                 "trading-agents".to_owned(),
+                "deterministic".to_owned(),
                 sym_short.clone(),
             ],
             steps: vec![
@@ -5909,7 +8544,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(t_quant.clone()),
                     agent_role: Some("Quant Research + Macro & Liquidity".to_owned()),
-                    provider_id: Some("claude-code".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some(format!(
                         "{} · {leg_count} legs ({nbbo_spread_str})",
                         tech.supertrend_bias()
@@ -5930,7 +8565,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(t_debate.clone()),
                     agent_role: Some("Bull vs Bear · Devil's Advocate".to_owned()),
-                    provider_id: Some("antigravity".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some(committee.rating.label().to_owned()),
                     started_at: "just now".to_owned(),
                 },
@@ -5940,11 +8575,11 @@ impl AgentOrchestrator {
                     status: WorkflowStepStatus::Completed,
                     attempts: 1,
                     detail: Some(format!(
-                        "ATR Size {sized_qty:.4} {sym_short} · Notional ${order_notional:.2} ({margin_pct:.1}% equity) · {atr_stop_str}"
+                        "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} · Notional ${order_notional:.2} ({margin_pct:.1}% equity) · {atr_stop_str}"
                     )),
                     thread_id: Some(t_risk.clone()),
                     agent_role: Some("Risk & Sizing Guard".to_owned()),
-                    provider_id: Some("gemini-cli".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: Some(risk_verdict.to_owned()),
                     started_at: "just now".to_owned(),
                 },
@@ -5956,7 +8591,7 @@ impl AgentOrchestrator {
                     detail: Some("Needs operator decision".to_owned()),
                     thread_id: Some(parent_thr.clone()),
                     agent_role: Some("Coordinator".to_owned()),
-                    provider_id: Some("antigravity".to_owned()),
+                    provider_id: Some("rust-quant-engine".to_owned()),
                     result_summary: None,
                     started_at: "just now".to_owned(),
                 },
@@ -5964,9 +8599,9 @@ impl AgentOrchestrator {
             questions: vec![WorkflowQuestion {
                 run_id: run_id.clone(),
                 name: "approve-swarm-execution".to_owned(),
-                title: format!("Swarm Ready · Execute {sized_qty:.4} {sym_short} Paper Route?"),
+                title: question_title,
                 prompt: format!(
-                    "4 specialist agents finished `{goal}` on {sym_short} ({tf}): Rating {} · ATR size {sized_qty:.4} {sym_short} @ VWAP ${} via {route_venues_str} (live NBBO: {live_venues_str}, slip {slip:.2} bps), notional ${order_notional:.2} ({margin_pct:.1}% equity), backtest {} trades ({:+.2}%, {:.1}% win, Sharpe {:.2}).",
+                    "4 deterministic Rust Quant Engine workers finished `{goal}` on {sym_short} ({tf}): Rating {} · Risk Gate {risk_verdict} · Action {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({bracket_text}) via {route_venues_str} (live NBBO: {live_venues_str}, slip {slip:.2} bps), notional ${order_notional:.2} ({margin_pct:.1}% equity), backtest {} trades ({:+.2}%, {:.1}% win, Sharpe {:.2}).",
                     committee.rating.label(),
                     format_px(vwap),
                     bt.total_trades,
@@ -5975,39 +8610,20 @@ impl AgentOrchestrator {
                     bt.sharpe_ratio,
                 ),
                 kind: "approval".to_owned(),
-                choices: vec![
-                    WorkflowChoice {
-                        id: "execute-100".to_owned(),
-                        label: format!("1 · Execute 100% ({sized_qty:.4})"),
-                        description: format!(
-                            "Fill full ATR-sized {sized_qty:.4} {sym_short} {leg_count}-venue paper split immediately"
-                        ),
-                        tone: "primary".to_owned(),
-                    },
-                    WorkflowChoice {
-                        id: "execute-50".to_owned(),
-                        label: format!("2 · Scale 50% ({half_qty:.4})"),
-                        description: format!(
-                            "Fill half size ({half_qty:.4} {sym_short}) on best resting liquidity"
-                        ),
-                        tone: "neutral".to_owned(),
-                    },
-                    WorkflowChoice {
-                        id: "hold".to_owned(),
-                        label: "3 · Hold & Dismiss".to_owned(),
-                        description: "Archive swarm findings without trading".to_owned(),
-                        tone: "danger".to_owned(),
-                    },
-                ],
+                choices: question_choices,
                 asked_at: "just now".to_owned(),
                 thread_id: Some(parent_thr.clone()),
+                order_side: order_side.map(str::to_owned),
+                risk_verdict: Some(risk_verdict.to_owned()),
+                stop_loss: planned_sl,
+                take_profit: planned_tp,
             }],
             children: vec![
                 WorkflowRun {
                     run_id: format!("{run_id}-quant"),
                     workflow: "quant-research".to_owned(),
                     version: 1,
-                    title: "Worker · Quant Research (Claude)".to_owned(),
+                    title: "Worker · Quant Research (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
@@ -6019,7 +8635,7 @@ impl AgentOrchestrator {
                         bt.sharpe_ratio,
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "quant".to_owned()],
+                    tags: vec!["worker".to_owned(), "quant".to_owned(), "deterministic".to_owned()],
                     steps: vec![WorkflowStep {
                         name: "scan-quant-structure".to_owned(),
                         kind: WorkflowStepKind::Agent,
@@ -6028,7 +8644,7 @@ impl AgentOrchestrator {
                         detail: None,
                         thread_id: Some(t_quant),
                         agent_role: Some("Quant Research".to_owned()),
-                        provider_id: Some("claude-code".to_owned()),
+                        provider_id: Some("rust-quant-engine".to_owned()),
                         result_summary: Some(format!("{} · RSI {rsi_str}", tech.supertrend_bias())),
                         started_at: "just now".to_owned(),
                     }],
@@ -6042,15 +8658,15 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-macro"),
                     workflow: "macro-liquidity".to_owned(),
                     version: 1,
-                    title: "Worker · Macro & Liquidity (Codex)".to_owned(),
+                    title: "Worker · Macro & Liquidity (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
-                        "{sized_qty:.4} {sym_short} · VWAP ${} · {slip:.2} bps ({live_venues_str})",
+                        "{direction_label} {sized_qty:.4} {sym_short} · VWAP ${} · {slip:.2} bps ({live_venues_str})",
                         format_px(vwap)
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "liquidity".to_owned()],
+                    tags: vec!["worker".to_owned(), "liquidity".to_owned(), "deterministic".to_owned()],
                     steps: vec![WorkflowStep {
                         name: "plan-nbbo-route".to_owned(),
                         kind: WorkflowStepKind::Agent,
@@ -6059,7 +8675,7 @@ impl AgentOrchestrator {
                         detail: None,
                         thread_id: Some(t_macro),
                         agent_role: Some("Macro & Liquidity".to_owned()),
-                        provider_id: Some("codex".to_owned()),
+                        provider_id: Some("rust-quant-engine".to_owned()),
                         result_summary: Some(format!("{leg_count} legs · {nbbo_spread_str}")),
                         started_at: "just now".to_owned(),
                     }],
@@ -6073,7 +8689,7 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-debate"),
                     workflow: "adversarial-debate".to_owned(),
                     version: 1,
-                    title: "Worker · Bull vs Bear Devil's Advocate (Antigravity)".to_owned(),
+                    title: "Worker · Bull vs Bear Devil's Advocate (Rust Quant Engine)".to_owned(),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
@@ -6083,7 +8699,7 @@ impl AgentOrchestrator {
                         committee.support_price
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "debate".to_owned()],
+                    tags: vec!["worker".to_owned(), "debate".to_owned(), "deterministic".to_owned()],
                     steps: vec![WorkflowStep {
                         name: "stress-test-thesis".to_owned(),
                         kind: WorkflowStepKind::Agent,
@@ -6092,7 +8708,7 @@ impl AgentOrchestrator {
                         detail: None,
                         thread_id: Some(t_debate),
                         agent_role: Some("Bull vs Bear · Devil's Advocate".to_owned()),
-                        provider_id: Some("antigravity".to_owned()),
+                        provider_id: Some("rust-quant-engine".to_owned()),
                         result_summary: Some(committee.rating.label().to_owned()),
                         started_at: "just now".to_owned(),
                     }],
@@ -6106,14 +8722,14 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-risk"),
                     workflow: "risk-guard".to_owned(),
                     version: 1,
-                    title: "Worker · Risk & Sizing Guard (Gemini)".to_owned(),
+                    title: "Worker · Risk & Sizing Guard (Rust Quant Engine)".to_owned(),
                     symbol: sym,
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
-                        "{risk_verdict} · {sized_qty:.4} {sym_short} (${order_notional:.2}, {margin_pct:.1}% equity)"
+                        "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} (${order_notional:.2}, {margin_pct:.1}% equity)"
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "risk".to_owned()],
+                    tags: vec!["worker".to_owned(), "risk".to_owned(), "deterministic".to_owned()],
                     steps: vec![WorkflowStep {
                         name: "check-atr-risk".to_owned(),
                         kind: WorkflowStepKind::Agent,
@@ -6122,7 +8738,7 @@ impl AgentOrchestrator {
                         detail: None,
                         thread_id: Some(t_risk),
                         agent_role: Some("Risk & Sizing Guard".to_owned()),
-                        provider_id: Some("gemini-cli".to_owned()),
+                        provider_id: Some("rust-quant-engine".to_owned()),
                         result_summary: Some(risk_verdict.to_owned()),
                         started_at: "just now".to_owned(),
                     }],
@@ -6144,42 +8760,41 @@ impl AgentOrchestrator {
             "Spawn 4-Worker TradingAgents Swarm",
             "swarm:spawn",
             "completed",
-            format!("Run {run_id} · 4/4 {risk_verdict} · {sized_qty:.4} {sym_short} · {leg_count} venues"),
+            format!(
+                "Run {run_id} · 4/4 {risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} · {leg_count} venues"
+            ),
         );
         swarm_tc.category = ToolCategory::Agent;
         swarm_tc.evidence_id = Some("e1..e5".to_owned());
         swarm_tc.elapsed_ms = elapsed_ms;
         swarm_tc.key_metrics = vec![
             ToolMetricBadge::new("Rating", committee.rating.label(), "accent"),
+            ToolMetricBadge::new("Action", direction_label, "accent"),
             ToolMetricBadge::new("Size", format!("{sized_qty:.4} {sym_short}"), "neutral"),
             ToolMetricBadge::new("VWAP", format!("${}", format_px(vwap)), "neutral"),
-            ToolMetricBadge::new(
-                "Risk",
-                risk_verdict,
-                if risk_pass { "positive" } else { "warn" },
-            ),
+            ToolMetricBadge::new("Risk", risk_verdict, risk_tone),
         ];
         swarm_tc.preview = Some(ToolPreviewTable {
-            columns: vec!["Specialist".to_owned(), "Provider".to_owned(), "Key Signal".to_owned()],
+            columns: vec!["Specialist".to_owned(), "Engine".to_owned(), "Key Signal".to_owned()],
             rows: vec![
                 vec![
                     "Quant Research".to_owned(),
-                    "Claude Sonnet 5.5".to_owned(),
+                    quant_badge.to_owned(),
                     format!("{} · RSI {rsi_str}", tech.supertrend_bias()),
                 ],
                 vec![
                     "Macro & Liquidity".to_owned(),
-                    "GPT-6.3 Astra".to_owned(),
-                    format!("VWAP ${} · {slip:.2} bps", format_px(vwap)),
+                    macro_badge.to_owned(),
+                    format!("{direction_label} · VWAP ${} · {slip:.2} bps", format_px(vwap)),
                 ],
                 vec![
                     "Bull vs Bear · Devil's Advocate".to_owned(),
-                    "Gemini 4 Neon".to_owned(),
+                    debate_badge.to_owned(),
                     format!("{} · Res ${:.2} / Sup ${:.2}", committee.rating.label(), committee.resistance_price, committee.support_price),
                 ],
                 vec![
                     "Risk & Sizing Guard".to_owned(),
-                    "Gemini 2.5 Pro".to_owned(),
+                    risk_badge.to_owned(),
                     format!("{risk_verdict} · {sized_qty:.4} ({margin_pct:.1}% eq)"),
                 ],
             ],
@@ -6187,6 +8802,13 @@ impl AgentOrchestrator {
             more_rows: None,
         });
 
+        let swarm_engine_label = if live_llm_count == 4 {
+            "BYOS Specialist Swarm (4/4 live LLM)".to_owned()
+        } else if live_llm_count > 0 {
+            format!("Hybrid Swarm ({live_llm_count}/4 live LLM · {}/4 Rust Quant)", 4 - live_llm_count)
+        } else {
+            "Rust Quant Engine · Deterministic (4 workers)".to_owned()
+        };
         if let Some(coord) = self.active_thread_mut() {
             coord.status = ThreadStatus::NeedsApproval;
             coord.active_subagent_status = Some(format!("4/4 workers done ({run_id})"));
@@ -6201,7 +8823,7 @@ impl AgentOrchestrator {
             coord.entries.push(RichTurnEntry {
                 role: "Swarm Coordinator".to_owned(),
                 text: format!(
-                    "Spawned TradingAgents 4-worker swarm `{run_id}` on {sym_short} ({tf}, close ${}) · Rating: {} ({}) [e1..e5]: Quant Research ({}, RSI {rsi_str}, {} trades {:+.2}%), Macro & Liquidity ({sized_qty:.4} {sym_short} @ VWAP ${} via {route_venues_str}, live [{live_venues_str}], {slip:.2} bps), Bull vs Bear Devil's Advocate (Res ${:.2} / Sup ${:.2}), Risk & Sizing Guard ({risk_verdict}, ${order_notional:.2} = {margin_pct:.1}% equity).{chart_note}\n\n{}\n\nConsensus ready — open Workflows Inbox or approve execution.",
+                    "Spawned TradingAgents 4-worker swarm `{run_id}` ({swarm_engine_label}) on {sym_short} ({tf}, close ${}) · Rating: {} ({}) · Action: {direction_label} ({bracket_text}) [e1..e5]: Quant Research ({}, RSI {rsi_str}, {} trades {:+.2}%), Macro & Liquidity ({direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} via {route_venues_str}, live [{live_venues_str}], {slip:.2} bps), Bull vs Bear Devil's Advocate (Res ${:.2} / Sup ${:.2}), Risk & Sizing Guard ({risk_verdict}, ${order_notional:.2} = {margin_pct:.1}% equity).{chart_note}\n\n{}\n\nConsensus ready — open Workflows Inbox or approve decision.",
                     format_px(tech.close),
                     committee.rating.label(),
                     committee.horizon,
@@ -6213,20 +8835,21 @@ impl AgentOrchestrator {
                     committee.support_price,
                     committee.thesis_devils_advocate_report,
                 ),
-                thinking: Some(
-                    "Fanned out 4-worker TradingAgents committee (Quant Research, Macro & Liquidity, Bull vs Bear Devil's Advocate, Risk & Sizing Guard) with ATR sizing and chart snapshot.".to_owned(),
-                ),
+                thinking: Some(format!(
+                    "Fanned out 4-worker TradingAgents committee ({swarm_engine_label}: Quant Research, Macro & Liquidity, Bull vs Bear Devil's Advocate, Risk & Sizing Guard) with ATR sizing, DecisionMemory, and chart snapshot."
+                )),
                 tool_calls: vec![swarm_tc, snap_res.tool_call],
-                model_badge: "Swarm Orchestrator · 4 agents".to_owned(),
+                model_badge: swarm_engine_label,
                 elapsed_ms,
-                child_swarm_summary: Some(format!("4 specialist workers completed in {run_id}")),
+                child_swarm_summary: Some(format!("4 workers completed in {run_id} ({live_llm_count}/4 live LLM)")),
                 quiz: None,
             });
         }
-        format!("Spawned swarm {run_id} (4 agents · awaiting approval)")
+        format!("Spawned swarm {run_id} (4 agents · {risk_verdict} · {direction_label})")
     }
 
-    /// Answers an open T3 `WorkflowQuestion`, executes any selected engine action, and advances the run!
+    /// Answers an open T3 `WorkflowQuestion`, respects actual `BUY`/`SELL`/`HOLD` direction and
+    /// Risk Gate `VETO` blocks, attaches preserved SL/TP brackets, and advances the run!
     pub fn answer_workflow_question(
         &mut self,
         engine: &mut GalerEngine,
@@ -6238,37 +8861,105 @@ impl AgentOrchestrator {
         let Some(pos) = self.runs.iter().position(|r| r.run_id == run_id) else {
             return format!("Run not found: {run_id}");
         };
-        let (sym, choice_qty) = self.runs.get(pos).map_or_else(
-            || ("BINANCE:BTCUSDT".to_owned(), None),
-            |r| {
-                let parsed_qty = r
-                    .questions
-                    .iter()
-                    .find(|q| q.name == question_name)
-                    .and_then(|q| q.choices.iter().find(|c| c.id == choice_id))
-                    .and_then(|c| parse_choice_qty_override(&c.label));
-                (r.symbol.clone(), parsed_qty)
-            },
-        );
+        let (sym, choice_qty, order_side, risk_verdict, stop_loss, take_profit) =
+            self.runs.get(pos).map_or_else(
+                || ("BINANCE:BTCUSDT".to_owned(), None, None, None, None, None),
+                |r| {
+                    let q_opt = r.questions.iter().find(|q| q.name == question_name);
+                    let parsed_qty = q_opt
+                        .and_then(|q| q.choices.iter().find(|c| c.id == choice_id))
+                        .and_then(|c| parse_choice_qty_override(&c.label));
+                    let side = q_opt.and_then(|q| {
+                        q.order_side.clone().or_else(|| {
+                            let up = format!("{} {}", q.title, q.prompt).to_ascii_uppercase();
+                            if up.contains("VETO") || up.contains("STAY FLAT") || up.contains("ACTION HOLD") {
+                                None
+                            } else if up.contains("SELL ") && !up.contains("BUY ") {
+                                Some("sell".to_owned())
+                            } else if up.contains("BUY ") {
+                                Some("buy".to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let verdict = q_opt.and_then(|q| {
+                        q.risk_verdict.clone().or_else(|| {
+                            let up = format!("{} {}", q.title, q.prompt).to_ascii_uppercase();
+                            if up.contains("VETO") {
+                                Some("VETO".to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let sl = q_opt.and_then(|q| q.stop_loss);
+                    let tp = q_opt.and_then(|q| q.take_profit);
+                    (r.symbol.clone(), parsed_qty, side, verdict, sl, tp)
+                },
+            );
+
+        let is_veto = risk_verdict
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("VETO"));
 
         let outcome_text = match choice_id {
             "execute-100" | "execute-50" => {
-                let qty = choice_qty.unwrap_or(if choice_id == "execute-50" { 0.25 } else { 0.50 });
-                let plan = engine.dispatch(
-                    "router:plan",
-                    json!({ "symbol": sym, "side": "buy", "quantity": qty }),
-                );
-                let plan_id = plan
-                    .ok()
-                    .and_then(|v| v.get("plan_id").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_default();
-                let fill = engine.dispatch("router:executePaper", json!({ "planId": plan_id }));
-                match fill {
-                    Ok(v) => format!(
-                        "Executed {qty:.2} paper fill ({})",
-                        v.get("receipt_id").and_then(Value::as_str).unwrap_or("ok")
-                    ),
-                    Err(e) => format!("Execution error: {e}"),
+                if is_veto {
+                    "Blocked by Risk Gate VETO — zero order executed".to_owned()
+                } else if let Some(side_str) = order_side.as_deref() {
+                    if let Some(qty) = choice_qty.filter(|q| q.is_finite() && *q > 0.0) {
+                        let plan = engine.dispatch(
+                            "router:plan",
+                            json!({ "symbol": sym, "side": side_str, "quantity": qty }),
+                        );
+                        match plan {
+                            Ok(p) => {
+                                let plan_id = p
+                                    .get("plan_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .unwrap_or_default();
+                                let mut exec_payload = json!({ "planId": plan_id });
+                                if let Some(obj) = exec_payload.as_object_mut() {
+                                    if let Some(sl) = stop_loss.filter(|v| v.is_finite() && *v > 0.0)
+                                    {
+                                        obj.insert("stopLoss".to_owned(), json!(sl));
+                                    }
+                                    if let Some(tp) = take_profit.filter(|v| v.is_finite() && *v > 0.0)
+                                    {
+                                        obj.insert("takeProfit".to_owned(), json!(tp));
+                                    }
+                                }
+                                let fill = engine.dispatch("router:executePaper", exec_payload);
+                                match fill {
+                                    Ok(v) => {
+                                        let bracket_note = match (stop_loss, take_profit) {
+                                            (Some(sl), Some(tp)) => format!(
+                                                " | SL ${} / TP ${}",
+                                                format_px(sl),
+                                                format_px(tp)
+                                            ),
+                                            (Some(sl), None) => format!(" | SL ${}", format_px(sl)),
+                                            (None, Some(tp)) => format!(" | TP ${}", format_px(tp)),
+                                            (None, None) => String::new(),
+                                        };
+                                        format!(
+                                            "Executed {} {qty:.4} paper fill ({}){bracket_note}",
+                                            side_str.to_uppercase(),
+                                            v.get("receipt_id").and_then(Value::as_str).unwrap_or("ok")
+                                        )
+                                    }
+                                    Err(e) => format!("Execution error: {e}"),
+                                }
+                            }
+                            Err(e) => format!("Route rejected: {e}"),
+                        }
+                    } else {
+                        "Blocked: zero authorized quantity — no order executed".to_owned()
+                    }
+                } else {
+                    "No directional trade authorized (HOLD/VETO) — stayed flat".to_owned()
                 }
             }
             _ => "Held without trading (dismissed by operator)".to_owned(),
@@ -6567,9 +9258,19 @@ impl AgentOrchestrator {
                 .display()
                 .to_string()
         });
+        let installed = template.effective_binary().is_some();
+        let (iso_status, iso_detail) = detect_local_auth_in_home(
+            &new_id,
+            installed,
+            None,
+            profile_dir.as_deref().map(Path::new),
+            false,
+        );
         self.providers.push(ProviderInstance {
             id: new_id.clone(),
             label: new_label,
+            status: iso_status,
+            auth_detail: iso_detail,
             profile_dir,
             ..template
         });
@@ -6874,9 +9575,13 @@ impl AgentOrchestrator {
         let Some(t) = self.active_thread_mut() else {
             return;
         };
-        let switched = t.provider_id != provider_id || t.model_id != model_id;
+        let provider_changed = t.provider_id != provider_id;
+        let switched = provider_changed || t.model_id != model_id;
         t.provider_id = provider_id.to_owned();
         t.model_id = model_id.to_owned();
+        if provider_changed {
+            t.native_session_id = None;
+        }
 
         if let Some(m) = target_model {
             if switched {
@@ -6961,6 +9666,7 @@ impl AgentOrchestrator {
         {
             snap.rendered = true;
             snap.fnv1a_checksum = checksum.clone();
+            let rendered_path = snap.path.clone();
             tc.detail = format!(
                 "{} {} ({}x{}) · {} drw · chk {}",
                 snap.symbol,
@@ -6973,7 +9679,163 @@ impl AgentOrchestrator {
             if let Ok(val) = serde_json::to_value(snap) {
                 tc.output_json = val;
             }
+            if !rendered_path.trim().is_empty() {
+                self.latest_snapshot_path = Some(rendered_path);
+            }
         }
+    }
+
+    /// Explicitly updates the latest rendered chart snapshot PNG path for multimodal/vision CLIs.
+    pub fn set_latest_snapshot_path(&mut self, path: Option<String>) {
+        self.latest_snapshot_path = path.filter(|p| !p.trim().is_empty());
+    }
+
+    /// Returns the most recently rendered chart snapshot PNG path (either explicitly set or
+    /// found on the newest rendered `ChartSnapshotArtifact` across threads).
+    pub fn latest_rendered_snapshot_path(&self) -> Option<String> {
+        if let Some(ref p) = self.latest_snapshot_path
+            && !p.trim().is_empty()
+        {
+            return Some(p.clone());
+        }
+        for thread in self.threads.iter().rev() {
+            for entry in thread.entries.iter().rev() {
+                for tc in entry.tool_calls.iter().rev() {
+                    if let Some(ref snap) = tc.snapshot
+                        && snap.rendered
+                        && !snap.path.trim().is_empty()
+                    {
+                        return Some(snap.path.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Merges live-fetched ACP Registry entries into `self.registry`, preserving `added` status
+    /// of already-configured agents.
+    pub fn apply_live_acp_registry(&mut self, mut entries: Vec<AcpRegistryEntry>) {
+        let added_ids: BTreeSet<String> = self
+            .registry
+            .iter()
+            .filter(|e| e.added)
+            .map(|e| e.id.clone())
+            .chain(self.providers.iter().map(|p| p.id.clone()))
+            .collect();
+        for e in &mut entries {
+            if added_ids.contains(&e.id) {
+                e.added = true;
+            }
+        }
+        self.registry = entries;
+    }
+
+    // === Persistent TradingAgents DecisionMemory Hooks ===
+
+    /// Settles all open [`DecisionRecord`] entries for `symbol` against `current_price`.
+    pub fn settle_decision_memory(&mut self, symbol: &str, current_price: f64) -> usize {
+        self.decision_memory
+            .settle_against_price(symbol, current_price)
+    }
+
+    /// Records a directional TradingAgents committee verdict into `self.decision_memory`.
+    pub fn record_decision_from_committee(
+        &mut self,
+        symbol: &str,
+        timeframe: &str,
+        close: f64,
+        as_of_ms: i64,
+        report: &crate::trading_agents::TradingAgentsCommitteeReport,
+    ) -> Option<String> {
+        if !close.is_finite() || close <= 0.0 {
+            return None;
+        }
+        let evidence_ids: Vec<String> = report
+            .evidence_store
+            .records()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let stop_dist = report.atr_stop_dist.max(close * 0.005).max(0.01);
+        let (stop_price, target_price) = match report.rating {
+            crate::trading_agents::InstitutionalRating::Sell
+            | crate::trading_agents::InstitutionalRating::Underweight => (
+                close + stop_dist,
+                (close - stop_dist * 2.5).max(0.01),
+            ),
+            _ => (
+                (close - stop_dist).max(0.01),
+                close + stop_dist * 2.5,
+            ),
+        };
+        let rec = DecisionRecord {
+            id: String::new(),
+            symbol: symbol.to_owned(),
+            timeframe: timeframe.to_owned(),
+            rating: report.rating.label().to_owned(),
+            horizon: report.horizon.clone(),
+            entry_price: close,
+            stop_price,
+            target_price,
+            confidence_score: report.regime.confidence,
+            thesis_summary: report.debate_summary.chars().take(220).collect(),
+            evidence_ids,
+            recorded_at_ms: as_of_ms,
+            settled_return_pct: None,
+            lesson: None,
+        };
+        let id = self.decision_memory.record(rec);
+        self.decision_memory.retain_recent(200);
+        Some(id)
+    }
+
+    /// Recalls up to `limit` past decisions/lessons for `symbol` formatted for prompt injection.
+    pub fn recall_decision_lessons(&self, symbol: &str, limit: usize) -> Option<String> {
+        if limit == 0 {
+            return None;
+        }
+        let recalled = self.decision_memory.recall_for_symbol(symbol);
+        if recalled.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = recalled
+            .into_iter()
+            .take(limit)
+            .map(|d| {
+                let outcome = match (d.settled_return_pct, d.lesson.as_deref()) {
+                    (Some(r), Some(lesson)) => format!("Settled {r:+.2}% ({lesson})"),
+                    (Some(r), None) => format!("Settled {r:+.2}%"),
+                    _ => "Open / pending settlement".to_owned(),
+                };
+                format!(
+                    "- [{}] {} {} ({}, entry ${:.2}, stop ${:.2}, target ${:.2}): {} | {}",
+                    d.id,
+                    d.symbol,
+                    d.rating,
+                    d.horizon,
+                    d.entry_price,
+                    d.stop_price,
+                    d.target_price,
+                    d.thesis_summary,
+                    outcome
+                )
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Serializes `self.decision_memory` as pretty JSON for persistence in `galer-storage` or disk.
+    pub fn export_decision_memory_json(&self) -> Result<String, String> {
+        self.decision_memory.export_json()
+    }
+
+    /// Restores `self.decision_memory` from a JSON string, returning the loaded record count.
+    pub fn import_decision_memory_json(&mut self, raw: &str) -> Result<usize, String> {
+        let mem = DecisionMemory::import_json(raw)?;
+        let count = mem.len();
+        self.decision_memory = mem;
+        Ok(count)
     }
 }
 
@@ -7006,6 +9868,9 @@ mod tests {
         let mut engine = GalerEngine::new_seeded().unwrap();
         let mut acp = AcpAgent::new();
         let mut orch = AgentOrchestrator::new_seeded(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
         let initial_runs = orch.runs.len();
 
         let status = orch.spawn_swarm(&mut acp, &mut engine, "sess-1", "Check BTC sweep");
@@ -7184,9 +10049,11 @@ mod tests {
         assert!(tech.supertrend_level.is_some_and(f64::is_finite));
         assert!(tech.supertrend_bullish.is_some());
         assert!(tech.atr_14.is_some_and(|a| a > 0.0 && a.is_finite()));
+        // TradFi equity symbol (NASDAQ:NVDA) honestly reports L1 quote with ZERO fake crypto L2 venues
         assert!(tech.best_bid.is_some() && tech.best_ask.is_some());
         assert!(tech.mid_price.is_some() && tech.spread_bps.is_some());
-        assert!(tech.venue_count > 0 && !tech.venues.is_empty());
+        assert_eq!(tech.venue_count, 0, "TradFi equity must not spoof crypto L2 venues");
+        assert!(tech.venues.is_empty(), "TradFi equity must have zero fake crypto L2 venues");
 
         // Capture real backtest and committee sizing independently for cross-check
         let expected_bt_val = engine.dispatch("quant:backtest", json!({})).unwrap();
@@ -7201,8 +10068,20 @@ mod tests {
         );
         let max_policy_units =
             (engine.router.policy.max_order_notional * 0.85) / tech.reference_price().max(1e-6);
-        let expected_qty = ((committee.sized_units.min(max_policy_units) * 10_000.0).round() / 10_000.0).max(0.01);
+        let is_directional = !committee.risk_verdict.eq_ignore_ascii_case("VETO")
+            && !matches!(
+                committee.rating,
+                crate::trading_agents::InstitutionalRating::Hold
+            );
+        let expected_qty = if is_directional && committee.sized_units.is_finite() && committee.sized_units > 0.0 {
+            ((committee.sized_units.min(max_policy_units) * 10_000.0).round() / 10_000.0).max(0.0001)
+        } else {
+            0.0
+        };
 
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
         let status = orch.spawn_swarm(&mut acp, &mut engine, "sess-live", "NVDA live scan");
         assert!(status.contains("Spawned swarm"));
         assert_eq!(orch.runs.len(), 1);
@@ -7230,12 +10109,6 @@ mod tests {
             .unwrap();
         let macro_text = &macro_thread.entries.first().unwrap().text;
         assert!(macro_text.contains(&format!("{expected_qty:.4}")));
-        for venue in &tech.venues {
-            assert!(
-                macro_text.contains(venue),
-                "expected live venue {venue} in Macro & Liquidity output: {macro_text}"
-            );
-        }
         assert!(!macro_text.contains("91500"));
 
         let debate_thread = orch
@@ -7256,6 +10129,13 @@ mod tests {
         assert!(risk_text.contains(&format!("{expected_qty:.4}")));
         assert!(risk_text.contains("Paper Equity"));
         assert!(risk_text.contains("ATR(14)"));
+
+        // Crypto symbol (BINANCE:BTCUSDT) MUST still expose live multi-venue L2 books
+        engine
+            .dispatch("chart:setSymbol", json!({ "symbol": "BINANCE:BTCUSDT" }))
+            .unwrap();
+        let crypto_tech = compute_live_technicals(&mut engine);
+        assert!(crypto_tech.venue_count > 0 && !crypto_tech.venues.is_empty());
     }
 
     #[test]
@@ -7267,8 +10147,9 @@ mod tests {
         let mut engine = GalerEngine::new_seeded().unwrap();
         let mut acp = AcpAgent::new();
         let mut orch = AgentOrchestrator::new_clean(&mut engine);
-
-        // 1. Empty prompt finishes immediately
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
         assert!(matches!(
             orch.begin_async_prompt(&mut acp, &mut engine, "sess-a", "   "),
             AsyncPromptPrep::Immediate(_)
@@ -7363,13 +10244,16 @@ mod tests {
         let mut engine = GalerEngine::new_seeded().unwrap();
         let mut acp = AcpAgent::new();
         let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
 
         let added_reg = orch.add_registry_agent("goose-acp");
         assert!(added_reg.is_some());
         let added_custom = orch.add_custom_stdio_agent("my-quant-cli --acp");
         assert!(added_custom.is_some());
-        let _ = orch.probe_provider(&mut acp, &mut engine, "antigravity");
         let _ = orch.send_prompt(&mut acp, &mut engine, "sess-ser", "analyze technicals");
+        let _ = orch.probe_provider(&mut acp, &mut engine, "antigravity");
 
         let json_str = serde_json::to_string(&orch).unwrap();
         let mut hydrated: AgentOrchestrator = serde_json::from_str(&json_str).unwrap();
@@ -7439,6 +10323,8 @@ mod tests {
 Invalidation rests below 91,200 [e2]."#;
 
         let outcome = BgPromptOutcome {
+            turn_id: 0,
+            state: BgTurnState::Completed,
             thread_id: tid,
             permission_mode: RuntimePermissionMode::ApprovalRequired,
             text: llm_reply.to_owned(),
@@ -7451,6 +10337,8 @@ Invalidation rests below 91,200 [e2]."#;
             used_external_cli: true,
             status_banner: "BYOS turn completed via Claude Code".to_owned(),
             quiz: None,
+            native_session_id: None,
+            token_usage: None,
         };
 
         let (banner, sym_changed) = orch.finish_async_prompt_with_engine(&mut engine, outcome);
@@ -7480,6 +10368,9 @@ Invalidation rests below 91,200 [e2]."#;
         let mut engine = GalerEngine::new_seeded().unwrap();
         let mut acp = AcpAgent::new();
         let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
         let before = engine.drawings.objects.len();
 
         let status = orch.send_prompt(
@@ -7614,25 +10505,35 @@ Invalidation rests below 91,200 [e2]."#;
         assert_eq!(claude.launch_args, "--verbose --max-turns 4");
         assert_eq!(claude.env_vars.len(), 1);
 
-        // Verify Claude Ultrathink prefix + flags + launch_args
+        // Verify Claude Ultrathink prefix (omits --effort!), stream-json, settings & launch_args
         let claude_args = build_byos_cli_args(
             claude,
             &ByosPromptOptions {
                 model_id: "claude-opus-5-5".to_owned(),
                 effort: ReasoningEffort::Ultrathink,
                 permission_mode: RuntimePermissionMode::AutoAcceptEdits,
+                fast_mode: true,
                 service_tier: "Fast".to_owned(),
                 ultracode: true,
                 context_window_override: None,
+                resume_session_id: None,
+                snapshot_image_path: None,
             },
             "Analyze BTC",
         );
         assert!(claude_args.iter().any(|a| a.starts_with("Ultrathink:\n")));
+        assert!(claude_args.contains(&"stream-json".to_owned()));
+        assert!(claude_args.contains(&"--include-partial-messages".to_owned()));
+        assert!(!claude_args.contains(&"--no-session-persistence".to_owned()));
         assert!(claude_args.contains(&"--permission-mode".to_owned()));
         assert!(claude_args.contains(&"acceptEdits".to_owned()));
         assert!(claude_args.contains(&"--model".to_owned()));
         assert!(claude_args.contains(&"claude-opus-5-5".to_owned()));
-        assert!(claude_args.contains(&"--effort".to_owned()));
+        assert!(
+            !claude_args.contains(&"--effort".to_owned()),
+            "Ultrathink must omit --effort flag: {claude_args:?}"
+        );
+        assert!(claude_args.contains(&"--settings".to_owned()));
         assert!(claude_args.contains(&"--verbose".to_owned()));
 
         // Verify Antigravity resolves `(gemini-4-neon, XHigh)` -> `gemini-4-neon-xhigh` + `--effort xhigh`
@@ -7643,9 +10544,12 @@ Invalidation rests below 91,200 [e2]."#;
                 model_id: "gemini-4-neon".to_owned(),
                 effort: ReasoningEffort::XHigh,
                 permission_mode: RuntimePermissionMode::PlanOnly,
+                fast_mode: false,
                 service_tier: "Standard".to_owned(),
                 ultracode: false,
                 context_window_override: None,
+                resume_session_id: None,
+                snapshot_image_path: None,
             },
             "Analyze NVDA",
         );
@@ -7771,6 +10675,9 @@ Invalidation rests below 91,200 [e2]."#;
         let mut engine = GalerEngine::new_seeded().unwrap();
         let mut acp = AcpAgent::new();
         let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
         let initial_drawings = engine.drawings.objects.len();
 
         // 1. Vague prompt returns immediate A/B/C/D clarification quiz without mutating chart
@@ -7817,5 +10724,937 @@ Invalidation rests below 91,200 [e2]."#;
         assert_eq!(bs_status, "ACP turn completed");
         assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Idle);
         assert!(orch.active_thread().unwrap().pending_approval.is_none());
+    }
+
+    #[test]
+    fn ai_pick_auto_execute_preserves_side_qty_sl_tp_in_supervised_and_full_access() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+
+        // 1. Verify `build_ai_decision_quiz` embeds exact SL & TP into Option A & B action_prompts
+        let mut comm = crate::trading_agents::run_trading_agents_committee(
+            &mut engine,
+            "Analyze BTCUSDT",
+            RuntimePermissionMode::ApprovalRequired,
+        );
+        comm.risk_verdict = "PASS".to_owned();
+        comm.rating = crate::trading_agents::InstitutionalRating::Buy;
+        comm.sized_units = 0.25;
+        let buy_quiz = crate::tools::build_ai_decision_quiz(&mut engine, &comm);
+        let buy_opt_a = buy_quiz.options.first().unwrap();
+        let buy_intent = crate::tools::parse_order_intent(&buy_opt_a.action_prompt)
+            .expect("AI Pick BUY action_prompt must parse cleanly");
+        assert_eq!(buy_intent.side, "buy");
+        assert!((buy_intent.quantity - 0.25).abs() < 1e-3);
+        let expected_buy_sl = buy_intent.stop_loss.expect("AI Pick BUY must preserve SL");
+        let expected_buy_tp = buy_intent.take_profit.expect("AI Pick BUY must preserve TP");
+        assert!(expected_buy_sl < expected_buy_tp);
+
+        // 2. Supervised mode: approving AI Pick Option A executes BUY with exact qty + SL + TP
+        let tid = orch.active_thread_id.clone();
+        let prep = orch.begin_async_prompt(&mut acp, &mut engine, "sess-d1", &buy_opt_a.action_prompt);
+        assert!(matches!(prep, AsyncPromptPrep::Immediate(ref s) if s.contains("approval")));
+        let pending = orch
+            .active_thread()
+            .unwrap()
+            .pending_approval
+            .as_ref()
+            .expect("Supervised mode must pause for approval");
+        assert_eq!(
+            pending.payload.get("stopLoss").and_then(Value::as_f64),
+            Some(expected_buy_sl)
+        );
+        assert_eq!(
+            pending.payload.get("takeProfit").and_then(Value::as_f64),
+            Some(expected_buy_tp)
+        );
+        let before_fills = engine.router.receipts.len();
+        let approve_msg = orch.respond_to_approval(&mut engine, &tid, ApprovalDecision::Accept);
+        assert!(approve_msg.contains("Approved"));
+        assert_eq!(engine.router.receipts.len(), before_fills + 1);
+        let receipt = engine.router.receipts.last().unwrap();
+        assert_eq!(receipt.side, galer_types::Side::Buy);
+        assert!((receipt.filled_qty - 0.25).abs() < 1e-4);
+        let pos = engine
+            .router
+            .positions
+            .get("BINANCE:BTCUSDT")
+            .expect("position must exist after Supervised approval");
+        assert!((pos.net_qty - 0.25).abs() < 1e-4);
+        assert_eq!(pos.stop_loss, Some(expected_buy_sl));
+        assert_eq!(pos.take_profit, Some(expected_buy_tp));
+
+        // 3. FullAccess mode: MUST execute bare AI Pick prompt WITHOUT literal "execute" or "paper"
+        // and preserve SELL side + qty + SL + TP!
+        let mut engine_fa = GalerEngine::new_seeded().unwrap();
+        let mut acp_fa = AcpAgent::new();
+        let mut orch_fa = AgentOrchestrator::new_clean(&mut engine_fa);
+        for p in &mut orch_fa.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        orch_fa.active_thread_mut().unwrap().permission_mode = RuntimePermissionMode::FullAccess;
+
+        comm.rating = crate::trading_agents::InstitutionalRating::Sell;
+        comm.sized_units = 0.30;
+        let sell_quiz = crate::tools::build_ai_decision_quiz(&mut engine_fa, &comm);
+        let sell_opt_a = sell_quiz.options.first().unwrap();
+        let sell_intent = crate::tools::parse_order_intent(&sell_opt_a.action_prompt).unwrap();
+        let expected_sell_sl = sell_intent.stop_loss.expect("AI Pick SELL must preserve SL");
+        let expected_sell_tp = sell_intent.take_profit.expect("AI Pick SELL must preserve TP");
+        assert!(expected_sell_sl > expected_sell_tp);
+
+        // Strip "execute " prefix to verify FullAccess does NOT require literal "execute" or "paper"!
+        let bare_sell_prompt = sell_opt_a
+            .action_prompt
+            .strip_prefix("execute ")
+            .unwrap_or(&sell_opt_a.action_prompt)
+            .to_owned();
+        assert!(
+            !bare_sell_prompt.contains("execute") && !bare_sell_prompt.contains("paper"),
+            "test prompt must omit literal 'execute'/'paper': {bare_sell_prompt}"
+        );
+        let status = orch_fa.send_prompt(&mut acp_fa, &mut engine_fa, "sess-fa", &bare_sell_prompt);
+        assert!(status.contains("Paper filled"), "FullAccess must execute immediately: {status}");
+        assert_eq!(engine_fa.router.receipts.len(), 1);
+        let sell_rcpt = engine_fa.router.receipts.first().unwrap();
+        assert_eq!(sell_rcpt.side, galer_types::Side::Sell);
+        assert!((sell_rcpt.filled_qty - 0.30).abs() < 1e-4);
+        let sell_pos = engine_fa
+            .router
+            .positions
+            .get("BINANCE:BTCUSDT")
+            .expect("short position must exist after FullAccess SELL");
+        assert!((sell_pos.net_qty + 0.30).abs() < 1e-4);
+        assert_eq!(sell_pos.stop_loss, Some(expected_sell_sl));
+        assert_eq!(sell_pos.take_profit, Some(expected_sell_tp));
+    }
+
+    #[test]
+    fn spawn_swarm_and_workflows_inbox_respect_sell_veto_sl_tp_and_honest_rust_labels() {
+        let fabricated_labels = [
+            "Claude Sonnet 5.5",
+            "GPT-6.3 Astra",
+            "Gemini 4 Neon",
+            "Gemini 2.5 Pro",
+        ];
+
+        // 1. Construct a clean bearish downtrend on BTCUSDT so committee rates SELL/UNDERWEIGHT (non-VETO)
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let tf = engine.active_timeframe();
+        let mut bear_bars = Vec::with_capacity(160);
+        let mut px = 100_000.0_f64;
+        for i in 0..160_i64 {
+            let step = if i % 7 == 0 { 0.0012 } else { -0.0022 };
+            let open = px;
+            px *= 1.0 + step;
+            let hi = open.max(px) * 1.0008;
+            let lo = open.min(px) * 0.9992;
+            bear_bars.push(
+                Bar::new(1_766_000_000_000 + i * 900_000, open, hi, lo, px, 120.0).unwrap(),
+            );
+        }
+        let bear_series = serde_json::from_value(json!({
+            "instrument": inst,
+            "timeframe": tf,
+            "chunks": [bear_bars],
+            "total_len": 160,
+        }))
+        .unwrap();
+        engine
+            .series_cache
+            .insert((inst.as_str().to_owned(), tf.seconds), bear_series);
+
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        let _ = orch.spawn_swarm(&mut acp, &mut engine, "sess-sell", "Analyze BTC bearish breakdown");
+
+        // Verify ZERO fabricated LLM labels on any deterministic worker thread or child run!
+        for thr in &orch.threads {
+            for entry in &thr.entries {
+                for fake in &fabricated_labels {
+                    assert!(
+                        !entry.model_badge.contains(fake),
+                        "fabricated LLM label '{fake}' found on deterministic thread {}: {}",
+                        thr.role,
+                        entry.model_badge
+                    );
+                }
+                for tc in &entry.tool_calls {
+                    if let Some(ref pv) = tc.preview {
+                        for row in &pv.rows {
+                            for cell in row {
+                                for fake in &fabricated_labels {
+                                    assert!(
+                                        !cell.contains(fake),
+                                        "fabricated LLM label '{fake}' in preview cell: {cell}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let run = orch.runs.first().unwrap().clone();
+        for child in &run.children {
+            assert!(
+                child.title.contains("Rust Quant Engine"),
+                "child run must label Rust Quant Engine honestly: {}",
+                child.title
+            );
+        }
+
+        // Verify Workflows Inbox respects SELL direction & preserves SL/TP
+        let q = run.questions.first().unwrap().clone();
+        assert_eq!(
+            q.order_side.as_deref(),
+            Some("sell"),
+            "bearish swarm must plan SELL, never hardcoded BUY: {}",
+            q.prompt
+        );
+        let q_sl = q.stop_loss.expect("SELL swarm question must preserve stop_loss");
+        let q_tp = q.take_profit.expect("SELL swarm question must preserve take_profit");
+        assert!(q_sl > q_tp, "SELL stop_loss ({q_sl}) must exceed take_profit ({q_tp})");
+
+        let before = engine.router.receipts.len();
+        let ans = orch.answer_workflow_question(&mut engine, &run.run_id, &q.name, "execute-50", None);
+        assert!(ans.contains("Executed SELL"), "expected SELL fill: {ans}");
+        assert_eq!(engine.router.receipts.len(), before + 1);
+        assert_eq!(engine.router.receipts.last().unwrap().side, galer_types::Side::Sell);
+        let pos = engine.router.positions.get(inst.as_str()).unwrap();
+        assert!(pos.net_qty < 0.0, "SELL execution must open short net_qty, got {}", pos.net_qty);
+        assert_eq!(pos.stop_loss, Some(q_sl));
+        assert_eq!(pos.take_profit, Some(q_tp));
+
+        // 2. Trigger Risk Gate VETO via a split-like >=45% single-bar discontinuity:
+        // MUST NEVER override VETO -> PASS, NEVER substitute 0.5 qty, NEVER execute!
+        let mut veto_engine = GalerEngine::new_seeded().unwrap();
+        let v_inst = veto_engine.active_symbol().unwrap();
+        let v_tf = veto_engine.active_timeframe();
+        let mut crash_bars = Vec::with_capacity(100);
+        for i in 0..100_i64 {
+            let c = if i < 90 { 90_000.0 } else { 40_000.0 };
+            crash_bars.push(
+                Bar::new(1_766_000_000_000 + i * 900_000, c, c * 1.002, c * 0.998, c, 80.0).unwrap(),
+            );
+        }
+        let crash_series = serde_json::from_value(json!({
+            "instrument": v_inst,
+            "timeframe": v_tf,
+            "chunks": [crash_bars],
+            "total_len": 100,
+        }))
+        .unwrap();
+        veto_engine
+            .series_cache
+            .insert((v_inst.as_str().to_owned(), v_tf.seconds), crash_series);
+        let mut veto_acp = AcpAgent::new();
+        let mut veto_orch = AgentOrchestrator::new_clean(&mut veto_engine);
+        for p in &mut veto_orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        let v_status = veto_orch.spawn_swarm(&mut veto_acp, &mut veto_engine, "sess-veto", "Check split crash");
+        assert!(v_status.contains("VETO"), "swarm status must report VETO: {v_status}");
+
+        let v_run = veto_orch.runs.first().unwrap().clone();
+        let vq = v_run.questions.first().unwrap().clone();
+        assert_eq!(vq.risk_verdict.as_deref(), Some("VETO"));
+        assert_eq!(vq.order_side, None, "VETO run must not authorize buy/sell");
+        assert_eq!(vq.stop_loss, None);
+        assert_eq!(vq.take_profit, None);
+        assert!(
+            vq.choices.iter().all(|c| c.id == "hold"),
+            "VETO run must not offer execute-100/execute-50 choices: {:?}",
+            vq.choices
+        );
+        let risk_thr = veto_orch
+            .threads
+            .iter()
+            .find(|t| t.role == "Risk & Sizing Guard")
+            .unwrap();
+        let risk_txt = &risk_thr.entries.first().unwrap().text;
+        assert!(risk_txt.contains("Risk check VETO"), "must not overwrite VETO: {risk_txt}");
+        assert!(risk_txt.contains("0.0000"), "must not substitute 0.5 qty on VETO: {risk_txt}");
+
+        // Even forcing answer_workflow_question("execute-100") MUST be blocked with 0 fills!
+        let veto_ans = veto_orch.answer_workflow_question(
+            &mut veto_engine,
+            &v_run.run_id,
+            &vq.name,
+            "execute-100",
+            None,
+        );
+        assert!(veto_ans.contains("VETO"), "expected VETO refusal: {veto_ans}");
+        assert!(veto_engine.router.receipts.is_empty(), "VETO must execute zero orders");
+    }
+
+    #[test]
+    fn turn_cancel_handle_kills_live_cli_subprocess_and_discards_late_commit() {
+        // 1. Spawn a real long-running sleeping OS subprocess and cancel it mid-flight!
+        let handle = TurnCancelHandle::new(42);
+        let cancel_clone = handle.clone();
+        let (bin, args): (&str, Vec<String>) = if cfg!(windows) {
+            (
+                "powershell",
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    "Start-Sleep -Seconds 30".to_owned(),
+                ],
+            )
+        } else {
+            ("sleep", vec!["30".to_owned()])
+        };
+        let started = Instant::now();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel_clone.cancel();
+        });
+        let exec_res = run_cli_with_timeout_env_cancellable(
+            bin,
+            &args,
+            &[],
+            Duration::from_secs(30),
+            false,
+            Some(&handle),
+        );
+        let _ = killer.join();
+        let elapsed = started.elapsed();
+        assert_eq!(exec_res, ByosExecOutcome::Cancelled);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancelling 30s subprocess must kill it promptly, took {elapsed:?}"
+        );
+
+        // 2. Verify orchestrator cancel_active_thread_turns + late-completion discard guard:
+        //    zero drawings, zero approvals, zero transcript entries from cancelled turn!
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        let prep = orch.begin_async_prompt(
+            &mut acp,
+            &mut engine,
+            "sess-cancel",
+            "Analyze BTC trend and key support/resistance",
+        );
+        let job = match prep {
+            AsyncPromptPrep::Background(j) => Some(j),
+            AsyncPromptPrep::Immediate(_) => None,
+        }
+        .expect("expected Background job for analytical prompt");
+        let turn_id = job.turn_id;
+        let thread_id = job.thread_id.clone();
+        assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Working);
+        let entries_before = orch.active_thread().unwrap().entries.len();
+        let drawings_before = engine.drawings.objects.len();
+
+        let cancelled_ids = orch.cancel_active_thread_turns();
+        assert_eq!(cancelled_ids, vec![turn_id]);
+        assert!(orch.is_turn_cancelled(turn_id));
+        assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Idle);
+
+        // Running the cancelled job must return `BgTurnState::Cancelled` immediately
+        let bg_outcome = AgentOrchestrator::run_background_prompt_job(job);
+        assert_eq!(bg_outcome.state, BgTurnState::Cancelled);
+        assert!(bg_outcome.is_cancelled());
+
+        // Even if a stale late outcome arrives with `galer-tools` drawings & orders,
+        // `finish_async_prompt_with_engine` MUST discard it with zero state mutation!
+        let stale_late_outcome = BgPromptOutcome {
+            turn_id,
+            state: BgTurnState::Completed,
+            thread_id,
+            permission_mode: RuntimePermissionMode::FullAccess,
+            text: "Late reply\n```galer-tools\n[{\"tool\":\"draw_horizontal_line\",\"args\":{\"price\":95000.0,\"label\":\"Ghost\"}},{\"tool\":\"place_order\",\"args\":{\"side\":\"buy\",\"quantity\":0.5}}]\n```".to_owned(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            fallback_tool_calls: Vec::new(),
+            tools_already_executed: false,
+            model_badge: "Test".to_owned(),
+            elapsed_ms: 100,
+            used_external_cli: true,
+            status_banner: "Late done".to_owned(),
+            quiz: None,
+            native_session_id: None,
+            token_usage: None,
+        };
+        let (banner, sym_changed) =
+            orch.finish_async_prompt_with_engine(&mut engine, stale_late_outcome);
+        assert_eq!(banner, "Cancelled in-flight turn");
+        assert!(!sym_changed);
+        assert_eq!(engine.drawings.objects.len(), drawings_before, "cancelled turn must not draw");
+        assert!(engine.router.receipts.is_empty(), "cancelled turn must not execute orders");
+        assert_eq!(
+            orch.active_thread().unwrap().entries.len(),
+            entries_before,
+            "cancelled turn must not append chat entries"
+        );
+    }
+
+    #[test]
+    fn timeframe_switch_flags_synthetic_prng_bars_transparently_until_live_sync() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let live_15m = engine.active_series().unwrap();
+        let _ = engine.ingest_live_feed(galer_engine::LiveFeedIngest {
+            instrument: inst.clone(),
+            timeframe: galer_types::Timeframe::M15,
+            series: Some(live_15m),
+            books: Vec::new(),
+            quote: None,
+            live_trades: Vec::new(),
+            source_label: "Binance Live".to_owned(),
+        });
+        assert!(engine.has_live_series(&inst, galer_types::Timeframe::M15));
+        assert!(!engine.has_live_series(&inst, galer_types::Timeframe::H4));
+
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+
+        // Switching to uncached 4h timeframe MUST flag synthetic PRNG fallback transparently!
+        let prep = orch.begin_async_prompt(
+            &mut acp,
+            &mut engine,
+            "sess-tf",
+            "analyze what next move trends for 4h",
+        );
+        let mut job = match prep {
+            AsyncPromptPrep::Background(j) => Some(j),
+            AsyncPromptPrep::Immediate(_) => None,
+        }
+        .expect("expected Background job for 4h timeframe analysis");
+        assert_eq!(job.switched_timeframe.as_deref(), Some("4h"));
+        assert!(job.needs_live_sync, "uncached 4h switch must flag needs_live_sync");
+        assert!(job.is_synthetic_data, "uncached 4h switch must flag is_synthetic_data");
+        assert!(
+            job.local_fallback_text.contains("synthetic PRNG"),
+            "fallback text must warn about synthetic PRNG bars: {}",
+            job.local_fallback_text
+        );
+        assert!(
+            job.market_context.contains("SYNTHETIC PRNG DATA WARNING"),
+            "market_context must flag synthetic PRNG bars to LLMs"
+        );
+
+        // Compute tool on uncached 1h must also mark `isSynthetic: true`
+        let rr = crate::tools::execute_tool_call(
+            &mut engine,
+            &crate::tools::AgentToolCall {
+                tool: "compute_returns_risk".to_owned(),
+                args: json!({ "timeframe": "1h" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(rr.tool_call.output_json.get("isSynthetic").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            rr.tool_call.output_json.get("dataSource").and_then(Value::as_str),
+            Some("synthetic_prng")
+        );
+
+        // Once real live 4h candles are ingested, refreshing the job clears synthetic flags!
+        let live_4h = engine.ensure_series(&inst, galer_types::Timeframe::H4).unwrap().clone();
+        let _ = engine.ingest_live_feed(galer_engine::LiveFeedIngest {
+            instrument: inst.clone(),
+            timeframe: galer_types::Timeframe::H4,
+            series: Some(live_4h),
+            books: Vec::new(),
+            quote: None,
+            live_trades: Vec::new(),
+            source_label: "Binance Live".to_owned(),
+        });
+        orch.refresh_job_after_live_sync(&mut engine, &mut job);
+        assert!(!job.needs_live_sync);
+        assert!(!job.is_synthetic_data);
+    }
+
+    #[test]
+    fn claude_stream_json_and_codex_jsonl_parsers_emit_all_turn_stream_events() {
+        // Claude stream-json events
+        let sys_evts = parse_claude_stream_json_line(
+            r#"{"type":"system","subtype":"init","session_id":"claude-sess-42","model":"claude-opus-4-6"}"#,
+        );
+        assert!(sys_evts.contains(&TurnStreamEvent::SessionId("claude-sess-42".to_owned())));
+        assert!(sys_evts.iter().any(|e| matches!(e, TurnStreamEvent::Status(s) if s.contains("claude-opus-4-6"))));
+
+        let think_evts = parse_claude_stream_json_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Evaluating RSI..."}}}"#,
+        );
+        assert_eq!(
+            think_evts,
+            vec![TurnStreamEvent::ThinkingDelta("Evaluating RSI...".to_owned())]
+        );
+
+        let text_evts = parse_claude_stream_json_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"BUY BTC"}}}"#,
+        );
+        assert_eq!(
+            text_evts,
+            vec![TurnStreamEvent::TextDelta("BUY BTC".to_owned())]
+        );
+
+        let tool_start = parse_claude_stream_json_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"tu_1","name":"draw_horizontal_line","input":{"price":94000}}}}"#,
+        );
+        assert!(matches!(
+            tool_start.first(),
+            Some(TurnStreamEvent::ToolStart { id, name, .. }) if id == "tu_1" && name == "draw_horizontal_line"
+        ));
+
+        let tool_end = parse_claude_stream_json_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"Line placed","is_error":false}]}}"#,
+        );
+        assert!(matches!(
+            tool_end.first(),
+            Some(TurnStreamEvent::ToolEnd { id, summary, ok: true, .. }) if id == "tu_1" && summary.contains("Line placed")
+        ));
+
+        let result_evts = parse_claude_stream_json_line(
+            r#"{"type":"result","subtype":"success","session_id":"claude-sess-42","usage":{"input_tokens":1200,"cache_read_input_tokens":300,"output_tokens":450}}"#,
+        );
+        assert!(result_evts.contains(&TurnStreamEvent::SessionId("claude-sess-42".to_owned())));
+        assert!(result_evts.contains(&TurnStreamEvent::Usage {
+            input_tokens: 1500,
+            output_tokens: 450,
+        }));
+
+        // Codex JSONL events
+        let cx_start = parse_codex_jsonl_line(
+            r#"{"type":"thread.started","thread_id":"codex-thr-99"}"#,
+        );
+        assert!(cx_start.contains(&TurnStreamEvent::SessionId("codex-thr-99".to_owned())));
+
+        let cx_delta = parse_codex_jsonl_line(
+            r#"{"type":"agent_message.delta","delta":"SELL NVDA"}"#,
+        );
+        assert_eq!(cx_delta, vec![TurnStreamEvent::TextDelta("SELL NVDA".to_owned())]);
+
+        let cx_tool_start = parse_codex_jsonl_line(
+            r#"{"type":"item.started","item":{"id":"cmd_1","type":"mcp_tool_call","tool":"get_market_snapshot","arguments":{"symbol":"NVDA"}}}"#,
+        );
+        assert!(matches!(
+            cx_tool_start.first(),
+            Some(TurnStreamEvent::ToolStart { id, name, .. }) if id == "cmd_1" && name == "get_market_snapshot"
+        ));
+
+        let cx_tool_end = parse_codex_jsonl_line(
+            r#"{"type":"item.completed","item":{"id":"cmd_1","type":"mcp_tool_call","tool":"get_market_snapshot","status":"completed","result":"ok"}}"#,
+        );
+        assert!(matches!(
+            cx_tool_end.first(),
+            Some(TurnStreamEvent::ToolEnd { id, ok: true, .. }) if id == "cmd_1"
+        ));
+
+        let cx_done = parse_codex_jsonl_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":900,"cached_input_tokens":100,"output_tokens":220}}"#,
+        );
+        assert!(cx_done.contains(&TurnStreamEvent::Usage {
+            input_tokens: 1000,
+            output_tokens: 220,
+        }));
+    }
+
+    #[test]
+    fn t3_runtime_flags_profile_isolation_and_honest_local_auth_detection_work() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let orch = AgentOrchestrator::new_clean(&mut engine);
+
+        // 1. Claude: opus-4-6 defaults to [1m] & Max -> --effort max, overrides to 200k;
+        //    opus-5-5 XHigh -> --effort xhigh, --resume omits --no-session-persistence
+        let claude = orch.providers.iter().find(|p| p.id == "claude-code").unwrap();
+        let claude_1m = build_byos_cli_args(
+            claude,
+            &ByosPromptOptions {
+                model_id: "claude-opus-4-6".to_owned(),
+                effort: ReasoningEffort::Max,
+                permission_mode: RuntimePermissionMode::ApprovalRequired,
+                fast_mode: true,
+                service_tier: "Fast".to_owned(),
+                ultracode: false,
+                context_window_override: None,
+                resume_session_id: Some("sess-prev-1".to_owned()),
+                snapshot_image_path: None,
+            },
+            "Follow-up question",
+        );
+        assert!(claude_1m.contains(&"claude-opus-4-6[1m]".to_owned()));
+        assert!(claude_1m.contains(&"--resume".to_owned()));
+        assert!(claude_1m.contains(&"sess-prev-1".to_owned()));
+        assert!(!claude_1m.contains(&"--no-session-persistence".to_owned()));
+        assert!(claude_1m.contains(&"--effort".to_owned()));
+        assert!(claude_1m.contains(&"max".to_owned()));
+        assert!(claude_1m.iter().any(|a| a.contains("\"fastMode\":true")));
+
+        let claude_xhigh = build_byos_cli_args(
+            claude,
+            &ByosPromptOptions {
+                model_id: "claude-opus-5-5".to_owned(),
+                effort: ReasoningEffort::XHigh,
+                permission_mode: RuntimePermissionMode::ApprovalRequired,
+                fast_mode: false,
+                service_tier: "Standard".to_owned(),
+                ultracode: false,
+                context_window_override: None,
+                resume_session_id: None,
+                snapshot_image_path: None,
+            },
+            "Deep analysis",
+        );
+        assert!(claude_xhigh.contains(&"--effort".to_owned()));
+        assert!(claude_xhigh.contains(&"xhigh".to_owned()));
+
+        let claude_200k = build_byos_cli_args(
+            claude,
+            &ByosPromptOptions {
+                model_id: "claude-opus-4-6".to_owned(),
+                effort: ReasoningEffort::High,
+                permission_mode: RuntimePermissionMode::PlanOnly,
+                fast_mode: false,
+                service_tier: "Standard".to_owned(),
+                ultracode: false,
+                context_window_override: Some("200k".to_owned()),
+                resume_session_id: None,
+                snapshot_image_path: None,
+            },
+            "Short prompt",
+        );
+        assert!(claude_200k.contains(&"claude-opus-4-6".to_owned()));
+        assert!(!claude_200k.contains(&"claude-opus-4-6[1m]".to_owned()));
+
+        // 2. Codex: exec --json / exec resume <id> --json, Max -> max, service_tier, -i image when file exists
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-wave2-flags-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let snap_png = tmp_dir.join("chart.png");
+        std::fs::write(&snap_png, b"PNG_BYTES").unwrap();
+
+        let codex = orch.providers.iter().find(|p| p.id == "codex").unwrap();
+        let codex_resume = build_byos_cli_args(
+            codex,
+            &ByosPromptOptions {
+                model_id: "gpt-6.3-astra".to_owned(),
+                effort: ReasoningEffort::Max,
+                permission_mode: RuntimePermissionMode::FullAccess,
+                fast_mode: true,
+                service_tier: "Ultrafast".to_owned(),
+                ultracode: false,
+                context_window_override: None,
+                resume_session_id: Some("cx-thr-7".to_owned()),
+                snapshot_image_path: Some(snap_png.display().to_string()),
+            },
+            "Inspect breakout",
+        );
+        assert_eq!(codex_resume.get(0..4), Some(&["exec".to_owned(), "resume".to_owned(), "cx-thr-7".to_owned(), "--json".to_owned()][..]));
+        assert!(!codex_resume.contains(&"--ephemeral".to_owned()));
+        assert!(codex_resume.contains(&"model_reasoning_effort=max".to_owned()));
+        assert!(codex_resume.contains(&"service_tier=ultrafast".to_owned()));
+        assert!(codex_resume.contains(&"-i".to_owned()));
+        assert!(codex_resume.contains(&snap_png.display().to_string()));
+
+        // 3. Antigravity: honors all 4 RuntimePermissionModes + --gemini-dir profile_dir
+        let mut agy = orch.providers.iter().find(|p| p.id == "antigravity").unwrap().clone();
+        agy.profile_dir = Some(tmp_dir.display().to_string());
+        for (mode, expected) in [
+            (RuntimePermissionMode::PlanOnly, "plan"),
+            (RuntimePermissionMode::ApprovalRequired, "ask"),
+            (RuntimePermissionMode::AutoAcceptEdits, "edit"),
+            (RuntimePermissionMode::FullAccess, "auto"),
+        ] {
+            let mut opts = ByosPromptOptions::simple("gemini-4-neon");
+            opts.permission_mode = mode;
+            let args = build_byos_cli_args(&agy, &opts, "Check chart");
+            assert!(args.contains(&expected.to_owned()), "mode {mode:?} expected {expected}: {args:?}");
+            assert!(args.contains(&"--gemini-dir".to_owned()));
+            assert!(args.contains(&tmp_dir.display().to_string()));
+        }
+
+        // 4. effective_provider_env_vars maps profile_dir per family
+        let mut claude_iso = claude.clone();
+        claude_iso.profile_dir = Some("/tmp/prof-claude".to_owned());
+        assert!(effective_provider_env_vars(&claude_iso).iter().any(|e| e.key == "CLAUDE_CONFIG_DIR" && e.value == "/tmp/prof-claude"));
+        let mut codex_iso = codex.clone();
+        codex_iso.profile_dir = Some("/tmp/prof-codex".to_owned());
+        assert!(effective_provider_env_vars(&codex_iso).iter().any(|e| e.key == "CODEX_HOME" && e.value == "/tmp/prof-codex"));
+        assert!(effective_provider_env_vars(&agy).iter().any(|e| e.key == "GEMINI_CLI_HOME"));
+
+        // 5. Honest detect_local_auth_in_home: empty dirs MUST return NeedsSignIn; real files return Ready
+        let fake_home = tmp_dir.join("home");
+        std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".gemini")).unwrap();
+        assert_eq!(
+            detect_local_auth_in_home("claude-code", true, Some(&fake_home), None, false).0,
+            ProviderStatus::NeedsSignIn,
+            "empty ~/.claude dir must NOT be marked Ready"
+        );
+        assert_eq!(
+            detect_local_auth_in_home("codex", true, Some(&fake_home), None, false).0,
+            ProviderStatus::NeedsSignIn,
+            "empty ~/.codex dir must NOT be marked Ready"
+        );
+        assert_eq!(
+            detect_local_auth_in_home("antigravity", true, Some(&fake_home), None, false).0,
+            ProviderStatus::NeedsSignIn,
+            "empty ~/.gemini dir must NOT be marked Ready"
+        );
+        std::fs::write(fake_home.join(".claude").join(".credentials.json"), r#"{"token":"ok"}"#).unwrap();
+        std::fs::write(fake_home.join(".codex").join("auth.json"), r#"{"token":"ok"}"#).unwrap();
+        std::fs::write(fake_home.join(".gemini").join("oauth_creds.json"), r#"{"token":"ok"}"#).unwrap();
+        assert_eq!(
+            detect_local_auth_in_home("claude-code", true, Some(&fake_home), None, false).0,
+            ProviderStatus::Ready
+        );
+        assert_eq!(
+            detect_local_auth_in_home("codex", true, Some(&fake_home), None, false).0,
+            ProviderStatus::Ready
+        );
+        assert_eq!(
+            detect_local_auth_in_home("antigravity", true, Some(&fake_home), None, false).0,
+            ProviderStatus::Ready
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_acp_registry_json_parser_and_apply_preserve_added_agents() {
+        let existing = default_acp_registry();
+        let raw = r#"{
+            "agents": [
+                {
+                    "id": "claude-code-acp",
+                    "name": "Claude Code Live",
+                    "version": "2.1.0",
+                    "description": "Live Claude ACP",
+                    "distribution": { "npx": { "package": "@anthropic-ai/claude-acp", "args": ["--stdio"] } }
+                },
+                {
+                    "id": "custom-quant-acp",
+                    "name": "Custom Quant Live",
+                    "version": "0.4.0",
+                    "description": "Live UVX agent",
+                    "distribution": { "uvx": { "package": "quant-acp" } }
+                }
+            ]
+        }"#;
+        let parsed = parse_acp_registry_json(raw, &existing).unwrap();
+        assert!(parsed.iter().any(|e| e.id == "claude-code-acp" && e.added && e.distribution == "npx"));
+        assert!(parsed.iter().any(|e| e.id == "custom-quant-acp" && !e.added && e.distribution == "uvx"));
+        assert!(parsed.iter().any(|e| e.id == "galer-acp" && e.added));
+
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        orch.apply_live_acp_registry(parsed);
+        assert!(orch.registry.iter().any(|e| e.id == "custom-quant-acp"));
+    }
+
+    #[test]
+    fn orchestrator_persists_session_id_usage_decision_memory_and_snapshot_path() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        orch.set_latest_snapshot_path(Some(r"C:\tmp\btc-snap.png".to_owned()));
+
+        // Turn 1: records a decision in DecisionMemory and injects snapshot path into market_context
+        let prep1 = orch.begin_async_prompt(&mut acp, &mut engine, "sess-m1", "Analyze BTCUSDT trend");
+        let job1 = match prep1 {
+            AsyncPromptPrep::Background(j) => Some(j),
+            AsyncPromptPrep::Immediate(_) => None,
+        }
+        .expect("expected background job");
+        assert_eq!(job1.snapshot_image_path.as_deref(), Some(r"C:\tmp\btc-snap.png"));
+        assert!(job1.market_context.contains("CAPTURED CHART SNAPSHOT"));
+        assert_eq!(orch.decision_memory.len(), 1);
+
+        // Simulate streaming completion with native_session_id & token_usage
+        let mut out1 = AgentOrchestrator::run_background_prompt_job(job1);
+        out1.native_session_id = Some("native-sess-abc".to_owned());
+        out1.token_usage = Some((1200, 350));
+        let _ = orch.finish_async_prompt(out1);
+        let thr = orch.active_thread().unwrap();
+        assert_eq!(thr.native_session_id.as_deref(), Some("native-sess-abc"));
+        assert_eq!(thr.token_usage, Some((1200, 350)));
+
+        // Settle recorded decision against a higher price, export/import JSON, then verify Turn 2
+        // passes native_session_id + recalled DecisionMemory lessons in market_context!
+        let settled = orch.settle_decision_memory("BINANCE:BTCUSDT", 125_000.0);
+        assert_eq!(settled, 1);
+        let mem_json = orch.export_decision_memory_json().unwrap();
+        let loaded = orch.import_decision_memory_json(&mem_json).unwrap();
+        assert_eq!(loaded, 1);
+
+        let prep2 = orch.begin_async_prompt(&mut acp, &mut engine, "sess-m1", "Follow-up on BTC targets");
+        let job2 = match prep2 {
+            AsyncPromptPrep::Background(j) => Some(j),
+            AsyncPromptPrep::Immediate(_) => None,
+        }
+        .expect("expected second background job");
+        assert_eq!(job2.native_session_id.as_deref(), Some("native-sess-abc"));
+        assert!(
+            job2.market_context.contains("DECISION MEMORY (RECALLED PAST LESSONS)"),
+            "second turn must recall settled DecisionMemory lessons"
+        );
+        let mut out2 = AgentOrchestrator::run_background_prompt_job(job2);
+        out2.token_usage = Some((800, 200));
+        let _ = orch.finish_async_prompt(out2);
+        assert_eq!(orch.active_thread().unwrap().token_usage, Some((2000, 550)));
+
+        // Switching to another provider clears native_session_id so Claude IDs never leak to Codex
+        orch.select_provider_model("codex", "gpt-5.4");
+        assert_eq!(orch.active_thread().unwrap().native_session_id, None);
+    }
+
+    #[test]
+    fn streaming_cli_runner_emits_incremental_events_over_channel_in_real_time() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-stream-test-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let (bin, args): (String, Vec<String>) = if cfg!(windows) {
+            let p = tmp_dir.join("stream_mock.cmd");
+            std::fs::write(
+                &p,
+                concat!(
+                    "@echo off\r\n",
+                    "echo {\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"live-s1\"}\r\n",
+                    "echo {\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Chunk1 \"}}}\r\n",
+                    "echo {\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Chunk2\"}}}\r\n",
+                    "echo {\"type\":\"result\",\"subtype\":\"success\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}\r\n",
+                ),
+            )
+            .unwrap();
+            (p.display().to_string(), Vec::new())
+        } else {
+            (
+                "sh".to_owned(),
+                vec![
+                    "-c".to_owned(),
+                    "printf '%s\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"live-s1\"}' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Chunk1 \"}}}' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Chunk2\"}}}' '{\"type\":\"result\",\"subtype\":\"success\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}'".to_owned(),
+                ],
+            )
+        };
+        let (tx, rx) = mpsc::channel::<TurnStreamEvent>();
+        let cancel = TurnCancelHandle::new(55);
+        let outcome = run_cli_streaming_cancellable(
+            &bin,
+            &args,
+            &[],
+            Duration::from_secs(5),
+            "claude-code",
+            Some(&cancel),
+            move |evt| {
+                let _ = tx.send(evt);
+            },
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let streamed = match outcome {
+            ByosStreamOutcome::Completed(s) => Some(s),
+            _ => None,
+        }
+        .expect("expected live streaming CLI completion");
+        assert_eq!(streamed.text, "Chunk1 Chunk2");
+        assert_eq!(streamed.session_id.as_deref(), Some("live-s1"));
+        assert_eq!(streamed.token_usage, Some((50, 20)));
+
+        let events: Vec<TurnStreamEvent> = rx.try_iter().collect();
+        assert!(events.contains(&TurnStreamEvent::SessionId("live-s1".to_owned())));
+        assert!(events.contains(&TurnStreamEvent::TextDelta("Chunk1 ".to_owned())));
+        assert!(events.contains(&TurnStreamEvent::TextDelta("Chunk2".to_owned())));
+        assert!(events.contains(&TurnStreamEvent::Usage {
+            input_tokens: 50,
+            output_tokens: 20,
+        }));
+    }
+
+    #[test]
+    fn parallel_specialist_swarm_runs_all_4_specs_and_falls_back_honestly() {
+        // 1. Offline / no Ready providers -> all 4 specialists fall back cleanly to Rust Quant Engine
+        let offline_out = run_parallel_specialist_swarm(
+            &[],
+            "BINANCE:BTCUSDT",
+            "15m",
+            "Evaluate trend",
+            "[e1] close 94000",
+            None,
+            None,
+            RuntimePermissionMode::PlanOnly,
+            None,
+        );
+        assert_eq!(offline_out.len(), 4);
+        assert!(offline_out.iter().all(|s| !s.used_external_llm && s.provider_id == "rust-quant-engine"));
+
+        // 2. One Ready mock CLI provider + one broken Ready provider -> proves std::thread::scope
+        //    runs real parallel sub-prompts and labels successes vs fallbacks honestly per specialist!
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-swarm-mock-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let script_path = if cfg!(windows) {
+            let p = tmp_dir.join("mock_specialist.cmd");
+            std::fs::write(&p, "@echo off\r\necho Specialist live view [e1]: bullish structure\r\n").unwrap();
+            p
+        } else {
+            let p = tmp_dir.join("mock_specialist.sh");
+            std::fs::write(&p, "#!/bin/sh\necho 'Specialist live view [e1]: bullish structure'\n").unwrap();
+            p
+        };
+
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let orch = AgentOrchestrator::new_clean(&mut engine);
+        let mut mock_prov = orch
+            .providers
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap()
+            .clone();
+        mock_prov.status = ProviderStatus::Ready;
+        mock_prov.enabled = true;
+        mock_prov.binary_path_override = Some(script_path.display().to_string());
+        mock_prov.default_model_id = "mock-specialist-v1".to_owned();
+
+        let live_out = run_parallel_specialist_swarm(
+            &[mock_prov],
+            "BINANCE:BTCUSDT",
+            "15m",
+            "Evaluate trend",
+            "[e1] close 94000",
+            None,
+            None,
+            RuntimePermissionMode::PlanOnly,
+            None,
+        );
+        assert_eq!(live_out.len(), 4);
+        for sp in &live_out {
+            assert!(sp.used_external_llm, "expected live mock specialist output for {}", sp.spec_id);
+            assert_eq!(sp.provider_id, "antigravity");
+            assert_eq!(sp.model_id, "mock-specialist-v1");
+            assert!(sp.text.contains("Specialist live view [e1]"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,11 +1,12 @@
 use galer_acp::{
-    AcpAgent, discover_provider_instances, discover_subscription_agents, probe_provider_auth_live,
-    tool_definitions_json,
+    AcpAgent, McpClientKind, detect_mcp_clients, discover_provider_instances,
+    discover_subscription_agents, install_mcp_config, preview_mcp_install,
+    probe_provider_auth_live, tool_definitions_json,
 };
 use galer_engine::{GalerEngine, commands::all_commands};
 use galer_render_cpu::{ChartScene, render_chart_cpu};
 use galer_render_wgpu::render_with_oracle_parity;
-use galer_storage::GalerStorage;
+use galer_storage::{GalerStorage, default_db_path};
 use galer_types::{ColorScheme, GalerError, GalerResult, InstrumentId, PriceStyle, Timeframe};
 use serde_json::{Value, json};
 use std::io;
@@ -24,7 +25,7 @@ fn run() -> GalerResult<()> {
 
     let db_path = std::env::var("GALER_DB_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("galer-rs").join("galer.redb"));
+        .unwrap_or_else(|_| default_db_path());
 
     match sub {
         "commands" => {
@@ -269,7 +270,7 @@ fn run() -> GalerResult<()> {
             println!("{out}");
             Ok(())
         }
-        "acp" | "mcp" => {
+        "acp" => {
             let mut engine = GalerEngine::new_seeded()?;
             if let Ok(storage) = GalerStorage::open(&db_path) {
                 let _ = engine.hydrate_from_storage(&storage);
@@ -282,6 +283,74 @@ fn run() -> GalerResult<()> {
                 let _ = engine.persist_to_storage(&storage);
             }
             res
+        }
+        "mcp" => {
+            let mut engine = GalerEngine::new_seeded()?;
+            if let Ok(storage) = GalerStorage::open(&db_path) {
+                let _ = engine.hydrate_from_storage(&storage);
+            }
+            let mut agent = AcpAgent::new();
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            let res = agent.serve_mcp_stdio(&mut engine, stdin.lock(), stdout.lock());
+            if let Ok(storage) = GalerStorage::open(&db_path) {
+                let _ = engine.persist_to_storage(&storage);
+            }
+            res
+        }
+        "mcp-install" => {
+            let action = args.get(2).map(String::as_str).unwrap_or("detect");
+            match action {
+                "detect" | "status" => {
+                    let clients = detect_mcp_clients();
+                    let out = serde_json::to_string_pretty(&json!({
+                        "protocol": "mcp-2024-11-05",
+                        "clients": clients,
+                    }))
+                    .map_err(|e| GalerError::InvalidPayload(e.to_string()))?;
+                    println!("{out}");
+                    Ok(())
+                }
+                "preview" => {
+                    let raw = args.get(3).map(String::as_str).ok_or_else(|| {
+                        GalerError::InvalidInput(
+                            "usage: galer-cli mcp-install preview <claude-code|codex|cursor>"
+                                .to_owned(),
+                        )
+                    })?;
+                    let client = McpClientKind::from_id(raw).ok_or_else(|| {
+                        GalerError::InvalidInput(format!(
+                            "unknown MCP client '{raw}' (expected claude-code, codex, or cursor)"
+                        ))
+                    })?;
+                    let prev = preview_mcp_install(client);
+                    let out = serde_json::to_string_pretty(&prev)
+                        .map_err(|e| GalerError::InvalidPayload(e.to_string()))?;
+                    println!("{out}");
+                    Ok(())
+                }
+                "install" => {
+                    let raw = args.get(3).map(String::as_str).ok_or_else(|| {
+                        GalerError::InvalidInput(
+                            "usage: galer-cli mcp-install install <claude-code|codex|cursor>"
+                                .to_owned(),
+                        )
+                    })?;
+                    let client = McpClientKind::from_id(raw).ok_or_else(|| {
+                        GalerError::InvalidInput(format!(
+                            "unknown MCP client '{raw}' (expected claude-code, codex, or cursor)"
+                        ))
+                    })?;
+                    let status = install_mcp_config(client)?;
+                    let out = serde_json::to_string_pretty(&status)
+                        .map_err(|e| GalerError::InvalidPayload(e.to_string()))?;
+                    println!("{out}");
+                    Ok(())
+                }
+                other => Err(GalerError::InvalidInput(format!(
+                    "unknown mcp-install action '{other}' (expected detect, preview, or install)"
+                ))),
+            }
         }
         "demo" => {
             let mut engine = GalerEngine::new_seeded()?;
@@ -334,8 +403,11 @@ fn run() -> GalerResult<()> {
             println!("  models [provider]        Dump live discovered models & T3 capability matrices per provider as JSON");
             println!("  dispatch <id> [json]     Dispatch one CommandSpec against persisted state");
             println!("  snapshot [--out file.png --symbol SYM --tf TF --style STYLE --theme dark|light]");
-            println!("  tools                    Print all 21 MCP/ACP market analysis, snapshot & chart drawing JSON tool schemas");
-            println!("  acp | mcp                Serve ACP v1 + MCP tools/list & tools/call over JSON-RPC 2.0 stdio");
+            println!("  tools                    Print all 32 MCP/ACP market analysis, snapshot & chart drawing JSON tool schemas");
+            println!("  acp                      Serve ACP v1 JSON-RPC 2.0 agent over stdio");
+            println!("  mcp                      Serve spec-compliant MCP (2024-11-05) tool server over stdio");
+            println!("  mcp-install [detect|preview <client>|install <client>]");
+            println!("                           Detect or install GALER MCP config for Claude Code, Codex, or Cursor");
             println!("  demo                     Run end-to-end NBBO, Smart Router, Backtest, and CPU Oracle demo");
             Ok(())
         }

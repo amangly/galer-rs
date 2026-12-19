@@ -2,7 +2,7 @@
 
 use crate::GalerWorkstationView;
 use crate::chart::{format_price, hex_color, to_gpui_rgba};
-use crate::icons::{IconKind, icon, provider_logo};
+use crate::icons::{IconKind, drawing_tool_icon, icon, provider_logo};
 use crate::input::{
     execute_palette_command, render_borderless_input, render_compact_input, render_text_input,
     submit_input,
@@ -14,14 +14,14 @@ use crate::state::{
 use galer_acp::{
     AgentModelOption, ProviderInstance, ProviderStatus, ReasoningEffort, RuntimePermissionMode,
     ThreadStatus, WorkflowQuestion, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    WorkflowTone,
+    WorkflowTone, detect_mcp_clients, install_mcp_config, preview_mcp_install,
 };
-use galer_data::default_symbol_directory;
+use galer_data::{UpdateStatus, default_symbol_directory};
 use galer_drawings::catalog as drawing_catalog;
-use galer_indicators::library_catalog;
+use galer_indicators::{IndicatorParams, PriceSource, library_catalog};
 use galer_theme::{Rgba8, ThemePalette};
 use galer_types::{AssetClass, ColorScheme, PriceStyle, SnapMode, Timeframe};
-use galer_workspace::OrderBookSubTab;
+use galer_workspace::{GridLayout, OrderBookSubTab};
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, MouseButton, SharedString, div, prelude::*, px,
 };
@@ -166,13 +166,22 @@ fn indicator_matches_tab(
 
 fn close_all_popovers(this: &mut GalerWorkstationView) {
     this.active_popover = None;
+    this.drawing_flyout_anchor_y = None;
+    this.inputs.clear(InputTarget::DrawingFlyoutSearch);
     this.focused_input = None;
     this.model_picker_perms_open = false;
+    this.signin_dropdown_open = false;
     this.show_settings_modal = false;
     this.show_palette_modal = false;
     this.show_tray_popover = false;
     this.show_symbol_modal = false;
     this.show_indicators_modal = false;
+}
+
+pub(crate) fn drawing_flyout_top_y(group: &str, captured_anchor_y: Option<f32>) -> f32 {
+    captured_anchor_y
+        .unwrap_or_else(|| GalerWorkstationView::drawing_group_default_y(group))
+        .clamp(78.0, 340.0)
 }
 
 fn permission_mode_icon(mode: RuntimePermissionMode) -> IconKind {
@@ -384,6 +393,7 @@ fn sync_provider_settings_inputs(this: &mut GalerWorkstationView, provider_id: &
     this.inputs.clear(InputTarget::ProviderEnvValue);
     this.show_add_custom_model = false;
     this.show_add_env_var = false;
+    this.signin_dropdown_open = false;
 }
 
 fn render_cap_pill(label: &'static str, accent: bool, pal: ThemePalette) -> AnyElement {
@@ -417,6 +427,7 @@ struct ModelPickerRowSpec {
     model_name: String,
     sub_provider: Option<String>,
     is_selected: bool,
+    is_cursor: bool,
     is_new: bool,
     is_favorite: bool,
 }
@@ -432,6 +443,7 @@ fn render_model_picker_row(
         Rgba8::rgba(0, 0, 0, 15)
     };
     let is_sel = spec.is_selected;
+    let is_cursor = spec.is_cursor;
     let pid = spec.provider_id.clone();
     let mid = spec.model_id.clone();
     let mname = spec.model_name.clone();
@@ -452,7 +464,7 @@ fn render_model_picker_row(
             div()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::NORMAL)
-                .text_color(to_gpui_rgba(if is_sel {
+                .text_color(to_gpui_rgba(if is_sel || is_cursor {
                     pal.fg_bright
                 } else {
                     pal.fg
@@ -489,7 +501,7 @@ fn render_model_picker_row(
     };
     let star_hover_bg = row_hover;
 
-    // Exact T3 `ModelListRow`: `selectedFill={false}` (transparent idle, hover fill only)
+    // Exact T3 `ModelListRow`: transparent idle, subtle fill on keyboard focus or hover
     div()
         .id(SharedString::from(spec.row_id))
         .h(px(30.0))
@@ -499,6 +511,7 @@ fn render_model_picker_row(
         .gap(px(6.0))
         .px(px(8.0))
         .rounded(px(5.0))
+        .when(is_cursor, |el| el.bg(to_gpui_rgba(row_hover)))
         .hover(move |s| s.bg(to_gpui_rgba(row_hover)))
         .cursor_pointer()
         .on_mouse_down(
@@ -845,7 +858,72 @@ fn short_symbol(symbol: &str) -> String {
     symbol.split(':').nth(1).unwrap_or(symbol).to_owned()
 }
 
+const QUANT_COLUMN_WIDTH_PX: f32 = 312.0;
+
+/// Computes the horizontal anchor position for a chart-area popover inside `galer-root`.
+/// When the `312px` left Quant Chat column is open (`quant_open && !quant_on_right`),
+/// chart toolbar and left-drawing-rail dropdowns shift right by `312.0` px so they anchor
+/// directly beneath their toolbar triggers instead of floating over Quant Chat.
+pub(crate) fn chart_popover_left_x(quant_open: bool, quant_on_right: bool, base_x: f32) -> f32 {
+    let quant_offset = if quant_open && !quant_on_right {
+        QUANT_COLUMN_WIDTH_PX
+    } else {
+        0.0
+    };
+    quant_offset + base_x
+}
+
+/// Computes a chart-toolbar dropdown X coordinate accounting for both the left Quant column
+/// and any added/removed pinned timeframe chips relative to the default 6-chip strip.
+pub(crate) fn toolbar_popover_left_x(
+    quant_open: bool,
+    quant_on_right: bool,
+    pinned_tf_count: usize,
+    base_x: f32,
+) -> f32 {
+    let tf_delta = (pinned_tf_count as f32 - 6.0) * 32.0;
+    let adjusted = (base_x + tf_delta).max(12.0);
+    chart_popover_left_x(quant_open, quant_on_right, adjusted)
+}
+
 impl GalerWorkstationView {
+    fn chart_toolbar_popover_x(&self, base_x: f32, adjust_for_pinned_tfs: bool) -> f32 {
+        let quant_open = self.engine.workspace.quant_chat_open;
+        let quant_on_right = self.engine.workspace.quant_on_right;
+        if adjust_for_pinned_tfs {
+            let pinned_count = if self.engine.workspace.timeframe_favorites.is_empty() {
+                6
+            } else {
+                self.engine.workspace.timeframe_favorites.len()
+            };
+            toolbar_popover_left_x(quant_open, quant_on_right, pinned_count, base_x)
+        } else {
+            chart_popover_left_x(quant_open, quant_on_right, base_x)
+        }
+    }
+
+    fn chart_left_rail_popover_x(&self) -> f32 {
+        let rail_base = if self.engine.workspace.drawing_rail_collapsed {
+            30.0
+        } else {
+            54.0
+        };
+        chart_popover_left_x(
+            self.engine.workspace.quant_chat_open,
+            self.engine.workspace.quant_on_right,
+            rail_base,
+        )
+    }
+
+    fn quant_right_popover_offset(&self) -> f32 {
+        let dock_w = if self.engine.workspace.right_dock_open {
+            296.0
+        } else {
+            0.0
+        };
+        dock_w + 58.0
+    }
+
     /// Renders the currently active floating dropdown, flyout, or modal popover (if any).
     pub fn render_active_popover(
         &self,
@@ -902,6 +980,13 @@ impl GalerWorkstationView {
             PopoverKind::WorkflowsModal => self.render_workflows_modal(pal, cx),
             PopoverKind::CommandPalette => self.render_command_palette_modal(pal, cx),
             PopoverKind::TrayPopover => self.render_tray_popover(pal, cx),
+            PopoverKind::IndicatorParamsPopover(slug) => {
+                self.render_indicator_params_popover(slug, pal, cx)
+            }
+            PopoverKind::ProviderSignInMenu(pid) => {
+                self.render_provider_signin_menu(pid, pal, cx)
+            }
+            PopoverKind::UpdatePopover => self.render_update_popover(pal, cx),
         };
 
         let mut backdrop = div()
@@ -1660,7 +1745,7 @@ impl GalerWorkstationView {
             .id("pop-tf-menu")
             .absolute()
             .top(px(76.0))
-            .left(px(160.0))
+            .left(px(self.chart_toolbar_popover_x(160.0, false)))
             .w(px(268.0))
             .p(px(10.0))
             .rounded(px(10.0))
@@ -1819,7 +1904,7 @@ impl GalerWorkstationView {
             .id("pop-style-menu")
             .absolute()
             .top(px(76.0))
-            .left(px(340.0))
+            .left(px(self.chart_toolbar_popover_x(340.0, true)))
             .w(px(228.0))
             .p(px(8.0))
             .rounded(px(10.0))
@@ -1905,22 +1990,10 @@ impl GalerWorkstationView {
             .map_or("1x1", |t| t.layout.id());
         let sync = &self.engine.workspace.layout_sync;
 
-        let presets: [(&str, &str); 11] = [
-            ("1x1", "1x1"),
-            ("1x2", "1x2"),
-            ("2x1", "2x1"),
-            ("2x2", "2x2"),
-            ("3x1", "2x3"),
-            ("3x2", "2x3"),
-            ("4x2", "3x3"),
-            ("4x4", "4x4"),
-            ("2+1", "2x2"),
-            ("1+2", "2x2"),
-            ("3+1", "2x2"),
-        ];
-
         let mut grid_wrap = div().flex().flex_wrap().gap(px(5.0));
-        for (idx, (label, layout_spec)) in presets.into_iter().enumerate() {
+        for (idx, grid) in GridLayout::ALL.into_iter().enumerate() {
+            let label = grid.id();
+            let layout_spec = grid.id();
             let sel = label == active_id;
             grid_wrap = grid_wrap.child(
                 div()
@@ -1990,7 +2063,7 @@ impl GalerWorkstationView {
             .id("pop-layout-menu")
             .absolute()
             .top(px(76.0))
-            .left(px(430.0))
+            .left(px(self.chart_toolbar_popover_x(430.0, true)))
             .w(px(286.0))
             .p(px(11.0))
             .rounded(px(10.0))
@@ -2369,7 +2442,7 @@ impl GalerWorkstationView {
             .id("pop-fav-ind")
             .absolute()
             .top(px(76.0))
-            .left(px(500.0))
+            .left(px(self.chart_toolbar_popover_x(500.0, true)))
             .w(px(238.0))
             .p(px(9.0))
             .rounded(px(10.0))
@@ -2470,7 +2543,7 @@ impl GalerWorkstationView {
             .id("pop-tpl-menu")
             .absolute()
             .top(px(76.0))
-            .left(px(545.0))
+            .left(px(self.chart_toolbar_popover_x(545.0, true)))
             .w(px(284.0))
             .p(px(10.0))
             .rounded(px(10.0))
@@ -2584,7 +2657,7 @@ impl GalerWorkstationView {
             .id("pop-ws-menu")
             .absolute()
             .top(px(76.0))
-            .left(px(600.0))
+            .left(px(self.chart_toolbar_popover_x(600.0, true)))
             .w(px(284.0))
             .p(px(10.0))
             .rounded(px(10.0))
@@ -2782,15 +2855,8 @@ impl GalerWorkstationView {
         let armed = self.engine.workspace.armed_tool.as_deref();
         let favs = &self.engine.workspace.favorite_tools;
 
-        let group_icon = match group {
-            "Patterns" => IconKind::Patterns,
-            "Measurements" => IconKind::LongShort,
-            "Fibonacci" => IconKind::Fib,
-            "Shapes" => IconKind::Rect,
-            "Text" => IconKind::Text,
-            "Icons" => IconKind::Flag,
-            _ => IconKind::Trendline,
-        };
+        let group_icon = drawing_tool_icon(&self.remembered_tool_for_group(group));
+        let top_y = drawing_flyout_top_y(group, self.drawing_flyout_anchor_y);
 
         let tools: Vec<_> = drawing_catalog()
             .into_iter()
@@ -2806,8 +2872,8 @@ impl GalerWorkstationView {
         let mut panel = div()
             .id("pop-draw-flyout")
             .absolute()
-            .top(px(86.0))
-            .left(px(54.0))
+            .top(px(top_y))
+            .left(px(self.chart_left_rail_popover_x()))
             .w(px(270.0))
             .p(px(10.0))
             .rounded(px(10.0))
@@ -2865,8 +2931,10 @@ impl GalerWorkstationView {
             let is_armed = armed == Some(spec.id.as_str());
             let is_fav = favs.iter().any(|f| f == &spec.id);
             let tid = spec.id.clone();
+            let spec_group = spec.group.clone();
             let tid_fav = spec.id.clone();
             let hk = tool_hotkey(&spec.id);
+            let tool_ik = drawing_tool_icon(&spec.id);
 
             panel = panel.child(
                 div()
@@ -2893,8 +2961,14 @@ impl GalerWorkstationView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            this.remembered_group_tools
+                                .insert(spec_group.clone(), tid.clone());
                             close_all_popovers(this);
+                            this.pending_drawing = None;
+                            this.pending_brush = None;
+                            this.pending_multi_points = None;
                             // Arms the tool on canvas (click-to-place; NEVER auto-places!)
+                            this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
                             this.dispatch_command("chart:setTool", json!({ "type": tid }), cx);
                         }),
                     )
@@ -2907,15 +2981,31 @@ impl GalerWorkstationView {
                                 div()
                                     .w(px(20.0))
                                     .flex()
+                                    .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
-                                    .text_color(to_gpui_rgba(pal.fg_soft))
-                                    .child(spec.short_glyph),
+                                    .child(icon(
+                                        tool_ik,
+                                        14.0,
+                                        to_gpui_rgba(if is_armed {
+                                            pal.fg_bright
+                                        } else {
+                                            pal.fg_soft
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                    .font_weight(if is_armed {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(to_gpui_rgba(if is_armed {
+                                        pal.fg_bright
+                                    } else {
+                                        pal.fg
+                                    }))
                                     .child(spec.label),
                             ),
                     )
@@ -2949,8 +3039,12 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(icon(
-                                        IconKind::Star,
-                                        11.0,
+                                        if is_fav {
+                                            IconKind::StarFilled
+                                        } else {
+                                            IconKind::Star
+                                        },
+                                        11.5,
                                         to_gpui_rgba(if is_fav {
                                             pal.flare_warm
                                         } else {
@@ -2978,7 +3072,7 @@ impl GalerWorkstationView {
             .id("pop-magnet-menu")
             .absolute()
             .bottom(px(120.0))
-            .left(px(54.0))
+            .left(px(self.chart_left_rail_popover_x()))
             .w(px(196.0))
             .p(px(8.0))
             .rounded(px(10.0))
@@ -3580,11 +3674,10 @@ impl GalerWorkstationView {
             "Move Quant to right"
         };
 
-        div()
+        let mut panel = div()
             .id("pop-quant-opts")
             .absolute()
             .top(px(74.0))
-            .left(px(58.0))
             .w(px(212.0))
             .p(px(7.0))
             .rounded(px(10.0))
@@ -3594,7 +3687,15 @@ impl GalerWorkstationView {
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+        panel = if on_right {
+            panel.right(px(self.quant_right_popover_offset()))
+        } else {
+            panel.left(px(58.0))
+        };
+
+        panel
             .child(
                 div()
                     .id("qopt-move")
@@ -3634,8 +3735,19 @@ impl GalerWorkstationView {
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             close_all_popovers(this);
+                            this.cancel_active_turn_if_working();
+                            let active_tid = this.orchestrator.active_thread_id.clone();
+                            if let Some(t) = this.orchestrator.active_thread_mut() {
+                                t.entries.clear();
+                                t.pending_approval = None;
+                                t.queued_prompts.clear();
+                                t.status = ThreadStatus::Idle;
+                            }
+                            this.record_thread_activity(&active_tid);
+                            this.expanded_tool_calls.clear();
                             this.chat_history.truncate(1);
                             this.quant_attachment = None;
+                            this.persist_orchestrator();
                             this.status_banner = "Quant chat cleared".to_owned();
                             cx.notify();
                         }),
@@ -3786,7 +3898,7 @@ impl GalerWorkstationView {
             );
 
         panel = if on_right {
-            panel.right(px(58.0))
+            panel.right(px(self.quant_right_popover_offset()))
         } else {
             panel.left(px(18.0))
         };
@@ -3841,6 +3953,7 @@ impl GalerWorkstationView {
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.model_picker_tab = "favorites".to_owned();
+                    this.model_picker_cursor = 0;
                     this.model_picker_show_legacy = false;
                     this.model_picker_perms_open = false;
                     cx.notify();
@@ -3906,6 +4019,7 @@ impl GalerWorkstationView {
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.model_picker_tab = pid.clone();
+                        this.model_picker_cursor = 0;
                         this.model_picker_show_legacy = false;
                         this.model_picker_perms_open = false;
                         cx.notify();
@@ -4089,6 +4203,7 @@ impl GalerWorkstationView {
                     if !hits {
                         continue;
                     }
+                    let row_idx = matched_count;
                     matched_count += 1;
                     list = list.child(render_model_picker_row(
                         ModelPickerRowSpec {
@@ -4100,6 +4215,7 @@ impl GalerWorkstationView {
                             model_name: m.name.clone(),
                             sub_provider: m.sub_provider.clone(),
                             is_selected: prov.id == active_prov && m.id == active_model,
+                            is_cursor: row_idx == self.model_picker_cursor,
                             is_new: m.is_new,
                             is_favorite: m.favorite,
                         },
@@ -4131,6 +4247,7 @@ impl GalerWorkstationView {
                     if !m.enabled || !m.favorite {
                         continue;
                     }
+                    let row_idx = fav_count;
                     fav_count += 1;
                     list = list.child(render_model_picker_row(
                         ModelPickerRowSpec {
@@ -4142,6 +4259,7 @@ impl GalerWorkstationView {
                             model_name: m.name.clone(),
                             sub_provider: m.sub_provider.clone(),
                             is_selected: prov.id == active_prov && m.id == active_model,
+                            is_cursor: row_idx == self.model_picker_cursor,
                             is_new: m.is_new,
                             is_favorite: m.favorite,
                         },
@@ -4189,7 +4307,10 @@ impl GalerWorkstationView {
                 .filter(|(_, m)| m.is_legacy && !m.favorite)
                 .collect();
 
+            let mut row_cursor_idx = 0usize;
             for (m_idx, m) in &primary {
+                let is_cur = row_cursor_idx == self.model_picker_cursor;
+                row_cursor_idx = row_cursor_idx.saturating_add(1);
                 list = list.child(render_model_picker_row(
                     ModelPickerRowSpec {
                         row_id: format!("qmod-cur-m{m_idx}"),
@@ -4200,6 +4321,7 @@ impl GalerWorkstationView {
                         model_name: m.name.clone(),
                         sub_provider: m.sub_provider.clone(),
                         is_selected: prov.id == active_prov && m.id == active_model,
+                        is_cursor: is_cur,
                         is_new: m.is_new,
                         is_favorite: m.favorite,
                     },
@@ -4212,6 +4334,8 @@ impl GalerWorkstationView {
                 let expanded = self.model_picker_show_legacy;
                 if expanded {
                     for (m_idx, m) in &legacy {
+                        let is_cur = row_cursor_idx == self.model_picker_cursor;
+                        row_cursor_idx = row_cursor_idx.saturating_add(1);
                         list = list.child(render_model_picker_row(
                             ModelPickerRowSpec {
                                 row_id: format!("qmod-leg-m{m_idx}"),
@@ -4222,6 +4346,7 @@ impl GalerWorkstationView {
                                 model_name: m.name.clone(),
                                 sub_provider: m.sub_provider.clone(),
                                 is_selected: prov.id == active_prov && m.id == active_model,
+                                is_cursor: is_cur,
                                 is_new: m.is_new,
                                 is_favorite: m.favorite,
                             },
@@ -5041,7 +5166,7 @@ impl GalerWorkstationView {
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
 
         panel = if on_right {
-            panel.right(px(58.0))
+            panel.right(px(self.quant_right_popover_offset()))
         } else {
             panel.left(px(18.0))
         };
@@ -5129,11 +5254,11 @@ impl GalerWorkstationView {
             ),
         ];
 
+        let on_right = self.engine.workspace.quant_on_right;
         let mut panel = div()
             .id("pop-quant-attach")
             .absolute()
             .bottom(px(96.0))
-            .left(px(18.0))
             .w(px(244.0))
             .p(px(8.0))
             .rounded(px(10.0))
@@ -5143,7 +5268,15 @@ impl GalerWorkstationView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+        panel = if on_right {
+            panel.right(px(self.quant_right_popover_offset()))
+        } else {
+            panel.left(px(18.0))
+        };
+
+        panel = panel
             .child(
                 div()
                     .text_size(px(10.5))
@@ -5276,11 +5409,11 @@ impl GalerWorkstationView {
             ("qqa-5", "Clear Chart Drawings", "clear all chart drawings"),
         ];
 
+        let on_right = self.engine.workspace.quant_on_right;
         let mut panel = div()
             .id("pop-quant-quick")
             .absolute()
             .bottom(px(96.0))
-            .left(px(18.0))
             .w(px(254.0))
             .p(px(8.0))
             .rounded(px(10.0))
@@ -5290,7 +5423,15 @@ impl GalerWorkstationView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+        panel = if on_right {
+            panel.right(px(self.quant_right_popover_offset()))
+        } else {
+            panel.left(px(18.0))
+        };
+
+        panel = panel
             .child(
                 div()
                     .text_size(px(10.5))
@@ -5882,7 +6023,128 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child("Historical Bars to Fetch"),
                     )
-                    .child(bars_row);
+                    .child(bars_row)
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border_faint))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui_rgba(pal.fg_bright))
+                                            .child(format!(
+                                                "GALER v{}",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .child(match &self.update_status {
+                                                UpdateStatus::Idle => {
+                                                    "Automatic GitHub Releases updates active"
+                                                        .to_owned()
+                                                }
+                                                UpdateStatus::Checking => {
+                                                    "Checking GitHub Releases…".to_owned()
+                                                }
+                                                UpdateStatus::UpToDate {
+                                                    current_version,
+                                                    ..
+                                                } => format!(
+                                                    "Up to date (v{current_version})"
+                                                ),
+                                                UpdateStatus::Available(rel) => format!(
+                                                    "Update v{} available",
+                                                    rel.latest_version
+                                                ),
+                                                UpdateStatus::Downloading {
+                                                    latest_version,
+                                                    downloaded_bytes,
+                                                    total_bytes,
+                                                } => match total_bytes {
+                                                    Some(tot) if *tot > 0 => format!(
+                                                        "Downloading v{latest_version} ({:.0}%)",
+                                                        (*downloaded_bytes as f64)
+                                                            / (*tot as f64)
+                                                            * 100.0
+                                                    ),
+                                                    _ => format!(
+                                                        "Downloading v{latest_version} ({:.1} MB)",
+                                                        (*downloaded_bytes as f64) / 1_048_576.0
+                                                    ),
+                                                },
+                                                UpdateStatus::ReadyToInstall {
+                                                    latest_version,
+                                                    ..
+                                                } => format!(
+                                                    "v{latest_version} downloaded & verified"
+                                                ),
+                                                UpdateStatus::Error(err) => clip_str(err, 48),
+                                            }),
+                                    ),
+                            )
+                            .child({
+                                let status_clone = self.update_status.clone();
+                                let btn_lbl = match &status_clone {
+                                    UpdateStatus::Checking => "Checking…",
+                                    UpdateStatus::Available(_) => "Review update",
+                                    UpdateStatus::Downloading { .. } => "Downloading…",
+                                    UpdateStatus::ReadyToInstall { .. } => "Restart & Install",
+                                    _ => "Check for updates",
+                                };
+                                div()
+                                    .id("cs-check-updates")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(to_gpui_rgba(pal.surface_elev))
+                                    .border_1()
+                                    .border_color(to_gpui_rgba(pal.border_strong))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            match &status_clone {
+                                                UpdateStatus::Available(_)
+                                                | UpdateStatus::Downloading { .. } => {
+                                                    this.open_popover(
+                                                        PopoverKind::UpdatePopover,
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }
+                                                UpdateStatus::ReadyToInstall { .. } => {
+                                                    this.install_ready_update(window, cx);
+                                                }
+                                                _ => {
+                                                    this.check_for_updates_async(true, cx);
+                                                }
+                                            }
+                                        }),
+                                    )
+                                    .child(btn_lbl)
+                            }),
+                    );
             }
         }
 
@@ -6581,6 +6843,40 @@ impl GalerWorkstationView {
                     .into_any_element()
             };
 
+            let is_builtin_core = matches!(
+                sel.id.as_str(),
+                "antigravity" | "claude-code" | "codex" | "gemini-cli" | "opencode"
+            );
+            let pid_delete = sel.id.clone();
+            let lbl_delete = sel.label.clone();
+            let (usage_pct, usage_caption) = {
+                let total_turns: usize = self
+                    .orchestrator
+                    .threads
+                    .iter()
+                    .filter(|t| t.provider_id == sel.id)
+                    .map(|t| t.entries.len())
+                    .sum();
+                let est_tok = self.last_stream_usage.map_or_else(
+                    || (total_turns as u64).saturating_mul(650),
+                    |(i, o)| i.saturating_add(o),
+                );
+                let budget = 200_000_u64;
+                let pct = ((est_tok as f32) / (budget as f32)).clamp(0.03, 1.0);
+                (
+                    pct,
+                    format!(
+                        "{} · ~{}k / 200k session window",
+                        if is_signed_in {
+                            "BYOS Subscription active"
+                        } else {
+                            "Waiting for sign-in"
+                        },
+                        (est_tok / 1000).max(1)
+                    ),
+                )
+            };
+
             div()
                 .id("cag-provider-detail-scroll")
                 .flex_1()
@@ -6592,7 +6888,7 @@ impl GalerWorkstationView {
                 .flex_col()
                 .gap(px(10.0))
                 .overflow_y_scroll()
-                // Header: Icon + Name | version + refresh
+                // Header: Icon + Name | Delete (for cloned/custom) + version + refresh
                 .child(
                     div()
                         .flex()
@@ -6614,30 +6910,88 @@ impl GalerWorkstationView {
                         )
                         .child(
                             div()
-                                .id("cag-detail-refresh")
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.probe_provider_async(pid_probe.clone(), false, cx);
-                                    }),
-                                )
+                                .when(!is_builtin_core, |el| {
+                                    el.child(
+                                        div()
+                                            .id("cag-detail-delete-instance")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(to_gpui_rgba(t3_rose_bg()))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(to_gpui_rgba(t3_rose_text(pal)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.orchestrator
+                                                        .providers
+                                                        .retain(|p| p.id != pid_delete);
+                                                    let next_id = this
+                                                        .orchestrator
+                                                        .providers
+                                                        .first()
+                                                        .map_or_else(
+                                                            || "antigravity".to_owned(),
+                                                            |p| p.id.clone(),
+                                                        );
+                                                    if this.selected_provider_id == pid_delete {
+                                                        this.selected_provider_id =
+                                                            next_id.clone();
+                                                    }
+                                                    this.selected_agent_settings_id =
+                                                        next_id.clone();
+                                                    sync_provider_settings_inputs(this, &next_id);
+                                                    this.persist_orchestrator();
+                                                    this.status_banner = format!(
+                                                        "Removed provider instance {lbl_delete}"
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Delete"),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .font_family("Consolas")
-                                        .text_size(px(11.0))
-                                        .text_color(to_gpui_rgba(pal.fg_muted))
-                                        .child(ver_text),
-                                )
-                                .child(icon(IconKind::SyncArrows, 11.5, to_gpui_rgba(pal.fg_muted))),
+                                        .id("cag-detail-refresh")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .px(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.probe_provider_async(
+                                                    pid_probe.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(11.0))
+                                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                                .child(ver_text),
+                                        )
+                                        .child(icon(
+                                            IconKind::SyncArrows,
+                                            11.5,
+                                            to_gpui_rgba(pal.fg_muted),
+                                        )),
+                                ),
                         ),
                 )
                 // Status
@@ -6739,38 +7093,100 @@ impl GalerWorkstationView {
                                 ))),
                         ),
                 )
-                // Usage access row
+                // Usage access row + live subscription quota progress bar
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(14.0))
+                        .flex_col()
+                        .gap(px(8.0))
                         .pb(px(9.0))
                         .border_b_1()
                         .border_color(to_gpui_rgba(pal.border_faint))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.5))
-                                .flex_1()
-                                .min_w(px(0.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(14.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(to_gpui_rgba(pal.fg_bright))
-                                        .child("Usage access"),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.5))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                                .child("Usage access"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                                .child(
+                                                    "Reads local CLI sign-in to check your subscription limits.",
+                                                ),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(to_gpui_rgba(pal.fg_muted))
-                                        .child("Reads local CLI sign-in to check your subscription limits."),
-                                ),
+                                .child(usage_toggle),
                         )
-                        .child(usage_toggle),
+                        .when(sel.usage_access, |el| {
+                            let bar_col = if usage_pct > 0.85 {
+                                t3_rose_text(pal)
+                            } else if usage_pct > 0.65 {
+                                t3_amber(pal)
+                            } else {
+                                t3_emerald(pal)
+                            };
+                            el.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui_rgba(t3_card_bg(pal)))
+                                    .border_1()
+                                    .border_color(to_gpui_rgba(pal.border_faint))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(to_gpui_rgba(pal.fg_soft))
+                                                    .child(usage_caption),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.0))
+                                                    .text_color(to_gpui_rgba(bar_col))
+                                                    .child(format!("{:.0}%", usage_pct * 100.0)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(5.0))
+                                            .rounded(px(99.0))
+                                            .bg(to_gpui_rgba(pal.border_faint))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(usage_pct))
+                                                    .rounded(px(99.0))
+                                                    .bg(to_gpui_rgba(bar_col)),
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
                 // Setup section
                 .child(
@@ -6906,6 +7322,8 @@ impl GalerWorkstationView {
                 .child(self.render_provider_env_section(&sel, pal, cx))
                 // Models section: filter, custom models, favorites & enable/disable toggles
                 .child(self.render_provider_models_section(&sel, pal, cx))
+                // MCP One-Click Detect & Install section (Claude Code / Codex / Cursor)
+                .child(self.render_mcp_one_click_section(pal, cx))
                 .into_any_element()
         } else {
             div()
@@ -7002,63 +7420,144 @@ impl GalerWorkstationView {
                     .text_color(to_gpui_rgba(pal.fg_bright))
                     .child("Runtime"),
             )
-            // Sign-in method
-            .child(
-                div()
+            // Sign-in method (selectable dropdown menu instead of click-to-cycle)
+            .child({
+                let methods: Vec<String> = if sel.available_sign_in_methods.is_empty() {
+                    vec![current_method.clone()]
+                } else {
+                    sel.available_sign_in_methods.clone()
+                };
+                let mut method_block = div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.0))
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(to_gpui_rgba(pal.fg_bright))
+                                            .child("Sign-in method"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .child(signin_desc),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cag-signin-method-select")
+                                    .px(px(11.0))
+                                    .py(px(5.5))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui_rgba(pal.surface_elev))
+                                    .border_1()
+                                    .border_color(to_gpui_rgba(if self.signin_dropdown_open {
+                                        pal.accent_bright
+                                    } else {
+                                        pal.border
+                                    }))
+                                    .hover(move |s| s.bg(to_gpui_rgba(t3_soft_fill(pal))))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
                                     .text_color(to_gpui_rgba(pal.fg_bright))
-                                    .child("Sign-in method"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(to_gpui_rgba(pal.fg_muted))
-                                    .child(signin_desc),
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.signin_dropdown_open = !this.signin_dropdown_open;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("{current_method} ▾")),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("cag-signin-method-select")
-                            .px(px(11.0))
-                            .py(px(5.5))
-                            .rounded(px(7.0))
-                            .bg(to_gpui_rgba(pal.surface_elev))
-                            .border_1()
-                            .border_color(to_gpui_rgba(pal.border))
-                            .hover(move |s| s.bg(to_gpui_rgba(t3_soft_fill(pal))))
-                            .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .text_color(to_gpui_rgba(pal.fg_bright))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let next = this
-                                        .orchestrator
-                                        .cycle_provider_signin_method(&pid_method);
-                                    this.persist_orchestrator();
-                                    this.status_banner = format!("Sign-in method set to {next}");
-                                    cx.notify();
+                    );
+                if self.signin_dropdown_open {
+                    let mut menu = div()
+                        .ml_auto()
+                        .w(px(220.0))
+                        .p(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(to_gpui_rgba(pal.surface_elev))
+                        .border_1()
+                        .border_color(to_gpui_rgba(pal.border_strong))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    for (m_idx, m_label) in methods.into_iter().enumerate() {
+                        let is_cur = m_label == current_method;
+                        let pid_set = pid_method.clone();
+                        let val_set = m_label.clone();
+                        menu = menu.child(
+                            div()
+                                .id(SharedString::from(format!("cag-signin-opt-{m_idx}")))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(to_gpui_rgba(if is_cur {
+                                    t3_soft_fill(pal)
+                                } else {
+                                    pal.surface_elev
+                                }))
+                                .hover(move |s| s.bg(to_gpui_rgba(t3_soft_fill(pal))))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(to_gpui_rgba(if is_cur {
+                                    pal.fg_bright
+                                } else {
+                                    pal.fg_soft
+                                }))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(p) = this
+                                            .orchestrator
+                                            .providers
+                                            .iter_mut()
+                                            .find(|p| p.id == pid_set)
+                                        {
+                                            p.sign_in_method = val_set.clone();
+                                        }
+                                        this.signin_dropdown_open = false;
+                                        this.persist_orchestrator();
+                                        this.status_banner =
+                                            format!("Sign-in method set to {val_set}");
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(m_label)
+                                .when(is_cur, |el| {
+                                    el.child(icon(
+                                        IconKind::Check,
+                                        11.0,
+                                        to_gpui_rgba(pal.fg_bright),
+                                    ))
                                 }),
-                            )
-                            .child(format!("{current_method} ▾")),
-                    ),
-            )
+                        );
+                    }
+                    method_block = method_block.child(menu);
+                }
+                method_block
+            })
             // Binary path override
             .child(
                 div()
@@ -8195,7 +8694,10 @@ impl GalerWorkstationView {
                     .px(px(20.0))
                     .pt(px(12.0))
                     .pb(px(6.0))
-                    .child(render_text_input(
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().child(render_text_input(
                         self,
                         "in-acp-registry-search",
                         InputTarget::AcpRegistrySearch,
@@ -8203,7 +8705,33 @@ impl GalerWorkstationView {
                         pal,
                         false,
                         cx,
-                    )),
+                    )))
+                    .child(
+                        div()
+                            .id("cag-registry-sync-live")
+                            .px(px(10.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(to_gpui_rgba(pal.surface_elev))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border))
+                            .hover(move |s| s.bg(to_gpui_rgba(t3_soft_fill(pal))))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.refresh_acp_registry_async(cx);
+                                }),
+                            )
+                            .child(icon(IconKind::SyncArrows, 11.0, to_gpui_rgba(pal.fg_soft)))
+                            .child("Sync"),
+                    ),
             )
             .child(list)
             .child(
@@ -10033,8 +10561,7 @@ impl GalerWorkstationView {
                 live,
                 pal,
                 |this, cx| {
-                    this.live_streaming = !this.live_streaming;
-                    cx.notify();
+                    this.set_live_streaming(!this.live_streaming, cx);
                 },
                 cx,
             ))
@@ -10120,7 +10647,6 @@ impl GalerWorkstationView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let armed = self.engine.workspace.armed_tool.as_deref();
-        let catalog = drawing_catalog();
 
         let mut bar = div()
             .id("float-fav-draw-bar")
@@ -10134,16 +10660,12 @@ impl GalerWorkstationView {
             .border_1()
             .border_color(to_gpui_rgba(pal.border_strong))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .child(icon(IconKind::Star, 12.0, to_gpui_rgba(pal.flare_warm)));
+            .child(icon(IconKind::StarFilled, 12.0, to_gpui_rgba(pal.flare_warm)));
 
         for (idx, tid) in self.engine.workspace.favorite_tools.iter().enumerate() {
-            let glyph = catalog
-                .iter()
-                .find(|s| &s.id == tid)
-                .map(|s| s.short_glyph.clone())
-                .unwrap_or_else(|| "•".to_owned());
             let is_armed = armed == Some(tid.as_str());
             let tid_c = tid.clone();
+            let tool_ik = drawing_tool_icon(tid);
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("favbar-tool-{idx}")))
@@ -10154,17 +10676,23 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
-                    .text_color(to_gpui_rgba(if is_armed { pal.bg } else { pal.fg_soft }))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            this.pending_drawing = None;
+                            this.pending_brush = None;
+                            this.pending_multi_points = None;
+                            this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
                             this.dispatch_command("chart:setTool", json!({ "type": tid_c }), cx);
                         }),
                     )
-                    .child(glyph),
+                    .child(icon(
+                        tool_ik,
+                        13.5,
+                        to_gpui_rgba(if is_armed { pal.bg } else { pal.fg_soft }),
+                    )),
             );
         }
 
@@ -10433,5 +10961,1098 @@ impl GalerWorkstationView {
                     )
                     .child("Exit"),
             )
+    }
+
+    /// MCP One-Click Detect & Install section inside Provider Settings (`Claude Code`, `Codex`, `Cursor`).
+    fn render_mcp_one_click_section(
+        &self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let clients = if self.mcp_clients_cache.is_empty() {
+            detect_mcp_clients()
+        } else {
+            self.mcp_clients_cache.clone()
+        };
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pt(px(10.0))
+            .border_t_1()
+            .border_color(to_gpui_rgba(pal.border_faint))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                    .child("MCP One-Click Server Install"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child(
+                                        "Register `galer-cli mcp` inside external AI coding agents.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-detect-refresh")
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(5.0))
+                            .bg(to_gpui_rgba(pal.surface_elev))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border))
+                            .text_size(px(10.5))
+                            .text_color(to_gpui_rgba(pal.fg_soft))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.mcp_clients_cache = detect_mcp_clients();
+                                    this.status_banner = "Refreshed MCP client detection".to_owned();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Detect"),
+                    ),
+            );
+
+        for (idx, st) in clients.into_iter().enumerate() {
+            let client = st.client;
+            let lbl = st.label.clone();
+            let preview_open = self.mcp_preview_client == Some(client);
+            let badge_col = if st.galer_installed {
+                t3_emerald(pal)
+            } else if st.client_detected {
+                t3_blue()
+            } else {
+                pal.fg_muted
+            };
+            let badge_txt = if st.galer_installed {
+                "Installed"
+            } else if st.client_detected {
+                "Detected"
+            } else {
+                "Not found"
+            };
+            list = list.child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(t3_card_bg(pal)))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_faint))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                                    .child(st.label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(to_gpui_rgba(with_alpha(badge_col, 32)))
+                                                    .text_size(px(9.5))
+                                                    .text_color(to_gpui_rgba(badge_col))
+                                                    .child(badge_txt),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .child(clip_str(&st.config_path, 54)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("mcp-prev-{idx}")))
+                                            .px(px(7.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(to_gpui_rgba(pal.surface_elev))
+                                            .border_1()
+                                            .border_color(to_gpui_rgba(pal.border))
+                                            .text_size(px(10.5))
+                                            .text_color(to_gpui_rgba(pal.fg_soft))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.mcp_preview_client == Some(client) {
+                                                        this.mcp_preview_client = None;
+                                                        this.mcp_preview_data = None;
+                                                    } else {
+                                                        this.mcp_preview_client = Some(client);
+                                                        this.mcp_preview_data =
+                                                            Some(preview_mcp_install(client));
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if preview_open { "Hide" } else { "Preview" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("mcp-inst-{idx}")))
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(to_gpui_rgba(if st.galer_installed {
+                                                pal.surface_elev
+                                            } else {
+                                                pal.fg_bright
+                                            }))
+                                            .border_1()
+                                            .border_color(to_gpui_rgba(pal.border))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(to_gpui_rgba(if st.galer_installed {
+                                                pal.fg_soft
+                                            } else {
+                                                pal.bg
+                                            }))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    match install_mcp_config(client) {
+                                                        Ok(updated) => {
+                                                            this.mcp_clients_cache =
+                                                                detect_mcp_clients();
+                                                            this.mcp_preview_data =
+                                                                Some(preview_mcp_install(client));
+                                                            this.status_banner = format!(
+                                                                "Installed GALER MCP into {lbl} ({})",
+                                                                updated.config_path
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            this.status_banner = format!(
+                                                                "MCP install for {lbl} failed: {err}"
+                                                            );
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if st.galer_installed {
+                                                "Reinstall"
+                                            } else {
+                                                "Install"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(preview_open, |el| {
+                        let snippet = self
+                            .mcp_preview_data
+                            .as_ref()
+                            .map_or_else(String::new, |p| p.snippet.clone());
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(to_gpui_rgba(pal.bg))
+                                .border_1()
+                                .border_color(to_gpui_rgba(pal.border_faint))
+                                .font_family("Consolas")
+                                .text_size(px(9.5))
+                                .text_color(to_gpui_rgba(pal.fg_soft))
+                                .child(snippet),
+                        )
+                    }),
+            );
+        }
+
+        list.into_any_element()
+    }
+
+    /// Indicator Parameter & Style Editor popover (`Period`, `Fast/Slow/Signal`, `Std Dev`, `PriceSource`, color swatches).
+    fn render_indicator_params_popover(
+        &self,
+        slug: &str,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let params = self.indicator_params_for(slug);
+        let slug_owned = slug.to_owned();
+        let slug_reset = slug.to_owned();
+        let swatches: [u32; 6] = [
+            0x0038_BDF8,
+            0x0022_AB94,
+            0x00FF_C060,
+            0x00F4_72B6,
+            0x00A7_8BFA,
+            0x00F2_3645,
+        ];
+
+        let mut src_row = div().flex().items_center().gap(px(4.0));
+        for (idx, src) in PriceSource::ALL.into_iter().enumerate() {
+            let active = params.source == src;
+            let s_key = slug_owned.clone();
+            src_row = src_row.child(
+                div()
+                    .id(SharedString::from(format!("indp-src-{idx}")))
+                    .flex_1()
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_soft }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let mut next = this.indicator_params_for(&s_key);
+                            next.source = src;
+                            this.indicator_params_map.insert(s_key.clone(), next);
+                            this.indicator_cache.borrow_mut().clear();
+                            cx.notify();
+                        }),
+                    )
+                    .child(src.label()),
+            );
+        }
+
+        let mut col_row = div().flex().items_center().gap(px(6.0));
+        for (idx, hex) in swatches.into_iter().enumerate() {
+            let active = params.color_hex == Some(hex);
+            let s_key = slug_owned.clone();
+            col_row = col_row.child(
+                div()
+                    .id(SharedString::from(format!("indp-col-{idx}")))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(99.0))
+                    .bg(to_gpui_rgba(Rgba8::from_hex(hex)))
+                    .border_1()
+                    .border_color(to_gpui_rgba(if active {
+                        pal.fg_bright
+                    } else {
+                        pal.border
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let mut next = this.indicator_params_for(&s_key);
+                            next.color_hex = Some(hex);
+                            this.indicator_params_map.insert(s_key.clone(), next);
+                            this.indicator_cache.borrow_mut().clear();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        div()
+            .id("pop-indicator-params")
+            .absolute()
+            .top(px(124.0))
+            .left(px(self.chart_toolbar_popover_x(92.0, false)))
+            .w(px(286.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(to_gpui_rgba(pal.surface_elev))
+            .border_1()
+            .border_color(to_gpui_rgba(pal.border_strong))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .child(format!("Indicator · {}", slug.to_uppercase())),
+                    )
+                    .child(
+                        div()
+                            .id("indp-close")
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    close_all_popovers(this);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Period"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-ind-period",
+                                InputTarget::IndicatorPeriod,
+                                "14",
+                                pal,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Std Dev / Mult"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-ind-stddev",
+                                InputTarget::IndicatorStdDev,
+                                "2.0",
+                                pal,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Fast"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-ind-fast",
+                                InputTarget::IndicatorFastPeriod,
+                                "12",
+                                pal,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Slow"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-ind-slow",
+                                InputTarget::IndicatorSlowPeriod,
+                                "26",
+                                pal,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Signal"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-ind-sig",
+                                InputTarget::IndicatorSignalPeriod,
+                                "9",
+                                pal,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(to_gpui_rgba(pal.fg_muted))
+                    .child("Price Source"),
+            )
+            .child(src_row)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(to_gpui_rgba(pal.fg_muted))
+                    .child("Plot Color"),
+            )
+            .child(col_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(4.0))
+                    .child(
+                        div()
+                            .id("indp-reset")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border))
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(pal.fg_muted))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let def = IndicatorParams::for_slug(&slug_reset);
+                                    this.indicator_params_map.remove(&slug_reset);
+                                    this.indicator_cache.borrow_mut().clear();
+                                    this.inputs.set(
+                                        InputTarget::IndicatorPeriod,
+                                        def.period.to_string(),
+                                    );
+                                    this.inputs.set(
+                                        InputTarget::IndicatorFastPeriod,
+                                        def.fast_period.to_string(),
+                                    );
+                                    this.inputs.set(
+                                        InputTarget::IndicatorSlowPeriod,
+                                        def.slow_period.to_string(),
+                                    );
+                                    this.inputs.set(
+                                        InputTarget::IndicatorSignalPeriod,
+                                        def.signal_period.to_string(),
+                                    );
+                                    this.inputs.set(
+                                        InputTarget::IndicatorStdDev,
+                                        format!("{:.2}", def.std_dev),
+                                    );
+                                    this.status_banner =
+                                        format!("Reset {slug_reset} parameters to defaults");
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Defaults"),
+                    )
+                    .child(
+                        div()
+                            .id("indp-apply")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(to_gpui_rgba(pal.fg_bright))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_indicator_params_from_inputs(cx);
+                                    close_all_popovers(this);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Apply"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Standalone Provider Sign-In Method dropdown popover.
+    fn render_provider_signin_menu(
+        &self,
+        provider_id: &str,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prov = self
+            .orchestrator
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id);
+        let current = prov
+            .map(|p| p.sign_in_method.clone())
+            .unwrap_or_else(|| "Default".to_owned());
+        let methods = prov
+            .map(|p| p.available_sign_in_methods.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| vec![current.clone()]);
+
+        let mut panel = div()
+            .id("pop-provider-signin")
+            .absolute()
+            .top(px(120.0))
+            .right(px(160.0))
+            .w(px(220.0))
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(to_gpui_rgba(pal.surface_elev))
+            .border_1()
+            .border_color(to_gpui_rgba(pal.border_strong))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+        for (idx, method) in methods.into_iter().enumerate() {
+            let sel = method == current;
+            let pid_owned = provider_id.to_owned();
+            let m_val = method.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("pop-signin-item-{idx}")))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.surface_elev }))
+                    .text_size(px(11.5))
+                    .text_color(to_gpui_rgba(if sel { pal.fg_bright } else { pal.fg_soft }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(p) = this
+                                .orchestrator
+                                .providers
+                                .iter_mut()
+                                .find(|p| p.id == pid_owned)
+                            {
+                                p.sign_in_method = m_val.clone();
+                            }
+                            this.persist_orchestrator();
+                            close_all_popovers(this);
+                            cx.notify();
+                        }),
+                    )
+                    .child(method),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    /// T3-style GitHub Releases Auto-Update Popover anchored cleanly under the topbar update pill.
+    fn render_update_popover(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let current_ver = env!("CARGO_PKG_VERSION");
+        let mut card = div()
+            .id("pop-auto-update")
+            .absolute()
+            .top(px(42.0))
+            .right(px(96.0))
+            .w(px(336.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(to_gpui_rgba(pal.surface_elev))
+            .border_1()
+            .border_color(to_gpui_rgba(pal.border_strong))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                    .child("GALER Update"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child(format!("v{current_ver}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("upd-pop-close")
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    close_all_popovers(this);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
+                    ),
+            );
+
+        match &self.update_status {
+            UpdateStatus::Available(rel) => {
+                let rel_dl = rel.clone();
+                let rel_url = rel.release_url.clone();
+                let dismiss_ver = rel.latest_version.clone();
+                let notes_preview = if rel.release_notes.trim().is_empty() {
+                    "New GALER desktop build available on GitHub Releases.".to_owned()
+                } else {
+                    clip_str(rel.release_notes.trim(), 240)
+                };
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border_faint))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(t3_emerald(pal)))
+                                    .child(format!(
+                                        "v{} → v{}",
+                                        rel.current_version, rel.latest_version
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child(if rel.installer_sha256.is_some() {
+                                        "SHA-256 verified"
+                                    } else {
+                                        "GitHub Release"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(pal.fg_soft))
+                            .child(notes_preview),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("upd-download-btn")
+                                    .flex_1()
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui_rgba(pal.fg_bright))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(pal.bg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.download_available_update_async(
+                                                rel_dl.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("Download & Install"),
+                            )
+                            .child(
+                                div()
+                                    .id("upd-dismiss-btn")
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui_rgba(pal.bg))
+                                    .border_1()
+                                    .border_color(to_gpui_rgba(pal.border))
+                                    .text_size(px(11.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.update_dismissed_version =
+                                                Some(dismiss_ver.clone());
+                                            close_all_popovers(this);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Dismiss"),
+                            ),
+                    )
+                    .when(!rel_url.is_empty(), |el| {
+                        let url_copy = rel_url.clone();
+                        el.child(
+                            div()
+                                .id("upd-view-github")
+                                .text_size(px(10.5))
+                                .text_color(to_gpui_rgba(t3_blue()))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            url_copy.clone(),
+                                        ));
+                                        #[cfg(windows)]
+                                        {
+                                            let _ = std::process::Command::new("cmd")
+                                                .args(["/C", "start", "", &url_copy])
+                                                .spawn();
+                                        }
+                                        this.status_banner =
+                                            format!("Opened release URL: {url_copy}");
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("View on GitHub ↗"),
+                        )
+                    });
+            }
+            UpdateStatus::Downloading {
+                latest_version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let frac = match total_bytes {
+                    Some(tot) if *tot > 0 => ((*downloaded_bytes as f32) / (*tot as f32))
+                        .clamp(0.02, 1.0),
+                    _ => 0.35,
+                };
+                let stats_lbl = match total_bytes {
+                    Some(tot) if *tot > 0 => format!(
+                        "{:.1} MB / {:.1} MB ({:.0}%)",
+                        (*downloaded_bytes as f64) / 1_048_576.0,
+                        (*tot as f64) / 1_048_576.0,
+                        frac * 100.0
+                    ),
+                    _ => format!("{:.1} MB downloaded…", (*downloaded_bytes as f64) / 1_048_576.0),
+                };
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .child(format!("Downloading GALER v{latest_version}…")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(99.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(frac))
+                                    .rounded(px(99.0))
+                                    .bg(to_gpui_rgba(t3_blue())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(to_gpui_rgba(pal.fg_muted))
+                            .child(stats_lbl),
+                    );
+            }
+            UpdateStatus::ReadyToInstall {
+                latest_version,
+                sha256_verified,
+                ..
+            } => {
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(to_gpui_rgba(t3_emerald(pal)))
+                            .child(format!(
+                                "GALER v{latest_version} downloaded{}",
+                                if *sha256_verified {
+                                    " & SHA-256 verified."
+                                } else {
+                                    "."
+                                }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(to_gpui_rgba(pal.fg_muted))
+                            .child(
+                                "GALER will save your workspace, run the installer, and restart automatically.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("upd-restart-install")
+                            .w_full()
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(to_gpui_rgba(t3_emerald(pal)))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.install_ready_update(window, cx);
+                                }),
+                            )
+                            .child("Restart & Install"),
+                    );
+            }
+            UpdateStatus::Checking => {
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(to_gpui_rgba(pal.fg_soft))
+                        .child("Checking GitHub Releases for updates…"),
+                );
+            }
+            UpdateStatus::UpToDate {
+                current_version, ..
+            } => {
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(to_gpui_rgba(t3_emerald(pal)))
+                            .child(format!("GALER v{current_version} is up to date.")),
+                    )
+                    .child(
+                        div()
+                            .id("upd-check-again")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.check_for_updates_async(true, cx);
+                                }),
+                            )
+                            .child("Check again"),
+                    );
+            }
+            UpdateStatus::Idle | UpdateStatus::Error(_) => {
+                let msg = match &self.update_status {
+                    UpdateStatus::Error(err) => err.clone(),
+                    _ => "Click below to check GitHub Releases for newer GALER desktop builds."
+                        .to_owned(),
+                };
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(pal.fg_soft))
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("upd-retry-check")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(to_gpui_rgba(pal.fg_bright))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.check_for_updates_async(true, cx);
+                                }),
+                            )
+                            .child("Check for updates"),
+                    );
+            }
+        }
+
+        card.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chart_popover_left_x, drawing_flyout_top_y, toolbar_popover_left_x};
+    use galer_workspace::GridLayout;
+
+    #[test]
+    fn popover_x_accounts_for_left_quant_column_width() {
+        assert!((chart_popover_left_x(false, false, 160.0) - 160.0).abs() < 1e-4);
+        assert!((chart_popover_left_x(true, false, 160.0) - 472.0).abs() < 1e-4);
+        assert!((chart_popover_left_x(true, true, 160.0) - 160.0).abs() < 1e-4);
+
+        assert!((chart_popover_left_x(false, false, 54.0) - 54.0).abs() < 1e-4);
+        assert!((chart_popover_left_x(true, false, 54.0) - 366.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn toolbar_popover_x_shifts_for_quant_and_pinned_tf_count() {
+        assert!((toolbar_popover_left_x(true, false, 6, 340.0) - 652.0).abs() < 1e-4);
+        assert!((toolbar_popover_left_x(false, false, 8, 340.0) - 404.0).abs() < 1e-4);
+        assert!((toolbar_popover_left_x(false, false, 0, 100.0) - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layout_menu_presets_match_grid_layout_all_one_to_one() {
+        assert_eq!(GridLayout::ALL.len(), 13);
+        for grid in GridLayout::ALL {
+            assert_eq!(GridLayout::parse(grid.id()).ok(), Some(grid));
+        }
+    }
+
+    #[test]
+    fn drawing_flyout_anchors_beside_parent_row_and_rail() {
+        let groups = [
+            ("Lines", 118.0_f32),
+            ("Fibonacci", 150.0_f32),
+            ("Patterns", 182.0_f32),
+            ("Measurements", 214.0_f32),
+            ("Shapes", 246.0_f32),
+            ("Text", 278.0_f32),
+            ("Icons", 310.0_f32),
+        ];
+        for (grp, expected_y) in groups {
+            assert!(
+                (drawing_flyout_top_y(grp, None) - expected_y).abs() < 1e-4,
+                "default Y mismatch for {grp}"
+            );
+        }
+        // Captured pointer Y overrides default and clamps within safe window bounds.
+        assert!((drawing_flyout_top_y("Shapes", Some(248.0)) - 248.0).abs() < 1e-4);
+        assert!((drawing_flyout_top_y("Lines", Some(20.0)) - 78.0).abs() < 1e-4);
+        assert!((drawing_flyout_top_y("Icons", Some(600.0)) - 340.0).abs() < 1e-4);
+        // X sits right beside the 48px drawing rail (54px closed/right, 366px with left Quant open).
+        assert!((chart_popover_left_x(true, false, 54.0) - 366.0).abs() < 1e-4);
+        assert!((chart_popover_left_x(false, false, 54.0) - 54.0).abs() < 1e-4);
+        assert!((chart_popover_left_x(true, true, 54.0) - 54.0).abs() < 1e-4);
     }
 }

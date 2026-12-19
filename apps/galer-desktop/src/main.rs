@@ -1,15 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use galer_engine::GalerEngine;
-use galer_storage::GalerStorage;
+use galer_storage::{
+    DeepLinkAction, GalerStorage, InstanceLockOutcome, WindowBounds as StoredWindowBounds,
+    acquire_instance_lock, default_instance_lock_path, default_window_state_path,
+    load_window_bounds, parse_deep_link, save_window_bounds,
+};
 use galer_ui_gpui::GalerWorkstationView;
 use galer_ui_gpui::state::{AgentSetupTab, InputTarget, PopoverKind, QuantPanelView};
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 struct StartupOpts {
     persist: bool,
+    allow_multiple: bool,
     offline: bool,
     popover: Option<PopoverKind>,
     focus: Option<InputTarget>,
@@ -19,8 +25,129 @@ struct StartupOpts {
     demo_agent_prompt: Option<String>,
 }
 
+fn apply_deep_link_action(
+    engine: &mut GalerEngine,
+    action: DeepLinkAction,
+    demo_agent_prompt: &mut Option<String>,
+) {
+    match action {
+        DeepLinkAction::OpenChart { symbol, timeframe } => {
+            if let Some(tf) = timeframe {
+                let _ = engine.dispatch(
+                    "chart:setSymbol",
+                    json!({ "symbol": symbol, "timeframe": tf }),
+                );
+            } else {
+                let _ = engine.dispatch("chart:setSymbol", json!({ "symbol": symbol }));
+            }
+        }
+        DeepLinkAction::OpenPanel { tab } => {
+            if tab == "none" {
+                let _ = engine.dispatch("inspector:set", json!({ "open": false }));
+            } else {
+                let _ = engine.dispatch("inspector:set", json!({ "tab": tab, "open": true }));
+            }
+        }
+        DeepLinkAction::OpenAlert { symbol, price } => {
+            let _ = engine.dispatch("chart:setSymbol", json!({ "symbol": symbol }));
+            let _ = engine.dispatch("inspector:set", json!({ "tab": "alerts", "open": true }));
+            if let Some(px) = price {
+                let _ = engine.dispatch(
+                    "alerts:create",
+                    json!({
+                        "symbol": symbol,
+                        "price": px,
+                        "condition": "price-above",
+                    }),
+                );
+            }
+        }
+        DeepLinkAction::OpenQuant { prompt } => {
+            let _ = engine.dispatch("quant:toggle", json!({ "open": true }));
+            if let Some(p) = prompt {
+                *demo_agent_prompt = Some(p);
+            }
+        }
+    }
+}
+
+fn extract_stored_bounds(window: &Window) -> StoredWindowBounds {
+    let wb = window.window_bounds();
+    let (b, maximized) = match wb {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+    };
+    StoredWindowBounds {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        width: f32::from(b.size.width),
+        height: f32::from(b.size.height),
+        maximized,
+    }
+}
+
+fn resolve_initial_window_bounds(
+    cx: &App,
+    saved: Option<StoredWindowBounds>,
+) -> WindowBounds {
+    let (default_w, default_h) = cx.primary_display().map_or((1360.0_f32, 820.0_f32), |disp| {
+        let vb = disp.visible_bounds();
+        let avail_w = f32::from(vb.size.width);
+        let avail_h = f32::from(vb.size.height);
+        (
+            (avail_w - 32.0).clamp(960.0, 1440.0),
+            (avail_h - 32.0).clamp(620.0, 900.0),
+        )
+    });
+
+    if let Some(s) = saved {
+        let displays = cx.displays();
+        let matched_disp = displays.iter().find(|d| {
+            let vb = d.visible_bounds();
+            let left = f32::from(vb.origin.x);
+            let top = f32::from(vb.origin.y);
+            let right = left + f32::from(vb.size.width);
+            let bottom = top + f32::from(vb.size.height);
+            s.x >= left - 64.0 && s.x <= right - 120.0 && s.y >= top - 32.0 && s.y <= bottom - 80.0
+        });
+        if let Some(disp) = matched_disp {
+            let vb = disp.visible_bounds();
+            let max_w = f32::from(vb.size.width).max(640.0);
+            let max_h = f32::from(vb.size.height).max(480.0);
+            let w = s.width.clamp(640.0, max_w);
+            let h = s.height.clamp(480.0, max_h);
+            let bounds = Bounds::new(point(px(s.x), px(s.y)), size(px(w), px(h)));
+            return if s.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
+        }
+        // Saved monitor is disconnected: preserve size cleanly centered on primary display.
+        let w = s.width.clamp(640.0, default_w.max(1280.0));
+        let h = s.height.clamp(480.0, default_h.max(760.0));
+        let centered = Bounds::centered(None, size(px(w), px(h)), cx);
+        return if s.maximized {
+            WindowBounds::Maximized(centered)
+        } else {
+            WindowBounds::Windowed(centered)
+        };
+    }
+
+    let bounds = Bounds::centered(None, size(px(default_w), px(default_h)), cx);
+    WindowBounds::Windowed(bounds)
+}
+
+fn persist_window_bounds_now(path: &Path, window: &Window) {
+    let sb = extract_stored_bounds(window);
+    if let Err(err) = save_window_bounds(path, sb) {
+        eprintln!("[galer-desktop] window-state save warning: {err}");
+    }
+}
+
 fn apply_startup_args(engine: &mut GalerEngine) -> StartupOpts {
     let mut persist = true;
+    let mut allow_multiple = false;
     let mut offline = std::env::var("GALER_OFFLINE").is_ok();
     let mut popover = None;
     let mut focus = None;
@@ -30,9 +157,24 @@ fn apply_startup_args(engine: &mut GalerEngine) -> StartupOpts {
     let mut demo_agent_prompt = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(action) = parse_deep_link(&arg) {
+            apply_deep_link_action(engine, action, &mut demo_agent_prompt);
+            continue;
+        }
         match arg.as_str() {
-            "--no-persist" => persist = false,
+            "--no-persist" => {
+                persist = false;
+                allow_multiple = true;
+            }
+            "--allow-multiple" => allow_multiple = true,
             "--offline" => offline = true,
+            "--deep-link" => {
+                if let Some(uri) = args.next()
+                    && let Some(action) = parse_deep_link(&uri)
+                {
+                    apply_deep_link_action(engine, action, &mut demo_agent_prompt);
+                }
+            }
             "--indicator" => {
                 if let Some(slug) = args.next() {
                     let _ = engine.dispatch("chart:addLibraryIndicator", json!({ "slug": slug }));
@@ -219,6 +361,7 @@ fn apply_startup_args(engine: &mut GalerEngine) -> StartupOpts {
     }
     StartupOpts {
         persist,
+        allow_multiple,
         offline,
         popover,
         focus,
@@ -230,9 +373,8 @@ fn apply_startup_args(engine: &mut GalerEngine) -> StartupOpts {
 }
 
 fn main() {
-    let db_path = std::env::var("GALER_DB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("galer-rs").join("galer.redb"));
+    let (db_path, migration_notice) = galer_storage::prepare_default_db_path();
+    let window_state_path = default_window_state_path();
 
     let mut engine = match GalerEngine::new_seeded() {
         Ok(e) => e,
@@ -242,26 +384,72 @@ fn main() {
         }
     };
 
-    let opts = apply_startup_args(&mut engine);
-    if opts.persist && let Ok(storage) = GalerStorage::open(&db_path) {
-        let _ = engine.hydrate_from_storage(&storage);
-        // Re-apply explicit CLI overrides on top of hydrated state.
-        let _ = apply_startup_args(&mut engine);
+    if let Some(ref notice) = migration_notice {
+        eprintln!("[galer-storage] {notice}");
+        engine.set_storage_warning(notice.clone());
     }
 
+    let opts = apply_startup_args(&mut engine);
+
+    // Safe single-instance advisory lock (skipped for --no-persist / --allow-multiple).
+    let _instance_lock = if opts.persist && !opts.allow_multiple {
+        let lock_path = default_instance_lock_path();
+        match acquire_instance_lock(&lock_path) {
+            Ok(InstanceLockOutcome::Acquired(guard)) => Some(guard),
+            Ok(InstanceLockOutcome::AlreadyRunning {
+                existing_pid,
+                lock_path,
+            }) => {
+                eprintln!(
+                    "[galer-desktop] Another GALER instance is already running (pid={}, lock={}). Pass --allow-multiple to launch a second instance.",
+                    existing_pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+                    lock_path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                let msg = format!("Instance lock warning: {err}");
+                eprintln!("[galer-desktop] {msg}");
+                engine.set_storage_warning(msg);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if opts.persist {
+        match GalerStorage::open(&db_path) {
+            Ok(storage) => {
+                if let Err(err) = engine.hydrate_from_storage(&storage) {
+                    let msg = format!("Storage hydrate warning: {err}");
+                    eprintln!("[galer-storage] {msg}");
+                    engine.set_storage_warning(msg);
+                } else {
+                    // Re-apply explicit CLI overrides (including galer:// deep links) on top of hydrated state.
+                    let _ = apply_startup_args(&mut engine);
+                }
+            }
+            Err(err) => {
+                let msg = format!("Storage lock/open warning (running in-memory): {err}");
+                eprintln!("[galer-storage] {msg}");
+                engine.set_storage_warning(msg);
+            }
+        }
+    }
+
+    let saved_window_bounds = if opts.persist {
+        load_window_bounds(&window_state_path)
+    } else {
+        None
+    };
+    let persist_window_state = opts.persist;
+    let ws_path_for_app = window_state_path.clone();
+
     gpui_platform::application().run(move |cx: &mut App| {
-        let (win_w, win_h) = cx.primary_display().map_or((1360.0_f32, 820.0_f32), |disp| {
-            let vb = disp.visible_bounds();
-            let avail_w = f32::from(vb.size.width);
-            let avail_h = f32::from(vb.size.height);
-            (
-                (avail_w - 32.0).clamp(960.0, 1440.0),
-                (avail_h - 32.0).clamp(620.0, 900.0),
-            )
-        });
-        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let initial_bounds = resolve_initial_window_bounds(cx, saved_window_bounds);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(initial_bounds),
             titlebar: Some(TitlebarOptions {
                 title: Some("GALER — Global Agentic Liquidity & Execution Router".into()),
                 appears_transparent: true,
@@ -279,12 +467,43 @@ fn main() {
         let st_slot = opts.setup_tab;
         let demo_appr = opts.demo_approval;
         let demo_prompt = opts.demo_agent_prompt.clone();
-        cx.open_window(options, move |_window, cx| {
+        let ws_path_open = ws_path_for_app.clone();
+        cx.open_window(options, move |window, cx| {
+            if persist_window_state {
+                let close_path = ws_path_open.clone();
+                window.on_window_should_close(cx, move |window, _cx| {
+                    persist_window_bounds_now(&close_path, window);
+                    true
+                });
+            }
             let eng = engine_slot.take().unwrap_or_else(|| {
                 GalerEngine::new_seeded().unwrap_or_else(|_| std::process::abort())
             });
             cx.new(|cx| {
+                if persist_window_state {
+                    let observe_path = ws_path_open.clone();
+                    let mut last_write = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now);
+                    let mut last_saved: Option<StoredWindowBounds> = saved_window_bounds;
+                    cx.observe_window_bounds(window, move |_view, window, _cx| {
+                        let current = extract_stored_bounds(window);
+                        let now = Instant::now();
+                        if last_saved != Some(current)
+                            && now.duration_since(last_write) >= Duration::from_millis(250)
+                        {
+                            last_write = now;
+                            last_saved = Some(current);
+                            let _ = save_window_bounds(&observe_path, current);
+                        }
+                    })
+                    .detach();
+                }
+                let startup_warning = eng.storage_warning().map(str::to_owned);
                 let mut view = GalerWorkstationView::with_storage_path(eng, db_slot);
+                if let Some(warn) = startup_warning {
+                    view.status_banner = warn;
+                }
                 view.offline_mode = offline_mode;
                 view.active_popover = popover_slot;
                 view.focused_input = focus_slot;

@@ -3,13 +3,18 @@
 
 use crate::GalerWorkstationView;
 use crate::chart::{
-    EquityPaintData, format_price, hex_color, paint_equity_curve, split_base_quote, to_gpui_rgba,
+    EquityPaintData, PriceScaleMode, bar_index_for_x_frac, effective_right_margin_frac,
+    format_price, hex_color, paint_equity_curve_with_benchmark, split_base_quote, to_gpui_rgba,
 };
 use crate::icons::{IconKind, icon, provider_logo};
 use crate::input::{
-    render_borderless_input, render_compact_input, render_text_input, submit_input,
+    apply_composer_autocomplete, composer_autocomplete_items, render_borderless_input,
+    render_compact_input, render_text_input, submit_input,
 };
-use crate::state::{AlertConditionKind, InputTarget, PopoverKind, QuantPanelView};
+use crate::state::{
+    AlertConditionKind, ComposerAutocompleteKind, InputTarget, PopoverKind, QuantPanelView,
+    StrategyTesterTab,
+};
 use galer_acp::{
     AgentOrchestrator, AgentThread, ApprovalDecision, ChatQuiz, PendingApproval, ReasoningEffort,
     RuntimePermissionMode, ThreadStatus, ToolCategory, ToolMetricBadge, ToolPreviewTable,
@@ -21,8 +26,8 @@ use galer_theme::{Rgba8, ThemePalette};
 use galer_types::{AssetClass, Bar, ColorScheme, InstrumentId, OrderKind};
 use galer_workspace::{BottomTab, InspectorTab, OrderBookSubTab, WatchlistFilter};
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, IntoElement, MouseButton, Pixels, SharedString,
-    Window, canvas, div, prelude::*, px, relative,
+    AnyElement, Bounds, ClipboardItem, Context, FontWeight, IntoElement, MouseButton, Pixels,
+    SharedString, Window, canvas, div, prelude::*, px, relative,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -43,7 +48,22 @@ struct FilteredBookView {
     mid_price: f64,
     spread_abs: f64,
     spread_bps: f64,
+    crossed: bool,
     imbalance: f64,
+}
+
+/// Computes `(mid_price, signed_spread_abs, signed_spread_bps, crossed)` from top-of-book
+/// quotes without ever using `.abs()` to hide a negative/crossed spread.
+pub(crate) fn compute_signed_spread(best_bid: f64, best_ask: f64) -> (f64, f64, f64, bool) {
+    let mid_price = (best_bid + best_ask) * 0.5;
+    let spread_abs = best_ask - best_bid;
+    let crossed = spread_abs < 0.0;
+    let spread_bps = if mid_price > 0.0 {
+        (spread_abs / mid_price) * 10_000.0
+    } else {
+        0.0
+    };
+    (mid_price, spread_abs, spread_bps, crossed)
 }
 
 struct PaperAccountMetrics {
@@ -1193,13 +1213,589 @@ fn two_letter_monogram(text: &str, fallback: &str) -> String {
     }
 }
 
-fn thread_idle_age(idx: usize) -> &'static str {
-    match idx {
-        0 => "now",
-        1 => "2m",
-        2 => "6m",
-        3 => "14m",
-        _ => "24m",
+/// Structured Markdown block produced by [`parse_markdown_blocks`] for T3-style native GPUI rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MarkdownBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    BulletList(Vec<String>),
+    NumberedList(Vec<(String, String)>),
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    HorizontalRule,
+    CodeBlock { lang: String, code: String },
+}
+
+/// Inline formatting span inside a Markdown paragraph, list item, or table cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineSpan {
+    Plain(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+}
+
+fn split_md_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let stripped = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let stripped = stripped
+        .strip_suffix('|')
+        .unwrap_or(stripped);
+    stripped
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect()
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn parse_numbered_item(trimmed: &str) -> Option<(String, String)> {
+    let dot_idx = trimmed.find(". ")?;
+    let num = trimmed.get(..dot_idx)?;
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = trimmed.get(dot_idx.saturating_add(2)..)?.trim();
+    Some((format!("{num}."), rest.to_owned()))
+}
+
+/// Parses Markdown text into structured GPUI blocks (headings, lists, GFM tables, horizontal
+/// rules, fenced code blocks, and paragraphs) without unsafe code or slice panics.
+pub(crate) fn parse_markdown_blocks(input: &str) -> Vec<MarkdownBlock> {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0_usize;
+
+    while let Some(raw_line) = lines.get(i).copied() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        // Fenced code block ```lang ... ```
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let lang = rest.trim().to_owned();
+            let mut code_lines = Vec::new();
+            i = i.saturating_add(1);
+            while let Some(cl) = lines.get(i).copied() {
+                if cl.trim().starts_with("```") {
+                    i = i.saturating_add(1);
+                    break;
+                }
+                code_lines.push(cl);
+                i = i.saturating_add(1);
+            }
+            blocks.push(MarkdownBlock::CodeBlock {
+                lang,
+                code: code_lines.join("\n"),
+            });
+            continue;
+        }
+
+        // Horizontal rule
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---")
+                || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
+        {
+            blocks.push(MarkdownBlock::HorizontalRule);
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        // ATX Headings (#, ##, ###)
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            blocks.push(MarkdownBlock::Heading {
+                level: 3,
+                text: h3.trim().to_owned(),
+            });
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            blocks.push(MarkdownBlock::Heading {
+                level: 2,
+                text: h2.trim().to_owned(),
+            });
+            i = i.saturating_add(1);
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            blocks.push(MarkdownBlock::Heading {
+                level: 1,
+                text: h1.trim().to_owned(),
+            });
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        // GFM table (header line with | followed by separator row)
+        if trimmed.contains('|')
+            && let Some(next_line) = lines.get(i.saturating_add(1)).copied()
+            && is_md_table_separator(next_line)
+        {
+            let headers = split_md_table_row(trimmed);
+            let mut rows = Vec::new();
+            i = i.saturating_add(2);
+            while let Some(rl) = lines.get(i).copied() {
+                let rt = rl.trim();
+                if rt.is_empty() || !rt.contains('|') {
+                    break;
+                }
+                rows.push(split_md_table_row(rt));
+                i = i.saturating_add(1);
+            }
+            blocks.push(MarkdownBlock::Table { headers, rows });
+            continue;
+        }
+
+        // Bullet list (- / * / •)
+        if trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("• ")
+        {
+            let mut items = Vec::new();
+            while let Some(bl) = lines.get(i).copied() {
+                let bt = bl.trim();
+                if let Some(item) = bt
+                    .strip_prefix("- ")
+                    .or_else(|| bt.strip_prefix("* "))
+                    .or_else(|| bt.strip_prefix("• "))
+                {
+                    items.push(item.trim().to_owned());
+                    i = i.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            blocks.push(MarkdownBlock::BulletList(items));
+            continue;
+        }
+
+        // Numbered list (1. / 2. ...)
+        if parse_numbered_item(trimmed).is_some() {
+            let mut items = Vec::new();
+            while let Some(nl) = lines.get(i).copied() {
+                if let Some(pair) = parse_numbered_item(nl.trim()) {
+                    items.push(pair);
+                    i = i.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            blocks.push(MarkdownBlock::NumberedList(items));
+            continue;
+        }
+
+        // Paragraph: coalesce consecutive plain text lines until blank or block marker
+        let mut para = Vec::new();
+        while let Some(pl) = lines.get(i).copied() {
+            let pt = pl.trim();
+            if pt.is_empty()
+                || pt.starts_with("```")
+                || pt.starts_with("# ")
+                || pt.starts_with("## ")
+                || pt.starts_with("### ")
+                || pt.starts_with("- ")
+                || pt.starts_with("* ")
+                || pt.starts_with("• ")
+                || parse_numbered_item(pt).is_some()
+                || (pt.contains('|')
+                    && lines
+                        .get(i.saturating_add(1))
+                        .is_some_and(|nxt| is_md_table_separator(nxt)))
+            {
+                break;
+            }
+            para.push(pt);
+            i = i.saturating_add(1);
+        }
+        if !para.is_empty() {
+            blocks.push(MarkdownBlock::Paragraph(para.join(" ")));
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+
+    blocks
+}
+
+/// Splits inline Markdown (`**bold**`, `` `code` ``, `*italic*`) into styled spans.
+pub(crate) fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut plain = String::new();
+
+    let flush_plain = |buf: &mut String, out: &mut Vec<InlineSpan>| {
+        if !buf.is_empty() {
+            out.push(InlineSpan::Plain(std::mem::take(buf)));
+        }
+    };
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+            && let Some(code) = after.get(..end)
+            && !code.is_empty()
+        {
+            flush_plain(&mut plain, &mut spans);
+            spans.push(InlineSpan::Code(code.to_owned()));
+            rest = after.get(end.saturating_add(1)..).unwrap_or("");
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && let Some(bold) = after.get(..end)
+            && !bold.is_empty()
+        {
+            flush_plain(&mut plain, &mut spans);
+            spans.push(InlineSpan::Bold(bold.to_owned()));
+            rest = after.get(end.saturating_add(2)..).unwrap_or("");
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && !after.starts_with('*')
+            && let Some(end) = after.find('*')
+            && let Some(ital) = after.get(..end)
+            && !ital.is_empty()
+        {
+            flush_plain(&mut plain, &mut spans);
+            spans.push(InlineSpan::Italic(ital.to_owned()));
+            rest = after.get(end.saturating_add(1)..).unwrap_or("");
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            plain.push(ch);
+            rest = rest.get(ch.len_utf8()..).unwrap_or("");
+        } else {
+            break;
+        }
+    }
+    flush_plain(&mut plain, &mut spans);
+    spans
+}
+
+fn render_inline_markdown_row(text: &str, size_px: f32, pal: ThemePalette) -> AnyElement {
+    let spans = parse_inline_spans(text);
+    let has_styled = spans
+        .iter()
+        .any(|s| !matches!(s, InlineSpan::Plain(_)));
+    if !has_styled {
+        return div()
+            .text_size(px(size_px))
+            .text_color(to_gpui_rgba(pal.fg))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    let mut wrap = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .text_size(px(size_px));
+    for span in spans {
+        match span {
+            InlineSpan::Plain(s) => {
+                for word in s.split_inclusive(' ') {
+                    wrap = wrap.child(
+                        div()
+                            .text_color(to_gpui_rgba(pal.fg))
+                            .child(word.to_owned()),
+                    );
+                }
+            }
+            InlineSpan::Bold(s) => {
+                wrap = wrap.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .child(s),
+                );
+            }
+            InlineSpan::Italic(s) => {
+                wrap = wrap.child(
+                    div()
+                        .text_color(to_gpui_rgba(pal.fg_soft))
+                        .child(s),
+                );
+            }
+            InlineSpan::Code(s) => {
+                wrap = wrap.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(0.5))
+                        .rounded(px(4.0))
+                        .bg(to_gpui_rgba(pal.surface_elev))
+                        .border_1()
+                        .border_color(to_gpui_rgba(t3_hairline(pal)))
+                        .font_family("Consolas")
+                        .text_size(px((size_px - 1.0).max(9.5)))
+                        .text_color(to_gpui_rgba(pal.quant_text))
+                        .child(s),
+                );
+            }
+        }
+    }
+    wrap.into_any_element()
+}
+
+fn render_markdown_message(
+    msg_id: &str,
+    text: &str,
+    pal: ThemePalette,
+    cx: &mut Context<GalerWorkstationView>,
+) -> AnyElement {
+    let blocks = parse_markdown_blocks(text);
+    if blocks.is_empty() {
+        return div()
+            .text_size(px(12.0))
+            .text_color(to_gpui_rgba(pal.fg))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    let hairline = t3_hairline(pal);
+    let mut col = div().flex().flex_col().gap(px(6.0)).w_full();
+    for (b_idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            MarkdownBlock::Heading { level, text: h_txt } => {
+                let sz = match level {
+                    1 => 14.0,
+                    2 => 13.0,
+                    _ => 12.2,
+                };
+                col = col.child(
+                    div()
+                        .pt(px(2.0))
+                        .text_size(px(sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .child(h_txt),
+                );
+            }
+            MarkdownBlock::Paragraph(p_txt) => {
+                col = col.child(render_inline_markdown_row(&p_txt, 12.0, pal));
+            }
+            MarkdownBlock::BulletList(items) => {
+                let mut list = div().flex().flex_col().gap(px(3.0)).pl(px(4.0));
+                for item in items {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("•"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(render_inline_markdown_row(&item, 11.8, pal)),
+                            ),
+                    );
+                }
+                col = col.child(list);
+            }
+            MarkdownBlock::NumberedList(items) => {
+                let mut list = div().flex().flex_col().gap(px(3.0)).pl(px(4.0));
+                for (num, item) in items {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child(num),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(render_inline_markdown_row(&item, 11.8, pal)),
+                            ),
+                    );
+                }
+                col = col.child(list);
+            }
+            MarkdownBlock::HorizontalRule => {
+                col = col.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(to_gpui_rgba(hairline)),
+                );
+            }
+            MarkdownBlock::Table { headers, rows } => {
+                let mut tbl = div()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(to_gpui_rgba(hairline))
+                    .bg(to_gpui_rgba(pal.surface))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .font_family("Consolas")
+                    .text_size(px(10.0));
+                let mut hdr_row = div()
+                    .flex()
+                    .items_center()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .gap(px(4.0))
+                    .bg(to_gpui_rgba(pal.surface_elev))
+                    .border_b_1()
+                    .border_color(to_gpui_rgba(hairline));
+                for h in headers {
+                    hdr_row = hdr_row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .child(h),
+                    );
+                }
+                tbl = tbl.child(hdr_row);
+                for r in rows {
+                    let mut tr = div()
+                        .flex()
+                        .items_center()
+                        .px(px(6.0))
+                        .py(px(3.5))
+                        .gap(px(4.0))
+                        .border_b_1()
+                        .border_color(to_gpui_rgba(hairline));
+                    for cell in r {
+                        tr = tr.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_color(to_gpui_rgba(pal.fg_soft))
+                                .child(cell),
+                        );
+                    }
+                    tbl = tbl.child(tr);
+                }
+                col = col.child(tbl);
+            }
+            MarkdownBlock::CodeBlock { lang, code } => {
+                let copy_code = code.clone();
+                let lang_lbl = if lang.is_empty() {
+                    "code".to_owned()
+                } else {
+                    lang
+                };
+                let mut code_lines = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .text_color(to_gpui_rgba(pal.fg_bright));
+                for ln in code.lines() {
+                    code_lines = code_lines.child(div().child(if ln.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        ln.to_owned()
+                    }));
+                }
+                col = col.child(
+                    div()
+                        .w_full()
+                        .rounded(px(7.0))
+                        .bg(to_gpui_rgba(pal.surface_elev))
+                        .border_1()
+                        .border_color(to_gpui_rgba(pal.border))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .border_b_1()
+                                .border_color(to_gpui_rgba(hairline))
+                                .bg(to_gpui_rgba(pal.bg))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.fg_muted))
+                                        .child(lang_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("md-copy-{msg_id}-{b_idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.fg_soft))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_code.clone(),
+                                                ));
+                                                this.status_banner =
+                                                    "Copied code block to clipboard".to_owned();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(IconKind::Copy, 10.0, to_gpui_rgba(pal.fg_muted)))
+                                        .child("Copy"),
+                                ),
+                        )
+                        .child(code_lines),
+                );
+            }
+        }
+    }
+    col.into_any_element()
+}
+
+/// Formats real elapsed idle duration since a thread's last activity (`"now"`, `"2m"`, `"1h"`, `"3d"`).
+pub(crate) fn format_elapsed_age(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 45 {
+        "now".to_owned()
+    } else if secs < 3_600 {
+        format!("{}m", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
     }
 }
 
@@ -1260,6 +1856,8 @@ fn create_new_quant_thread(
     let title = format!("{sym} Desk #{next_num}");
     let role = format!("Desk #{next_num}");
     let _ = this.orchestrator.new_thread(&title, &role, &provider_id);
+    this.sync_thread_activity_timestamps();
+    this.persist_orchestrator();
     this.quant_panel_view = QuantPanelView::Chat;
     this.status_banner = format!("Created agent thread {title}");
     cx.notify();
@@ -1276,9 +1874,11 @@ fn spawn_quant_swarm(
         "Analyze chart liquidity & route",
     );
     this.materialize_pending_snapshots();
+    this.sync_thread_activity_timestamps();
     if let Some(first_run) = this.orchestrator.runs.first() {
         this.selected_workflow_run_id = first_run.run_id.clone();
     }
+    this.flush_storage_async(cx);
     this.persist_orchestrator();
     this.status_banner = status;
     cx.notify();
@@ -1372,7 +1972,7 @@ fn render_workflow_progress_track(
 impl GalerWorkstationView {
     fn build_filtered_grouped_book(&self, sym: &InstrumentId) -> Option<FilteredBookView> {
         let cfg = &self.engine.workspace.orderbook_config;
-        let all_books = self.engine.liquidity.books_for(sym);
+        let all_books = self.engine.liquidity.fresh_books_for(sym);
         if all_books.is_empty() {
             return None;
         }
@@ -1414,13 +2014,7 @@ impl GalerWorkstationView {
         if !best_ask.is_finite() || best_bid <= 0.0 {
             return None;
         }
-        let mid_price = (best_bid + best_ask) * 0.5;
-        let spread_abs = (best_ask - best_bid).abs();
-        let spread_bps = if mid_price > 0.0 {
-            (spread_abs / mid_price) * 10_000.0
-        } else {
-            0.0
-        };
+        let (mid_price, spread_abs, spread_bps, crossed) = compute_signed_spread(best_bid, best_ask);
 
         // Choose effective tick bucket (preserve fine precision for sub-$10 FX when tick is default 1.0)
         let eff_tick = if mid_price < 10.0 && (cfg.tick_group - 1.0).abs() < 1e-6 {
@@ -1480,6 +2074,7 @@ impl GalerWorkstationView {
             mid_price,
             spread_abs,
             spread_bps,
+            crossed,
             imbalance,
         })
     }
@@ -1885,28 +2480,138 @@ impl GalerWorkstationView {
                 }
 
                 // Assistant turn sits directly on the clean matte canvas (zero box, zero border)
+                let active_tid = thread.id.clone();
+                let wg_key = format!("wg-{active_tid}-{idx}");
+                let think_key = format!("th-{active_tid}-{idx}");
+                let has_tools = !entry.tool_calls.is_empty();
+                let wg_expanded = self.expanded_work_groups.contains(&wg_key)
+                    || (!self.collapsed_work_groups.contains(&wg_key) && has_tools);
+                let think_expanded = self.expanded_thinking.contains(&think_key);
+
+                let worked_hdr_label = if has_tools {
+                    format!(
+                        "{} · {} tool{} {}",
+                        format_worked_duration(entry.elapsed_ms),
+                        entry.tool_calls.len(),
+                        if entry.tool_calls.len() == 1 { "" } else { "s" },
+                        if wg_expanded { "▾" } else { "▸" }
+                    )
+                } else {
+                    format_worked_duration(entry.elapsed_ms)
+                };
+
+                let wg_key_click = wg_key.clone();
                 let mut turn = div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
                     .w_full()
                     .child(
                         div()
+                            .id(SharedString::from(format!("quant-wg-hdr-{idx}")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
                             .text_size(px(11.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
-                            .child(format_worked_duration(entry.elapsed_ms)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(to_gpui_rgba(pal.fg))
-                            .child(entry.text.clone()),
+                            .when(has_tools, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.collapsed_work_groups.contains(&wg_key_click) {
+                                                this.collapsed_work_groups.remove(&wg_key_click);
+                                                this.expanded_work_groups
+                                                    .insert(wg_key_click.clone());
+                                            } else {
+                                                this.expanded_work_groups.remove(&wg_key_click);
+                                                this.collapsed_work_groups
+                                                    .insert(wg_key_click.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                            })
+                            .child(worked_hdr_label)
+                            .when(!entry.model_badge.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.border_strong))
+                                        .child(truncate_chars(&entry.model_badge, 24)),
+                                )
+                            }),
                     );
 
-                if !entry.tool_calls.is_empty() {
-                    let active_tid = thread.id.as_str();
+                // Collapsible Reasoning / Thinking block (`RichTurnEntry.thinking`)
+                if let Some(ref thought) = entry.thinking
+                    && !thought.trim().is_empty()
+                {
+                    let think_key_click = think_key.clone();
+                    let mut think_box = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(to_gpui_rgba(pal.surface))
+                        .border_1()
+                        .border_color(to_gpui_rgba(hairline))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("quant-think-tog-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.expanded_thinking.remove(&think_key_click) {
+                                            this.expanded_thinking
+                                                .insert(think_key_click.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if think_expanded {
+                                    "Reasoning ▾"
+                                } else {
+                                    "Reasoning ▸"
+                                })
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.border_strong))
+                                        .child(format!("{} chars", thought.len())),
+                                ),
+                        );
+                    if think_expanded {
+                        think_box = think_box.child(
+                            div()
+                                .text_size(px(10.8))
+                                .text_color(to_gpui_rgba(pal.fg_soft))
+                                .child(thought.clone()),
+                        );
+                    }
+                    turn = turn.child(think_box);
+                }
+
+                // Collapsible work-group tool cards
+                if has_tools && wg_expanded {
                     let phase = ((self.shimmer_tick % 20) as f32) / 20.0;
-                    let mut tool_rows = div().flex().flex_col().gap(px(4.0)).pt(px(2.0));
+                    let mut tool_rows = div().flex().flex_col().gap(px(4.0));
                     for (tc_idx, tc) in entry.tool_calls.iter().enumerate() {
                         let tc_key = format!("{active_tid}-{idx}-{tc_idx}");
                         let expanded = self.expanded_tool_calls.contains(&tc_key);
@@ -1916,6 +2621,96 @@ impl GalerWorkstationView {
                     }
                     turn = turn.child(tool_rows);
                 }
+
+                // Native GPUI Markdown block renderer for assistant response
+                turn = turn.child(render_markdown_message(
+                    &format!("{active_tid}-{idx}"),
+                    &entry.text,
+                    pal,
+                    cx,
+                ));
+
+                // Subtle per-message T3 actions: Copy | Regenerate | Fork Thread
+                let copy_msg = entry.text.clone();
+                turn = turn.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(1.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("msg-copy-{idx}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .px(px(4.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
+                                .text_size(px(10.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_msg.clone(),
+                                        ));
+                                        this.status_banner =
+                                            "Copied assistant reply to clipboard".to_owned();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon(IconKind::Copy, 10.0, to_gpui_rgba(pal.fg_muted)))
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("msg-regen-{idx}")))
+                                .px(px(4.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(move |s| {
+                                    s.bg(to_gpui_rgba(pal.surface_elev))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                })
+                                .text_size(px(10.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.regenerate_chat_turn(idx, cx);
+                                    }),
+                                )
+                                .child("↻ Retry"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("msg-fork-{idx}")))
+                                .px(px(4.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .hover(move |s| {
+                                    s.bg(to_gpui_rgba(pal.surface_elev))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                })
+                                .text_size(px(10.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.fork_chat_thread_at(idx, cx);
+                                    }),
+                                )
+                                .child("⑂ Fork"),
+                        ),
+                );
 
                 if let Some(ref quiz) = entry.quiz {
                     turn = turn.child(render_chat_quiz_card(
@@ -1958,8 +2753,51 @@ impl GalerWorkstationView {
                 feed = feed.child(turn);
             }
             if thread.status == ThreadStatus::Working {
-                feed = feed.child(self.render_t3_live_working_block(thread, pal));
+                feed = feed.child(self.render_t3_live_working_block(thread, pal, cx));
             }
+        }
+
+        let show_scroll_bottom = !self.chat_pinned_bottom
+            && active_thread.is_some_and(|t| !t.entries.is_empty());
+
+        let mut feed_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(feed);
+
+        if show_scroll_bottom {
+            feed_wrap = feed_wrap.child(
+                div()
+                    .id("quant-scroll-to-bottom")
+                    .absolute()
+                    .bottom(px(10.0))
+                    .right(px(14.0))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(99.0))
+                    .bg(to_gpui_rgba(pal.surface_elev))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_strong))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_gpui_rgba(pal.fg_bright))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.chat_pinned_bottom = true;
+                            this.chat_autoscroll_frames = 6;
+                            this.chat_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }),
+                    )
+                    .child("Scroll to bottom ↓"),
+            );
         }
 
         let approval_card = active_thread.and_then(|t| {
@@ -1972,7 +2810,7 @@ impl GalerWorkstationView {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .px(px(10.0))
             .pb(px(10.0))
             .pt(px(4.0));
@@ -2006,32 +2844,28 @@ impl GalerWorkstationView {
             .flex_1()
             .min_h(px(0.0))
             .overflow_hidden()
-            .child(feed)
+            .child(feed_wrap)
             .child(dock)
             .into_any_element()
     }
 
-    /// T3 Code-modeled live `WorkingTimelineRow` + `LiveWorkEntryTimelineRow` loading shimmer
-    /// shown while an agent is thinking, computing TradingAgents tools, or calling a BYOS CLI.
-    fn render_t3_live_working_block(&self, thread: &AgentThread, pal: ThemePalette) -> AnyElement {
+    /// T3 Code-modeled live working timeline + real incremental streaming text/thinking/tool readout.
+    fn render_t3_live_working_block(
+        &self,
+        thread: &AgentThread,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hairline = t3_hairline(pal);
         let phase = ((self.shimmer_tick % 20) as f32) / 20.0;
-        let phase_2 = (((self.shimmer_tick.wrapping_add(7)) % 20) as f32) / 20.0;
-        let phase_3 = (((self.shimmer_tick.wrapping_add(14)) % 20) as f32) / 20.0;
         let elapsed_secs = self
             .working_started_at
             .map_or(0, |started| started.elapsed().as_secs());
-        let pulse_wave =
-            0.55 + 0.45 * ((self.shimmer_tick as f32) * 0.45).sin().abs();
+        let pulse_wave = 0.55 + 0.45 * ((self.shimmer_tick as f32) * 0.45).sin().abs();
         let dot_alpha = (pulse_wave * 245.0).clamp(80.0, 255.0) as u8;
         let accent = t3_calm_blue(pal);
         let pulsing_dot = Rgba8::rgba(accent.r, accent.g, accent.b, dot_alpha);
 
-        let sym = self
-            .engine
-            .active_symbol()
-            .map_or_else(|| "BTCUSDT".to_owned(), |s| s.symbol_part().to_owned());
-        let tf = self.engine.active_timeframe().label();
         let prov_label = self
             .orchestrator
             .providers
@@ -2039,7 +2873,6 @@ impl GalerWorkstationView {
             .find(|p| p.id == thread.provider_id)
             .map_or_else(|| thread.provider_id.clone(), |p| p.label.clone());
         let model_lbl = short_model_label(&self.orchestrator, thread);
-        let stage_idx = ((elapsed_secs / 2) % 3) as usize;
 
         let working_title = if elapsed_secs == 0 {
             "Working…".to_owned()
@@ -2047,79 +2880,27 @@ impl GalerWorkstationView {
             format!("Working for {elapsed_secs}s")
         };
 
-        let live_step = |step_icon: AnyElement,
-                         tag: &'static str,
-                         caption: String,
-                         bar_phase: f32,
-                         bar_w_frac: f32,
-                         active_step: bool| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if active_step {
-                    pal.surface_elev
-                } else {
-                    pal.bg
-                }))
-                .border_1()
-                .border_color(to_gpui_rgba(if active_step {
-                    pal.border
-                } else {
-                    hairline
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w(px(0.0))
-                        .child(step_icon)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_gpui_rgba(if active_step {
-                                    accent
-                                } else {
-                                    pal.fg_muted
-                                }))
-                                .child(tag),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(10.5))
-                                .text_color(to_gpui_rgba(if active_step {
-                                    pal.fg_bright
-                                } else {
-                                    pal.fg_soft
-                                }))
-                                .child(caption),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(relative(bar_w_frac))
-                        .child(render_shimmer_sweep_bar(bar_phase, 4.0, pal)),
-                )
-        };
+        let status_caption = self
+            .streaming_status
+            .clone()
+            .or_else(|| {
+                self.streaming_tools
+                    .last()
+                    .map(|(name, ok, summary)| match ok {
+                        None => format!("Running tool `{name}`…"),
+                        Some(true) => format!("✓ {name}: {summary}"),
+                        Some(false) => format!("✗ {name}: {summary}"),
+                    })
+            })
+            .unwrap_or_else(|| format!("Streaming from {prov_label} ({model_lbl})…"));
 
-        div()
+        let mut block = div()
             .flex()
             .flex_col()
             .gap(px(7.0))
             .w_full()
             .pt(px(4.0))
             .pb(px(6.0))
-            // 1. T3 WorkingTimelineRow top strip ("Working for Ns" + active provider pill)
             .child(
                 div()
                     .flex()
@@ -2163,38 +2944,116 @@ impl GalerWorkstationView {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(to_gpui_rgba(pal.fg_soft))
-                                    .child(model_lbl.clone()),
+                                    .child(model_lbl),
                             ),
                     ),
             )
-            // 2. Smooth continuous GPU shimmer sweep bar
             .child(render_shimmer_sweep_bar(phase, 2.5, pal))
-            // 3. Live Thinking / Tooling / Calling shimmer rows
-            .child(live_step(
-                icon(IconKind::Sparkle, 11.5, to_gpui_rgba(accent)).into_any_element(),
-                "Thinking",
-                format!("Analyzing {sym} ({tf}) bars & [e1..e5]…"),
-                phase,
-                0.92,
-                stage_idx == 0,
-            ))
-            .child(live_step(
-                icon(IconKind::Sliders, 11.5, to_gpui_rgba(t3_soft_emerald(pal))).into_any_element(),
-                "Tooling",
-                "Preparing TradingAgents compute & chart tools…".to_owned(),
-                phase_2,
-                0.78,
-                stage_idx == 1,
-            ))
-            .child(live_step(
-                provider_logo(&thread.provider_id, 11.5, pal),
-                "Calling",
-                format!("{prov_label} ({model_lbl}) · streaming…"),
-                phase_3,
-                0.86,
-                stage_idx == 2,
-            ))
-            .into_any_element()
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.5))
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(pal.surface_elev))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconKind::Sparkle, 11.5, to_gpui_rgba(accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                            .child(status_caption),
+                    ),
+            );
+
+        if !self.streaming_tools.is_empty() {
+            let mut tools_list = div().flex().flex_col().gap(px(3.0));
+            for (name, ok_opt, summary) in self.streaming_tools.iter().rev().take(4).rev() {
+                let dot_c = match ok_opt {
+                    None => accent,
+                    Some(true) => t3_soft_emerald(pal),
+                    Some(false) => t3_soft_rose(pal),
+                };
+                tools_list = tools_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(to_gpui_rgba(pal.surface))
+                        .border_1()
+                        .border_color(to_gpui_rgba(hairline))
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .child(
+                            div()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded(px(99.0))
+                                .bg(to_gpui_rgba(dot_c)),
+                        )
+                        .child(div().text_color(to_gpui_rgba(pal.fg_bright)).child(name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child(summary.clone()),
+                        ),
+                );
+            }
+            block = block.child(tools_list);
+        }
+
+        if !self.streaming_turn_thinking.trim().is_empty() {
+            block = block.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(to_gpui_rgba(pal.surface))
+                    .border_1()
+                    .border_color(to_gpui_rgba(hairline))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.fg_muted))
+                            .child("Reasoning (live)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(to_gpui_rgba(pal.fg_soft))
+                            .child(truncate_chars(&self.streaming_turn_thinking, 280)),
+                    ),
+            );
+        }
+
+        if !self.streaming_turn_text.trim().is_empty() {
+            block = block.child(render_markdown_message(
+                "live-stream",
+                &self.streaming_turn_text,
+                pal,
+                cx,
+            ));
+        }
+
+        block.into_any_element()
     }
 
     fn render_provider_subagent_bar(
@@ -2586,7 +3445,9 @@ impl GalerWorkstationView {
                                         &tid_approve,
                                         ApprovalDecision::Accept,
                                     );
+                                    this.record_thread_activity(&tid_approve);
                                     this.materialize_pending_snapshots();
+                                    this.flush_storage_async(cx);
                                     this.persist_orchestrator();
                                     this.status_banner = msg;
                                     cx.notify();
@@ -2617,7 +3478,9 @@ impl GalerWorkstationView {
                                         &tid_always,
                                         ApprovalDecision::AcceptForSession,
                                     );
+                                    this.record_thread_activity(&tid_always);
                                     this.materialize_pending_snapshots();
+                                    this.flush_storage_async(cx);
                                     this.persist_orchestrator();
                                     this.status_banner = msg;
                                     cx.notify();
@@ -2648,6 +3511,7 @@ impl GalerWorkstationView {
                                         &tid_decline,
                                         ApprovalDecision::Decline,
                                     );
+                                    this.record_thread_activity(&tid_decline);
                                     this.persist_orchestrator();
                                     this.status_banner = msg;
                                     cx.notify();
@@ -2859,12 +3723,183 @@ impl GalerWorkstationView {
             );
         }
 
-        composer
+        let queued_prompts: Vec<String> = self
+            .orchestrator
+            .active_thread()
+            .map(|t| t.queued_prompts.clone())
+            .unwrap_or_default();
+        let ac_items = composer_autocomplete_items(self);
+        let ac_selected = if ac_items.is_empty() {
+            0
+        } else {
+            self.composer_autocomplete_idx
+                .min(ac_items.len().saturating_sub(1))
+        };
+
+        // Estimate session context tokens (replaced by exact streamed/thread usage when available)
+        let thread_usage = self
+            .orchestrator
+            .active_thread()
+            .and_then(|t| t.token_usage);
+        let est_tokens: u64 = self.last_stream_usage.or(thread_usage).map_or_else(
+            || {
+                let chars: usize = self
+                    .orchestrator
+                    .active_thread()
+                    .map_or(0, |t| {
+                        t.entries
+                            .iter()
+                            .map(|e| e.text.len() + e.thinking.as_ref().map_or(0, String::len))
+                            .sum()
+                    });
+                (chars as u64 / 4).saturating_add(
+                    self.inputs.get(InputTarget::QuantPrompt).len() as u64 / 4,
+                )
+            },
+            |(inp, out)| inp.saturating_add(out),
+        );
+        let token_pill = if est_tokens >= 1_000 {
+            format!("{:.1}k tok", (est_tokens as f64) / 1_000.0)
+        } else {
+            format!("{est_tokens} tok")
+        };
+
+        let mut outer = div().flex().flex_col().gap(px(5.0)).w_full();
+
+        // Live `/` slash-command and `@` symbol autocomplete popup above composer
+        if !ac_items.is_empty() && self.focused_input == Some(InputTarget::QuantPrompt) {
+            let mut popup = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(5.0))
+                .rounded(px(9.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong));
+            for (idx, item) in ac_items.into_iter().enumerate() {
+                let is_sel = idx == ac_selected;
+                let badge_col = match item.kind {
+                    ComposerAutocompleteKind::Slash => pal.quant_text,
+                    ComposerAutocompleteKind::Mention => t3_calm_blue(pal),
+                };
+                let item_clone = item.clone();
+                popup = popup.child(
+                    div()
+                        .id(SharedString::from(format!("quant-ac-{idx}")))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(7.0))
+                        .py(px(4.5))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(if is_sel {
+                            pal.selected_bg
+                        } else {
+                            pal.bg
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                apply_composer_autocomplete(this, &item_clone);
+                                this.focused_input = Some(InputTarget::QuantPrompt);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(badge_col))
+                                .child(item.label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child(item.detail),
+                        ),
+                );
+            }
+            outer = outer.child(popup);
+        }
+
+        // Queued prompts indicator strip (when user sends while a turn is working)
+        if !queued_prompts.is_empty() {
+            let mut q_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(to_gpui_rgba(pal.surface))
+                .border_1()
+                .border_color(to_gpui_rgba(hairline))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(t3_soft_amber(pal)))
+                        .child(format!("Queued ({})", queued_prompts.len())),
+                );
+            for (q_idx, qp) in queued_prompts.into_iter().enumerate() {
+                q_box = q_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .text_size(px(10.5))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(to_gpui_rgba(pal.fg_soft))
+                                .child(truncate_chars(&qp, 34)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("quant-q-rm-{q_idx}")))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(t) = this.orchestrator.active_thread_mut()
+                                            && q_idx < t.queued_prompts.len()
+                                        {
+                                            let _ = t.queued_prompts.remove(q_idx);
+                                            this.persist_orchestrator();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                );
+            }
+            outer = outer.child(q_box);
+        }
+
+        let composer_el = composer
             .child(render_borderless_input(
                 self,
                 "quant-prompt-input",
                 InputTarget::QuantPrompt,
-                "Ask anything. /swarm, @symbols",
+                "Ask anything · /swarm, @symbols",
                 pal,
                 cx,
             ))
@@ -2874,7 +3909,7 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .flex()
@@ -2931,15 +3966,48 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(icon(IconKind::Shield, 13.0, to_gpui_rgba(shield_col))),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .font_family("Consolas")
+                                    .text_size(px(9.0))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .whitespace_nowrap()
+                                    .child(token_pill),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .min_w(px(0.0))
                             .child(model_trigger)
+                            .when(is_working && has_prompt, |el| {
+                                el.child(
+                                    div()
+                                        .id("quant-queue-btn")
+                                        .px(px(6.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .bg(to_gpui_rgba(pal.bg))
+                                        .border_1()
+                                        .border_color(to_gpui_rgba(pal.border))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                submit_input(this, InputTarget::QuantPrompt, cx);
+                                            }),
+                                        )
+                                        .child("Queue"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("quant-send-btn")
@@ -2959,12 +4027,7 @@ impl GalerWorkstationView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             if is_working {
-                                                if let Some(t) = this.orchestrator.active_thread_mut() {
-                                                    t.status = ThreadStatus::Idle;
-                                                }
-                                                this.working_started_at = None;
-                                                this.status_banner = "Cancelled in-flight turn".to_owned();
-                                                cx.notify();
+                                                this.cancel_active_turn(cx);
                                             } else {
                                                 submit_input(this, InputTarget::QuantPrompt, cx);
                                             }
@@ -2973,8 +4036,9 @@ impl GalerWorkstationView {
                                     .child(if is_working { "■" } else { "↑" }),
                             ),
                     ),
-            )
-            .into_any_element()
+            );
+
+        outer.child(composer_el).into_any_element()
     }
 
     fn render_quant_swarm_subview(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -3046,6 +4110,65 @@ impl GalerWorkstationView {
                     ),
             );
 
+        let thread_query = self
+            .inputs
+            .get(InputTarget::ThreadSearch)
+            .trim()
+            .to_lowercase();
+        let archived_count = self
+            .orchestrator
+            .threads
+            .iter()
+            .filter(|t| self.archived_threads.contains(&t.id))
+            .count();
+
+        let search_row = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(10.0))
+            .pb(px(6.0))
+            .child(render_compact_input(
+                self,
+                "in-thread-search",
+                InputTarget::ThreadSearch,
+                "Filter threads...",
+                pal,
+                cx,
+            ))
+            .when(archived_count > 0 || self.show_archived_threads, |el| {
+                let showing_arch = self.show_archived_threads;
+                el.child(
+                    div()
+                        .id("threads-toggle-archived")
+                        .px(px(6.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .bg(to_gpui_rgba(if showing_arch {
+                            pal.selected_bg
+                        } else {
+                            pal.surface_elev
+                        }))
+                        .flex()
+                        .items_center()
+                        .text_size(px(9.5))
+                        .text_color(to_gpui_rgba(if showing_arch {
+                            pal.fg_bright
+                        } else {
+                            pal.fg_muted
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_archived_threads = !this.show_archived_threads;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("Arch ({archived_count})")),
+                )
+            });
+
         let mut list = div()
             .id("quant-swarm-workers-list")
             .flex()
@@ -3057,10 +4180,36 @@ impl GalerWorkstationView {
             .gap(px(2.0))
             .overflow_y_scroll();
 
-        for (idx, thread) in self.orchestrator.threads.iter().enumerate() {
+        let mut ordered_threads: Vec<&AgentThread> = self
+            .orchestrator
+            .threads
+            .iter()
+            .filter(|t| {
+                let is_arch = self.archived_threads.contains(&t.id);
+                if is_arch != self.show_archived_threads {
+                    return false;
+                }
+                thread_query.is_empty()
+                    || t.title.to_lowercase().contains(&thread_query)
+                    || t.role.to_lowercase().contains(&thread_query)
+                    || t.provider_id.to_lowercase().contains(&thread_query)
+            })
+            .collect();
+        ordered_threads.sort_by_key(|t| !self.pinned_threads.contains(&t.id));
+
+        let total_threads_count = self.orchestrator.threads.len();
+        for (idx, thread) in ordered_threads.into_iter().enumerate() {
             let is_active = thread.id == active_id;
             let is_worker = thread.parent_thread_id.is_some();
+            let is_pinned = self.pinned_threads.contains(&thread.id);
+            let is_archived = self.archived_threads.contains(&thread.id);
+            let is_renaming = self.renaming_thread_id.as_deref() == Some(thread.id.as_str());
             let tid_open = thread.id.clone();
+            let tid_pin = thread.id.clone();
+            let tid_ren = thread.id.clone();
+            let title_ren = thread.title.clone();
+            let tid_arch = thread.id.clone();
+            let tid_del = thread.id.clone();
 
             let (chip_text, chip_bg, chip_fg) = if is_worker {
                 (
@@ -3124,11 +4273,15 @@ impl GalerWorkstationView {
                     .child("Working")
                     .into_any_element()
             } else {
+                let age_label = self
+                    .thread_last_activity
+                    .get(&thread.id)
+                    .map_or_else(|| "now".to_owned(), |ts| format_elapsed_age(ts.elapsed()));
                 div()
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(pal.fg_muted))
                     .whitespace_nowrap()
-                    .child(thread_idle_age(idx))
+                    .child(age_label)
                     .into_any_element()
             };
 
@@ -3196,7 +4349,17 @@ impl GalerWorkstationView {
                             )
                             .child(status_el),
                     )
-                    .child(
+                    .child(if is_renaming {
+                        render_compact_input(
+                            self,
+                            "in-thread-rename",
+                            InputTarget::ThreadRename,
+                            "Thread title...",
+                            pal,
+                            cx,
+                        )
+                        .into_any_element()
+                    } else {
                         div()
                             .text_size(px(12.5))
                             .font_weight(if is_active {
@@ -3207,15 +4370,139 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg_bright))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(truncate_chars(&thread.title, 30)),
-                    )
+                            .child(format!(
+                                "{}{}",
+                                if is_pinned { "★ " } else { "" },
+                                truncate_chars(&thread.title, 28)
+                            ))
+                            .into_any_element()
+                    })
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(to_gpui_rgba(pal.fg_muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(role_meta),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(10.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(role_meta),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("thr-pin-{idx}")))
+                                            .px(px(3.0))
+                                            .rounded(px(3.0))
+                                            .text_size(px(10.0))
+                                            .text_color(to_gpui_rgba(if is_pinned {
+                                                pal.flare_warm
+                                            } else {
+                                                pal.fg_muted
+                                            }))
+                                            .hover(move |s| s.bg(to_gpui_rgba(pal.bg)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.pinned_threads.remove(&tid_pin) {
+                                                        this.pinned_threads
+                                                            .insert(tid_pin.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("★"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("thr-ren-{idx}")))
+                                            .px(px(3.0))
+                                            .rounded(px(3.0))
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .hover(move |s| {
+                                                s.bg(to_gpui_rgba(pal.bg))
+                                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                            })
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.renaming_thread_id =
+                                                        Some(tid_ren.clone());
+                                                    this.inputs.set(
+                                                        InputTarget::ThreadRename,
+                                                        title_ren.clone(),
+                                                    );
+                                                    this.focused_input =
+                                                        Some(InputTarget::ThreadRename);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("✎"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("thr-arch-{idx}")))
+                                            .px(px(3.0))
+                                            .rounded(px(3.0))
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .hover(move |s| {
+                                                s.bg(to_gpui_rgba(pal.bg))
+                                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                            })
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.archived_threads.remove(&tid_arch) {
+                                                        this.archived_threads
+                                                            .insert(tid_arch.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if is_archived { "↩" } else { "▤" }),
+                                    )
+                                    .when(total_threads_count > 1, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("thr-del-{idx}")))
+                                                .px(px(3.0))
+                                                .rounded(px(3.0))
+                                                .text_size(px(10.0))
+                                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                                .hover(move |s| {
+                                                    s.bg(to_gpui_rgba(pal.bg))
+                                                        .text_color(to_gpui_rgba(t3_soft_rose(pal)))
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.delete_quant_thread(&tid_del, cx);
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                    }),
+                            ),
                     ),
             );
         }
@@ -3319,6 +4606,7 @@ impl GalerWorkstationView {
             .flex_1()
             .min_h(px(0.0))
             .child(top_row)
+            .child(search_row)
             .child(list)
             .child(footer)
             .into_any_element()
@@ -4173,6 +5461,7 @@ impl GalerWorkstationView {
                                     cx.listener(move |this, _, _, cx| {
                                         let fmt = format_limit_input(px_val);
                                         this.inputs.set(InputTarget::OrderLimitPrice, fmt.clone());
+                                        this.clear_cached_route_plan();
                                         this.status_banner = format!(
                                             "Order limit price filled from {venue_nm} Ask: {fmt}"
                                         );
@@ -4240,11 +5529,22 @@ impl GalerWorkstationView {
                             .child(
                                 div()
                                     .text_size(px(10.0))
-                                    .text_color(to_gpui_rgba(pal.fg_muted))
-                                    .child(format!(
-                                        "Spread {:.2} ({:.2} bps)",
-                                        bv.spread_abs, bv.spread_bps
-                                    )),
+                                    .text_color(to_gpui_rgba(if bv.crossed {
+                                        t3_soft_amber(pal)
+                                    } else {
+                                        pal.fg_muted
+                                    }))
+                                    .child(if bv.crossed {
+                                        format!(
+                                            "Crossed {:.2} ({:.2} bps)",
+                                            bv.spread_abs, bv.spread_bps
+                                        )
+                                    } else {
+                                        format!(
+                                            "Spread {:.2} ({:.2} bps)",
+                                            bv.spread_abs, bv.spread_bps
+                                        )
+                                    }),
                             ),
                     );
 
@@ -4274,6 +5574,7 @@ impl GalerWorkstationView {
                                     cx.listener(move |this, _, _, cx| {
                                         let fmt = format_limit_input(px_val);
                                         this.inputs.set(InputTarget::OrderLimitPrice, fmt.clone());
+                                        this.clear_cached_route_plan();
                                         this.status_banner = format!(
                                             "Order limit price filled from {venue_nm} Bid: {fmt}"
                                         );
@@ -4345,8 +5646,11 @@ impl GalerWorkstationView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        if let Some(s) = this.engine.active_symbol() {
+                                            this.engine.reset_dom_delta(&s);
+                                        }
                                         this.status_banner =
-                                            "DOM ladder recentered & delta counters reset"
+                                            "DOM ladder recentered & trade delta counters reset"
                                                 .to_owned();
                                         cx.notify();
                                     }),
@@ -4355,12 +5659,17 @@ impl GalerWorkstationView {
                         ),
                 );
                 if let Some(bv) = &book_view {
+                    let tick_grp = cfg.tick_group;
                     for (idx, lvl) in bv.asks.iter().take(10).rev().enumerate() {
                         let qty = self.order_qty;
                         let px_val = lvl.price;
-                        let sold = lvl.qty * 0.62;
-                        let bought = lvl.qty * 0.28;
-                        let delta = bought - sold;
+                        let dom_d = sym
+                            .as_ref()
+                            .map(|s| self.engine.dom_delta_at_level(s, px_val, tick_grp))
+                            .unwrap_or_default();
+                        let sold = dom_d.sold_qty;
+                        let bought = dom_d.bought_qty;
+                        let delta = dom_d.net_delta();
                         rows_col = rows_col.child(
                             div()
                                 .id(SharedString::from(format!("dom-ask-{idx}")))
@@ -4375,6 +5684,9 @@ impl GalerWorkstationView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.order_ticket.side_buy = true;
+                                        this.order_ticket.kind = OrderKind::Market;
+                                        this.clear_cached_route_plan();
                                         this.inputs.set(
                                             InputTarget::OrderLimitPrice,
                                             format_limit_input(px_val),
@@ -4413,7 +5725,7 @@ impl GalerWorkstationView {
                                         } else {
                                             pal.down
                                         }))
-                                        .child(format!("{delta:+.1}")),
+                                        .child(format!("{delta:+.2}")),
                                 ),
                         );
                     }
@@ -4435,16 +5747,28 @@ impl GalerWorkstationView {
                             )
                             .child(
                                 div()
-                                    .text_color(to_gpui_rgba(pal.fg_muted))
-                                    .child(format!("{:.2} bps", bv.spread_bps)),
+                                    .text_color(to_gpui_rgba(if bv.crossed {
+                                        t3_soft_amber(pal)
+                                    } else {
+                                        pal.fg_muted
+                                    }))
+                                    .child(if bv.crossed {
+                                        format!("Crossed {:.2} bps", bv.spread_bps)
+                                    } else {
+                                        format!("{:.2} bps", bv.spread_bps)
+                                    }),
                             ),
                     );
                     for (idx, lvl) in bv.bids.iter().take(10).enumerate() {
                         let qty = self.order_qty;
                         let px_val = lvl.price;
-                        let sold = lvl.qty * 0.25;
-                        let bought = lvl.qty * 0.68;
-                        let delta = bought - sold;
+                        let dom_d = sym
+                            .as_ref()
+                            .map(|s| self.engine.dom_delta_at_level(s, px_val, tick_grp))
+                            .unwrap_or_default();
+                        let sold = dom_d.sold_qty;
+                        let bought = dom_d.bought_qty;
+                        let delta = dom_d.net_delta();
                         rows_col = rows_col.child(
                             div()
                                 .id(SharedString::from(format!("dom-bid-{idx}")))
@@ -4459,6 +5783,9 @@ impl GalerWorkstationView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.order_ticket.side_buy = false;
+                                        this.order_ticket.kind = OrderKind::Market;
+                                        this.clear_cached_route_plan();
                                         this.inputs.set(
                                             InputTarget::OrderLimitPrice,
                                             format_limit_input(px_val),
@@ -4499,7 +5826,7 @@ impl GalerWorkstationView {
                                         } else {
                                             pal.down
                                         }))
-                                        .child(format!("{delta:+.1}")),
+                                        .child(format!("{delta:+.2}")),
                                 ),
                         );
                     }
@@ -4786,15 +6113,99 @@ impl GalerWorkstationView {
             .to_lowercase();
         let dir = default_symbol_directory().unwrap_or_default();
 
-        // Build row list from active watchlist (preserving user-added symbols!)
-        let wl_ids: Vec<InstrumentId> = self
-            .engine
-            .workspace
-            .watchlists
-            .first()
+        // Build row list & flags from active multi-watchlist
+        let active_wl = self.engine.workspace.active_watchlist();
+        let active_wl_id = active_wl.map_or_else(String::new, |w| w.id.clone());
+        let wl_flags = active_wl.map(|w| w.flags.clone()).unwrap_or_default();
+        let wl_ids: Vec<InstrumentId> = active_wl
             .map(|w| w.symbols.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| dir.iter().map(|s| s.id.clone()).collect());
+
+        // Multi-watchlist switcher strip + inline New / Delete
+        let mut wl_tabs_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .pt(px(5.0));
+        for (w_idx, wl) in self.engine.workspace.watchlists.iter().enumerate() {
+            let is_cur = wl.id == active_wl_id;
+            let sel_id = wl.id.clone();
+            wl_tabs_row = wl_tabs_row.child(
+                div()
+                    .id(SharedString::from(format!("wl-tab-{w_idx}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if is_cur {
+                        pal.selected_bg
+                    } else {
+                        pal.surface_elev
+                    }))
+                    .border_1()
+                    .border_color(to_gpui_rgba(if is_cur {
+                        pal.accent_bright
+                    } else {
+                        pal.border_faint
+                    }))
+                    .text_size(px(9.5))
+                    .font_weight(if is_cur {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(to_gpui_rgba(if is_cur {
+                        pal.fg_bright
+                    } else {
+                        pal.fg_muted
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.active_watchlist_idx = w_idx;
+                            this.dispatch_command(
+                                "watchlists:select",
+                                json!({ "id": sel_id }),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(wl.name.clone()),
+            );
+        }
+        wl_tabs_row = wl_tabs_row.child(div().w(px(74.0)).child(render_compact_input(
+            self,
+            "wl-new-name-in",
+            InputTarget::WatchlistNewName,
+            "+ List",
+            pal,
+            cx,
+        )));
+        if self.engine.workspace.watchlists.len() > 1 {
+            wl_tabs_row = wl_tabs_row.child(
+                div()
+                    .id("wl-del-active")
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(pal.bg))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_faint))
+                    .text_size(px(9.5))
+                    .text_color(to_gpui_rgba(pal.down))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.delete_active_watchlist(cx);
+                        }),
+                    )
+                    .child("Del"),
+            );
+        }
 
         #[derive(Clone)]
         struct WlItem {
@@ -5103,9 +6514,25 @@ impl GalerWorkstationView {
         let render_row = |idx: usize, it: &WlItem, cx: &mut Context<Self>| {
             let sym_str = it.id.as_str().to_owned();
             let sym_pin = sym_str.clone();
+            let sym_flag = sym_str.clone();
             let sym_rem = sym_str.clone();
             let is_active = active_sym.as_ref() == Some(&it.id);
             let is_pinned = pinned.contains(&it.id);
+            let flag_name = wl_flags.get(&sym_str).cloned();
+            let flag_col = match flag_name.as_deref() {
+                Some("red") => Rgba8::from_hex(0xF23645),
+                Some("amber") => Rgba8::from_hex(0xF59E0B),
+                Some("green") => Rgba8::from_hex(0x22AB94),
+                Some("blue") => Rgba8::from_hex(0x3B82F6),
+                _ => pal.border_strong,
+            };
+            let next_flag: Option<&'static str> = match flag_name.as_deref() {
+                None => Some("red"),
+                Some("red") => Some("amber"),
+                Some("amber") => Some("green"),
+                Some("green") => Some("blue"),
+                _ => None,
+            };
             let pct_col = if it.pct >= 0.0 { pal.up } else { pal.down };
             let primary_val = if wl_cfg.display_financials {
                 format!("{:.0}K", (it.vol * it.last) / 1_000_000.0)
@@ -5134,6 +6561,29 @@ impl GalerWorkstationView {
                         .flex()
                         .items_center()
                         .gap(px(5.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("wl-flag-{idx}")))
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(99.0))
+                                .bg(to_gpui_rgba(flag_col))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.dispatch_command(
+                                            "watchlists:setFlag",
+                                            json!({
+                                                "symbol": sym_flag,
+                                                "flag": next_flag
+                                            }),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(format!("wl-pin-{idx}")))
@@ -5255,6 +6705,7 @@ impl GalerWorkstationView {
             .flex_col()
             .h_full()
             .child(header)
+            .child(wl_tabs_row)
             .child(search_add)
             .child(seg)
             .child(sort_bar)
@@ -5526,7 +6977,6 @@ impl GalerWorkstationView {
             .unwrap_or(self.order_qty);
         let side_buy = self.order_ticket.side_buy;
         let kind = self.order_ticket.kind;
-        let side_str = if side_buy { "buy" } else { "sell" };
 
         let equity_bar = div()
             .flex()
@@ -5604,6 +7054,7 @@ impl GalerWorkstationView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.order_ticket.side_buy = true;
+                            this.clear_cached_route_plan();
                             cx.notify();
                         }),
                     )
@@ -5630,27 +7081,35 @@ impl GalerWorkstationView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.order_ticket.side_buy = false;
+                            this.clear_cached_route_plan();
                             cx.notify();
                         }),
                     )
                     .child("SELL"),
             );
 
-        let mut kind_tabs = div().flex().gap(px(4.0));
-        for (idx, (lbl, k)) in [
-            ("Market", OrderKind::Market),
-            ("Limit", OrderKind::Limit),
-            ("Stop", OrderKind::Stop),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let sel = kind == k;
+        let stop_limit_on = self.order_ticket.stop_limit_mode;
+        let trailing_on = self.order_ticket.trailing_stop_mode;
+        let tif_active = self.order_ticket.tif.clone();
+        let reduce_only = self.order_ticket.reduce_only;
+        let post_only = self.order_ticket.post_only;
+
+        let mut kind_tabs = div().flex().flex_wrap().gap(px(3.0));
+        let pro_types: [(&str, OrderKind, bool, bool); 5] = [
+            ("Market", OrderKind::Market, false, false),
+            ("Limit", OrderKind::Limit, false, false),
+            ("Stop", OrderKind::Stop, false, false),
+            ("Stop-Lim", OrderKind::Stop, true, false),
+            ("Trail", OrderKind::Stop, false, true),
+        ];
+        for (idx, (lbl, k, sl_m, tr_m)) in pro_types.into_iter().enumerate() {
+            let sel = kind == k && stop_limit_on == sl_m && trailing_on == tr_m;
             kind_tabs = kind_tabs.child(
                 div()
                     .id(SharedString::from(format!("ord-k-{idx}")))
                     .flex_1()
-                    .py(px(4.0))
+                    .min_w(px(46.0))
+                    .py(px(3.5))
                     .rounded(px(5.0))
                     .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
                     .border_1()
@@ -5661,19 +7120,127 @@ impl GalerWorkstationView {
                     }))
                     .flex()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .text_size(px(9.5))
                     .text_color(to_gpui_rgba(if sel { pal.fg_bright } else { pal.fg_muted }))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.order_ticket.kind = k;
+                            this.order_ticket.stop_limit_mode = sl_m;
+                            this.order_ticket.trailing_stop_mode = tr_m;
+                            this.clear_cached_route_plan();
                             cx.notify();
                         }),
                     )
                     .child(lbl),
             );
         }
+
+        let mut tif_flags_row = div().flex().items_center().justify_between().gap(px(4.0));
+        let mut tif_pills = div().flex().items_center().gap(px(3.0));
+        for (t_idx, tif_lbl) in ["GTC", "IOC", "FOK"].into_iter().enumerate() {
+            let sel = tif_active.eq_ignore_ascii_case(tif_lbl);
+            tif_pills = tif_pills.child(
+                div()
+                    .id(SharedString::from(format!("ord-tif-{t_idx}")))
+                    .px(px(5.5))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.bg }))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_faint))
+                    .font_family("Consolas")
+                    .text_size(px(9.0))
+                    .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_muted }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.order_ticket.tif = tif_lbl.to_owned();
+                            this.clear_cached_route_plan();
+                            cx.notify();
+                        }),
+                    )
+                    .child(tif_lbl),
+            );
+        }
+        tif_flags_row = tif_flags_row
+            .child(tif_pills)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("ord-reduce-only")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(to_gpui_rgba(if reduce_only {
+                                pal.selected_bg
+                            } else {
+                                pal.bg
+                            }))
+                            .border_1()
+                            .border_color(to_gpui_rgba(if reduce_only {
+                                pal.accent_bright
+                            } else {
+                                pal.border_faint
+                            }))
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgba(if reduce_only {
+                                pal.fg_bright
+                            } else {
+                                pal.fg_muted
+                            }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.order_ticket.reduce_only = !this.order_ticket.reduce_only;
+                                    this.clear_cached_route_plan();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("RO"),
+                    )
+                    .child(
+                        div()
+                            .id("ord-post-only")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(to_gpui_rgba(if post_only {
+                                pal.selected_bg
+                            } else {
+                                pal.bg
+                            }))
+                            .border_1()
+                            .border_color(to_gpui_rgba(if post_only {
+                                pal.accent_bright
+                            } else {
+                                pal.border_faint
+                            }))
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgba(if post_only {
+                                pal.fg_bright
+                            } else {
+                                pal.fg_muted
+                            }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.order_ticket.post_only = !this.order_ticket.post_only;
+                                    this.clear_cached_route_plan();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("PO"),
+                    ),
+            );
 
         let mut qty_row = div().flex().gap(px(4.0));
         for (idx, preset) in [0.1_f64, 0.25, 0.5, 1.0, 2.0].into_iter().enumerate() {
@@ -5700,6 +7267,7 @@ impl GalerWorkstationView {
                         cx.listener(move |this, _, _, cx| {
                             this.order_qty = preset;
                             this.inputs.set(InputTarget::OrderQty, format!("{preset}"));
+                            this.clear_cached_route_plan();
                             cx.notify();
                         }),
                     )
@@ -5716,6 +7284,7 @@ impl GalerWorkstationView {
             .child(equity_bar)
             .child(side_tabs)
             .child(kind_tabs)
+            .child(tif_flags_row)
             .child(
                 div()
                     .flex()
@@ -5737,6 +7306,51 @@ impl GalerWorkstationView {
                     ))
                     .child(qty_row),
             )
+            .when(stop_limit_on || trailing_on, |el| {
+                if stop_limit_on {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Stop Trigger Price"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-order-stop-px",
+                                InputTarget::OrderStopPrice,
+                                "Trigger price",
+                                pal,
+                                cx,
+                            )),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .child("Trailing Offset (bps)"),
+                            )
+                            .child(render_compact_input(
+                                self,
+                                "in-order-trail-bps",
+                                InputTarget::OrderTrailingBps,
+                                "50",
+                                pal,
+                                cx,
+                            )),
+                    )
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -5746,10 +7360,18 @@ impl GalerWorkstationView {
                         div()
                             .text_size(px(10.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
-                            .child(match kind {
-                                OrderKind::Market => "Limit / Reference Price (Click Book to fill)",
-                                OrderKind::Limit => "Limit Price",
-                                OrderKind::Stop => "Stop Trigger Price",
+                            .child(if stop_limit_on {
+                                "Limit Execution Price"
+                            } else if trailing_on {
+                                "Optional Activation Price"
+                            } else {
+                                match kind {
+                                    OrderKind::Market => {
+                                        "Limit / Reference Price (Click Book to fill)"
+                                    }
+                                    OrderKind::Limit => "Limit Price",
+                                    OrderKind::Stop => "Stop Trigger Price",
+                                }
                             }),
                     )
                     .child(render_compact_input(
@@ -5829,10 +7451,23 @@ impl GalerWorkstationView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(|this, _, _, cx| {
+                                    let live_qty = this
+                                        .inputs
+                                        .get(InputTarget::OrderQty)
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .unwrap_or(this.order_qty);
+                                    let live_side = if this.order_ticket.side_buy {
+                                        "buy"
+                                    } else {
+                                        "sell"
+                                    };
                                     this.dispatch_command(
                                         "router:plan",
-                                        json!({ "side": side_str, "quantity": qty }),
+                                        json!({ "side": live_side, "quantity": live_qty }),
                                         cx,
                                     );
                                 }),
@@ -5854,7 +7489,7 @@ impl GalerWorkstationView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(|this, _, _, cx| {
                                     let parse_opt = |t: InputTarget| -> Option<f64> {
                                         this.inputs
                                             .get(t)
@@ -5864,31 +7499,65 @@ impl GalerWorkstationView {
                                             .ok()
                                             .filter(|v| v.is_finite() && *v > 0.0)
                                     };
-                                    let order_type = match kind {
-                                        OrderKind::Market => "market",
-                                        OrderKind::Limit => "limit",
-                                        OrderKind::Stop => "stop",
+                                    let live_qty = parse_opt(InputTarget::OrderQty)
+                                        .unwrap_or(this.order_qty);
+                                    let live_side_buy = this.order_ticket.side_buy;
+                                    let live_side_str = if live_side_buy { "buy" } else { "sell" };
+                                    let live_kind = this.order_ticket.kind;
+                                    let order_type = if this.order_ticket.stop_limit_mode {
+                                        "stop-limit"
+                                    } else if this.order_ticket.trailing_stop_mode {
+                                        "trailing-stop"
+                                    } else {
+                                        match live_kind {
+                                            OrderKind::Market => "market",
+                                            OrderKind::Limit => "limit",
+                                            OrderKind::Stop => "stop",
+                                        }
                                     };
                                     let limit_px = parse_opt(InputTarget::OrderLimitPrice);
+                                    let stop_px = parse_opt(InputTarget::OrderStopPrice);
+                                    let trail_bps = parse_opt(InputTarget::OrderTrailingBps);
                                     let sl_px = parse_opt(InputTarget::OrderStopLoss);
                                     let tp_px = parse_opt(InputTarget::OrderTakeProfit);
-                                    let mut payload = if order_type == "market"
-                                        && let Some(p) = &this.last_route_plan
+                                    let matching_plan_id = if order_type == "market"
+                                        && limit_px.is_none()
+                                        && !this.order_ticket.reduce_only
+                                        && !this.order_ticket.post_only
                                     {
+                                        this.cached_route_plan_matches(live_side_buy, live_qty)
+                                            .map(|p| p.plan_id.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let mut payload = if let Some(plan_id) = matching_plan_id {
                                         json!({
-                                            "planId": p.plan_id,
-                                            "orderType": "market"
+                                            "planId": plan_id,
+                                            "orderType": "market",
+                                            "timeInForce": this.order_ticket.tif
                                         })
                                     } else {
                                         json!({
-                                            "side": side_str,
-                                            "quantity": qty,
-                                            "orderType": order_type
+                                            "side": live_side_str,
+                                            "quantity": live_qty,
+                                            "orderType": order_type,
+                                            "timeInForce": this.order_ticket.tif,
+                                            "reduceOnly": this.order_ticket.reduce_only,
+                                            "postOnly": this.order_ticket.post_only
                                         })
                                     };
                                     if let Some(obj) = payload.as_object_mut() {
                                         if let Some(lp) = limit_px {
                                             obj.insert("limitPrice".to_owned(), json!(lp));
+                                        }
+                                        if let Some(sp) = stop_px {
+                                            obj.insert("stopPrice".to_owned(), json!(sp));
+                                            obj.insert("triggerPrice".to_owned(), json!(sp));
+                                        }
+                                        if let Some(tb) = trail_bps
+                                            && this.order_ticket.trailing_stop_mode
+                                        {
+                                            obj.insert("trailingOffsetBps".to_owned(), json!(tb));
                                         }
                                         if let Some(sl) = sl_px {
                                             obj.insert("stopLoss".to_owned(), json!(sl));
@@ -5905,18 +7574,24 @@ impl GalerWorkstationView {
                                     );
                                 }),
                             )
-                            .child(match (kind, side_buy) {
-                                (OrderKind::Market, true) => "Execute BUY",
-                                (OrderKind::Market, false) => "Execute SELL",
-                                (OrderKind::Limit, true) => "Place Limit BUY",
-                                (OrderKind::Limit, false) => "Place Limit SELL",
-                                (OrderKind::Stop, true) => "Place Stop BUY",
-                                (OrderKind::Stop, false) => "Place Stop SELL",
+                            .child(if stop_limit_on {
+                                if side_buy { "Stop-Limit BUY" } else { "Stop-Limit SELL" }
+                            } else if trailing_on {
+                                if side_buy { "Trailing BUY" } else { "Trailing SELL" }
+                            } else {
+                                match (kind, side_buy) {
+                                    (OrderKind::Market, true) => "Execute BUY",
+                                    (OrderKind::Market, false) => "Execute SELL",
+                                    (OrderKind::Limit, true) => "Place Limit BUY",
+                                    (OrderKind::Limit, false) => "Place Limit SELL",
+                                    (OrderKind::Stop, true) => "Place Stop BUY",
+                                    (OrderKind::Stop, false) => "Place Stop SELL",
+                                }
                             }),
                     ),
             );
 
-        if let Some(plan) = &self.last_route_plan {
+        if let Some(plan) = self.cached_route_plan_matches(side_buy, qty) {
             let mut legs = div()
                 .p(px(7.0))
                 .rounded(px(7.0))
@@ -5955,7 +7630,7 @@ impl GalerWorkstationView {
 
         // 4-Venue NBBO Breakdown
         if let Some(sym_id) = self.engine.active_symbol() {
-            let books = self.engine.liquidity.books_for(&sym_id);
+            let books = self.engine.liquidity.fresh_books_for(&sym_id);
             if !books.is_empty() {
                 let mut v_card = div()
                     .p(px(8.0))
@@ -6148,15 +7823,14 @@ impl GalerWorkstationView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    if let Some(r) =
-                                        this.engine.alerts.rules.iter_mut().find(|r| r.id == rid_tog)
+                                    if let Some(is_now_active) =
+                                        this.engine.toggle_alert_rule(&rid_tog)
                                     {
-                                        r.active = !r.active;
                                         this.status_banner = format!(
-                                            "Alert {} {}",
-                                            r.id,
-                                            if r.active { "resumed" } else { "paused" }
+                                            "Alert {rid_tog} {}",
+                                            if is_now_active { "resumed" } else { "paused" }
                                         );
+                                        this.flush_storage_async(cx);
                                         cx.notify();
                                     }
                                 }),
@@ -6199,9 +7873,11 @@ impl GalerWorkstationView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.engine.alerts.remove_rule(&rid_del);
-                                    this.status_banner = format!("Deleted alert {rid_del}");
-                                    cx.notify();
+                                    if this.engine.remove_alert_rule(&rid_del) {
+                                        this.status_banner = format!("Deleted alert {rid_del}");
+                                        this.flush_storage_async(cx);
+                                        cx.notify();
+                                    }
                                 }),
                             )
                             .child(icon(IconKind::Trash, 12.0, to_gpui_rgba(pal.fg_muted))),
@@ -6319,7 +7995,8 @@ impl GalerWorkstationView {
                     )),
             );
 
-        for entry in self.engine.workspace.journal_entries.iter().rev().take(5) {
+        for (j_idx, entry) in self.engine.workspace.journal_entries.iter().rev().take(8).enumerate() {
+            let entry_id_del = entry.id.clone();
             body = body.child(
                 div()
                     .p(px(7.0))
@@ -6333,6 +8010,7 @@ impl GalerWorkstationView {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .justify_between()
                             .text_size(px(10.0))
                             .child(
@@ -6343,9 +8021,35 @@ impl GalerWorkstationView {
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_color(to_gpui_rgba(pal.fg_muted))
-                                    .child(entry.symbol.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .child(entry.symbol.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("jrn-del-{j_idx}")))
+                                            .text_size(px(10.0))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .hover(move |s| s.text_color(to_gpui_rgba(pal.down)))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dispatch_command(
+                                                        "journal:delete",
+                                                        json!({ "id": entry_id_del }),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("×"),
+                                    ),
                             ),
                     )
                     .child(
@@ -6539,9 +8243,11 @@ impl GalerWorkstationView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    let len = this.inputs.get(InputTarget::PineEditor).len();
+                                    let src = this.inputs.get(InputTarget::PineEditor).to_owned();
+                                    let len = src.len();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(src));
                                     this.status_banner =
-                                        format!("Copied Pine v6 script ({len} bytes)");
+                                        format!("Copied Pine v6 script to clipboard ({len} bytes)");
                                     cx.notify();
                                 }),
                             )
@@ -7017,9 +8723,14 @@ impl GalerWorkstationView {
             let end_idx = total.saturating_sub(back_shift).max(vis.min(total));
             let start_idx = end_idx.saturating_sub(vis);
 
+            let vis_len = end_idx.saturating_sub(start_idx).max(1);
+            let rm_frac = effective_right_margin_frac(
+                vis_len,
+                self.engine.workspace.chart_settings.right_margin_bars,
+            );
             let bar_idx = if let Some((_h_cell, rx, _ry)) = self.hover_state {
-                let vis_len = end_idx.saturating_sub(start_idx).max(1);
-                let local = ((rx * (vis_len as f32)).floor() as usize).min(vis_len.saturating_sub(1));
+                let local = bar_index_for_x_frac(rx, vis_len, rm_frac)
+                    .unwrap_or_else(|| vis_len.saturating_sub(1));
                 start_idx.saturating_add(local).min(total.saturating_sub(1))
             } else {
                 total.saturating_sub(1)
@@ -7460,14 +9171,57 @@ impl GalerWorkstationView {
             );
         }
 
-        bar.child(div().flex_1()).child(
-            div()
-                .font_family("Consolas")
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_gpui_rgba(pal.fg_bright))
-                .child(clock),
-        )
+        let active_scale_mode = self.active_cell_scale_mode();
+        let mut scale_strip = div().flex().items_center().gap(px(3.0));
+        for (s_idx, mode) in PriceScaleMode::ALL.into_iter().enumerate() {
+            let sel = mode == active_scale_mode;
+            scale_strip = scale_strip.child(
+                div()
+                    .id(SharedString::from(format!("scale-mode-{s_idx}")))
+                    .px(px(5.5))
+                    .py(px(2.5))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
+                    .border_1()
+                    .border_color(to_gpui_rgba(if sel {
+                        pal.border_strong
+                    } else {
+                        pal.bg
+                    }))
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .font_weight(if sel {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(to_gpui_rgba(if sel {
+                        pal.fg_bright
+                    } else {
+                        pal.fg_muted
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_active_cell_scale_mode(mode, cx);
+                        }),
+                    )
+                    .child(mode.short_label()),
+            );
+        }
+
+        bar.child(div().flex_1())
+            .child(scale_strip)
+            .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.chrome_line)))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_gpui_rgba(pal.fg_bright))
+                    .child(clock),
+            )
     }
 
     /// Collapsible Bottom Trading & Strategy Backtester Drawer with `$100k` Paper Account Summary.
@@ -7569,112 +9323,363 @@ impl GalerWorkstationView {
 
         let content = match active_tab {
             BottomTab::Backtest => {
-                let mut box_el = div().flex().flex_col().gap(px(6.0));
+                let active_bt_tab = self.strategy_tester_tab;
+                let mut box_el = div().flex().flex_col().gap(px(5.0)).h_full().overflow_hidden();
                 if let Some(bt) = &self.engine.last_backtest {
                     let title_lbl = if bt.script_title.is_empty() {
                         bt.run_token.as_str()
                     } else {
                         bt.script_title.as_str()
                     };
+                    let mut sub_tabs = div().flex().items_center().gap(px(4.0));
+                    for (t_idx, st) in StrategyTesterTab::ALL.into_iter().enumerate() {
+                        let sel = st == active_bt_tab;
+                        sub_tabs = sub_tabs.child(
+                            div()
+                                .id(SharedString::from(format!("bt-subtab-{t_idx}")))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
+                                .text_size(px(10.0))
+                                .font_weight(if sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(to_gpui_rgba(if sel {
+                                    pal.fg_bright
+                                } else {
+                                    pal.fg_muted
+                                }))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.strategy_tester_tab = st;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(st.label()),
+                        );
+                    }
                     let summary = format!(
-                        "{title_lbl} ({} bars) · PnL ${:+.2} ({:+.2}%) · Win {:.1}% ({}W/{}L) · Sharpe {:.2} · Sortino {:.2} · PF {:.2} · DD {:.2}% · B&H {:+.1}%",
+                        "{title_lbl} ({} bars) · PnL ${:+.2} ({:+.2}%) · B&H {:+.1}% · Win {:.1}% ({}W/{}L) · Sharpe {:.2}",
                         bt.bars,
                         bt.summary.net_profit,
                         bt.metrics.net_profit_pct,
+                        bt.metrics.buy_and_hold_pct,
                         bt.metrics.win_rate_pct,
                         bt.summary.wins,
                         bt.summary.losses,
                         bt.metrics.sharpe_ratio,
-                        bt.metrics.sortino_ratio,
-                        bt.summary.profit_factor.unwrap_or(0.0),
-                        bt.summary.max_drawdown * 100.0,
-                        bt.metrics.buy_and_hold_pct
                     );
-                    let eq_data = EquityPaintData {
-                        equity: bt.equity.clone(),
-                        initial_capital: bt.summary.initial_capital,
-                        palette: pal,
-                    };
-                    let eq_canvas = canvas(
-                        move |bounds, _window, _cx| bounds,
-                        move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
-                            paint_equity_curve(bounds, &eq_data, window);
-                        },
-                    )
-                    .size_full();
-                    let mut trades_col = div().flex().flex_col().flex_1().gap(px(2.0));
-                    for t in bt.trades.iter().rev().take(4) {
-                        trades_col = trades_col.child(
-                            div()
+                    box_el = box_el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w(px(0.0))
+                                    .child(sub_tabs)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.5))
+                                            .text_color(to_gpui_rgba(pal.fg_soft))
+                                            .child(summary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("bt-rerun")
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(to_gpui_rgba(pal.fg_bright))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(pal.bg))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dispatch_command(
+                                                "quant:backtest",
+                                                json!({ "usePine": true }),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("Re-run"),
+                            ),
+                    );
+
+                    match active_bt_tab {
+                        StrategyTesterTab::Overview => {
+                            let eq_data = EquityPaintData {
+                                equity: bt.equity.clone(),
+                                initial_capital: bt.summary.initial_capital,
+                                palette: pal,
+                            };
+                            let bh_curve = bt.buy_and_hold_equity.clone();
+                            let eq_canvas = canvas(
+                                move |bounds, _window, _cx| bounds,
+                                move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
+                                    let bh_opt = (!bh_curve.is_empty()).then_some(bh_curve.as_slice());
+                                    paint_equity_curve_with_benchmark(bounds, &eq_data, bh_opt, window);
+                                },
+                            )
+                            .size_full();
+                            let mut trades_col = div()
+                                .id("bt-overview-trades")
                                 .flex()
-                                .justify_between()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(to_gpui_rgba(pal.surface_elev))
-                                .font_family("Consolas")
-                                .text_size(px(10.5))
-                                .text_color(to_gpui_rgba(if t.delta >= 0.0 {
-                                    pal.up
-                                } else {
-                                    pal.down
-                                }))
-                                .child(format!(
-                                    "{:?} · {:.2} -> {:.2} ({} bars)",
-                                    t.direction,
-                                    t.entry_price,
-                                    t.exit_price.unwrap_or(t.entry_price),
-                                    t.duration_bars
-                                ))
-                                .child(format!("{:+.2}", t.delta)),
-                        );
-                    }
-                    box_el = box_el
-                        .child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .text_size(px(11.0))
-                                .text_color(to_gpui_rgba(pal.fg_bright))
-                                .child(summary)
-                                .child(
+                                .flex_col()
+                                .flex_1()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .gap(px(2.0));
+                            for t in bt.trades.iter().rev().take(12) {
+                                trades_col = trades_col.child(
                                     div()
-                                        .id("bt-rerun")
-                                        .px(px(8.0))
+                                        .flex()
+                                        .justify_between()
+                                        .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(to_gpui_rgba(pal.fg_bright))
-                                        .text_color(to_gpui_rgba(pal.bg))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.dispatch_command(
-                                                    "quant:backtest",
-                                                    json!({}),
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child("Re-run"),
+                                        .bg(to_gpui_rgba(pal.surface_elev))
+                                        .font_family("Consolas")
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui_rgba(if t.delta >= 0.0 {
+                                            pal.up
+                                        } else {
+                                            pal.down
+                                        }))
+                                        .child(format!(
+                                            "{:?} · {:.2} -> {:.2} ({} bars)",
+                                            t.direction,
+                                            t.entry_price,
+                                            t.exit_price.unwrap_or(t.entry_price),
+                                            t.duration_bars
+                                        ))
+                                        .child(format!("{:+.2}", t.delta)),
+                                );
+                            }
+                            box_el = box_el.child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .child(
+                                        div()
+                                            .w(px(340.0))
+                                            .h_full()
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(to_gpui_rgba(pal.border_faint))
+                                            .child(eq_canvas),
+                                    )
+                                    .child(trades_col),
+                            );
+                        }
+                        StrategyTesterTab::Performance => {
+                            let pf_val = bt
+                                .metrics
+                                .profit_factor
+                                .or(bt.summary.profit_factor)
+                                .unwrap_or(0.0);
+                            let total_tr = if bt.metrics.total_trades > 0 {
+                                bt.metrics.total_trades as usize
+                            } else {
+                                bt.trade_records.len().max(bt.trades.len())
+                            };
+                            let kpis: [(&str, String, Option<Rgba8>); 12] = [
+                                (
+                                    "Net Profit",
+                                    format!(
+                                        "${:+.2} ({:+.2}%)",
+                                        bt.summary.net_profit, bt.metrics.net_profit_pct
+                                    ),
+                                    Some(if bt.summary.net_profit >= 0.0 {
+                                        pal.up
+                                    } else {
+                                        pal.down
+                                    }),
                                 ),
-                        )
-                        .child(
-                            div()
+                                (
+                                    "Buy & Hold",
+                                    format!("{:+.2}%", bt.metrics.buy_and_hold_pct),
+                                    Some(pal.quant_text),
+                                ),
+                                (
+                                    "Gross Profit / Loss",
+                                    format!(
+                                        "+${:.0} / -${:.0}",
+                                        bt.metrics.gross_profit,
+                                        bt.metrics.gross_loss.abs()
+                                    ),
+                                    None,
+                                ),
+                                (
+                                    "Win Rate",
+                                    format!(
+                                        "{:.1}% ({}W / {}L)",
+                                        bt.metrics.win_rate_pct, bt.summary.wins, bt.summary.losses
+                                    ),
+                                    None,
+                                ),
+                                ("Profit Factor", format!("{pf_val:.2}"), None),
+                                ("Sharpe Ratio", format!("{:.2}", bt.metrics.sharpe_ratio), None),
+                                ("Sortino Ratio", format!("{:.2}", bt.metrics.sortino_ratio), None),
+                                (
+                                    "Max Drawdown",
+                                    format!("{:.2}%", bt.summary.max_drawdown * 100.0),
+                                    Some(pal.down),
+                                ),
+                                (
+                                    "Avg Win / Avg Loss",
+                                    format!(
+                                        "${:+.2} / ${:+.2}",
+                                        bt.metrics.avg_win, bt.metrics.avg_loss
+                                    ),
+                                    None,
+                                ),
+                                (
+                                    "Largest Win",
+                                    format!("${:+.2}", bt.metrics.largest_win),
+                                    Some(pal.up),
+                                ),
+                                (
+                                    "Largest Loss",
+                                    format!("${:+.2}", bt.metrics.largest_loss),
+                                    Some(pal.down),
+                                ),
+                                ("Total Trades", format!("{total_tr}"), None),
+                            ];
+                            let mut grid = div()
+                                .id("bt-perf-scroll")
                                 .flex()
-                                .gap(px(8.0))
-                                .h(px(108.0))
-                                .child(
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .overflow_y_scroll();
+                            for (k, v, col_opt) in kpis {
+                                grid = grid.child(
                                     div()
-                                        .w(px(300.0))
-                                        .h_full()
+                                        .w(px(164.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
                                         .rounded(px(6.0))
+                                        .bg(to_gpui_rgba(pal.surface_elev))
                                         .border_1()
                                         .border_color(to_gpui_rgba(pal.border_faint))
-                                        .child(eq_canvas),
-                                )
-                                .child(trades_col),
-                        );
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                                .child(k),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(to_gpui_rgba(
+                                                    col_opt.unwrap_or(pal.fg_bright),
+                                                ))
+                                                .child(v),
+                                        ),
+                                );
+                            }
+                            box_el = box_el.child(grid);
+                        }
+                        StrategyTesterTab::Trades => {
+                            let mut all_trades = div()
+                                .id("bt-all-trades-scroll")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_y_scroll()
+                                .gap(px(2.5))
+                                .font_family("Consolas")
+                                .text_size(px(10.0));
+                            if !bt.trade_records.is_empty() {
+                                for rec in bt.trade_records.iter().rev() {
+                                    all_trades = all_trades.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(to_gpui_rgba(pal.surface_elev))
+                                            .text_color(to_gpui_rgba(if rec.pnl >= 0.0 {
+                                                pal.up
+                                            } else {
+                                                pal.down
+                                            }))
+                                            .child(format!(
+                                                "#{} {:?} · {:.2} -> {:.2} ({} bars · MAE {:.1} / MFE {:.1})",
+                                                rec.trade_no,
+                                                rec.direction,
+                                                rec.entry_price,
+                                                rec.exit_price.unwrap_or(rec.entry_price),
+                                                rec.duration_bars,
+                                                rec.mae.unwrap_or(0.0),
+                                                rec.mfe.unwrap_or(0.0)
+                                            ))
+                                            .child(format!(
+                                                "${:+.2} ({:+.2}%)",
+                                                rec.pnl, rec.pnl_pct
+                                            )),
+                                    );
+                                }
+                            } else {
+                                for (t_idx, t) in bt.trades.iter().enumerate().rev() {
+                                    all_trades = all_trades.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(to_gpui_rgba(pal.surface_elev))
+                                            .text_color(to_gpui_rgba(if t.delta >= 0.0 {
+                                                pal.up
+                                            } else {
+                                                pal.down
+                                            }))
+                                            .child(format!(
+                                                "#{} {:?} · Entry {:.2} -> Exit {:.2} ({} bars)",
+                                                t_idx.saturating_add(1),
+                                                t.direction,
+                                                t.entry_price,
+                                                t.exit_price.unwrap_or(t.entry_price),
+                                                t.duration_bars
+                                            ))
+                                            .child(format!("${:+.2}", t.delta)),
+                                    );
+                                }
+                            }
+                            box_el = box_el.child(all_trades);
+                        }
+                    }
                 }
                 box_el.into_any_element()
             }
@@ -7707,6 +9712,8 @@ impl GalerWorkstationView {
                 }
                 for (p_idx, pos) in open_pos.into_iter().enumerate() {
                     let sym_close = pos.instrument.as_str().to_owned();
+                    let sym_half = sym_close.clone();
+                    let sym_rev = sym_close.clone();
                     let mark = self
                         .engine
                         .quotes
@@ -7744,7 +9751,7 @@ impl GalerWorkstationView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(5.0))
                                     .child(
                                         div()
                                             .text_color(to_gpui_rgba(if u_pnl >= 0.0 {
@@ -7756,6 +9763,54 @@ impl GalerWorkstationView {
                                                 "uPnL {:+.2} · rPnL {:+.2}",
                                                 u_pnl, pos.realized_pnl
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pos-half-{p_idx}")))
+                                            .px(px(5.5))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(to_gpui_rgba(pal.bg))
+                                            .border_1()
+                                            .border_color(to_gpui_rgba(pal.border))
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.fg_soft))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch_command(
+                                                        "router:partialClose",
+                                                        json!({ "symbol": sym_half, "percent": 50 }),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("50%"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pos-rev-{p_idx}")))
+                                            .px(px(5.5))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(to_gpui_rgba(pal.bg))
+                                            .border_1()
+                                            .border_color(to_gpui_rgba(pal.border))
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.quant_text))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch_command(
+                                                        "router:reversePosition",
+                                                        json!({ "symbol": sym_rev }),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("Reverse"),
                                     )
                                     .child(
                                         div()
@@ -7835,7 +9890,7 @@ impl GalerWorkstationView {
                             ),
                     );
                 }
-                for r in self.engine.router.receipts.iter().rev().take(4) {
+                for r in self.engine.router.receipts.iter().rev().take(40) {
                     el = el.child(
                         div()
                             .flex()
@@ -7966,5 +10021,64 @@ impl GalerWorkstationView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.render_overlays(pal, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        InlineSpan, MarkdownBlock, compute_signed_spread, format_elapsed_age, parse_inline_spans,
+        parse_markdown_blocks,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn elapsed_age_formats_real_durations() {
+        assert_eq!(format_elapsed_age(Duration::from_secs(0)), "now");
+        assert_eq!(format_elapsed_age(Duration::from_secs(44)), "now");
+        assert_eq!(format_elapsed_age(Duration::from_secs(45)), "1m");
+        assert_eq!(format_elapsed_age(Duration::from_secs(125)), "2m");
+        assert_eq!(format_elapsed_age(Duration::from_secs(3_600)), "1h");
+        assert_eq!(format_elapsed_age(Duration::from_secs(90_000)), "1d");
+    }
+
+    #[test]
+    fn signed_spread_preserves_negative_crossed_books() {
+        let (mid_ok, abs_ok, bps_ok, crossed_ok) = compute_signed_spread(100.0, 100.5);
+        assert!(!crossed_ok);
+        assert!((mid_ok - 100.25).abs() < 1e-9);
+        assert!((abs_ok - 0.5).abs() < 1e-9);
+        assert!(bps_ok > 0.0);
+
+        let (mid_x, abs_x, bps_x, crossed_x) = compute_signed_spread(101.0, 100.0);
+        assert!(crossed_x);
+        assert!((mid_x - 100.5).abs() < 1e-9);
+        assert!((abs_x - (-1.0)).abs() < 1e-9);
+        assert!(bps_x < 0.0, "crossed book must report negative bps, not .abs()");
+    }
+
+    #[test]
+    fn markdown_parser_handles_headings_lists_tables_and_code_blocks() {
+        let md = "## Thesis\n\n- **Bullish** bias on `BTCUSDT`\n- Target 98k\n\n| Metric | Value |\n| --- | --- |\n| RSI | 62.4 |\n\n```rust\nlet x = 1;\n```\n\n---";
+        let blocks = parse_markdown_blocks(md);
+        assert!(matches!(
+            blocks.first(),
+            Some(MarkdownBlock::Heading { level: 2, text }) if text == "Thesis"
+        ));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::BulletList(items) if items.len() == 2)));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::Table { headers, rows } if headers.len() == 2 && rows.len() == 1)));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::CodeBlock { lang, code } if lang == "rust" && code == "let x = 1;")));
+        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::HorizontalRule)));
+
+        let spans = parse_inline_spans("Buy **BTC** via `router:plan` *now*");
+        assert!(spans.contains(&InlineSpan::Bold("BTC".to_owned())));
+        assert!(spans.contains(&InlineSpan::Code("router:plan".to_owned())));
+        assert!(spans.contains(&InlineSpan::Italic("now".to_owned())));
     }
 }

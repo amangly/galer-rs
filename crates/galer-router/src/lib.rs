@@ -83,7 +83,93 @@ pub struct PaperPosition {
     pub take_profit: Option<f64>,
 }
 
-/// Resting conditional order (Limit or Stop) tracked by the smart router.
+/// Extended pro order execution type supported by [`SmartRouter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrderType {
+    #[default]
+    Market,
+    Limit,
+    Stop,
+    StopLimit,
+    TrailingStop,
+}
+
+impl OrderType {
+    pub fn parse(raw: &str) -> GalerResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "market" => Ok(Self::Market),
+            "limit" => Ok(Self::Limit),
+            "stop" => Ok(Self::Stop),
+            "stop-limit" | "stoplimit" | "stop_limit" => Ok(Self::StopLimit),
+            "trailing-stop" | "trailingstop" | "trailing_stop" | "trailing" => {
+                Ok(Self::TrailingStop)
+            }
+            other => Err(GalerError::InvalidPayload(format!(
+                "invalid orderType: {other}"
+            ))),
+        }
+    }
+
+    pub const fn to_legacy_kind(self) -> OrderKind {
+        match self {
+            Self::Market => OrderKind::Market,
+            Self::Limit => OrderKind::Limit,
+            Self::Stop | Self::StopLimit | Self::TrailingStop => OrderKind::Stop,
+        }
+    }
+
+    pub const fn from_legacy_kind(kind: OrderKind) -> Self {
+        match kind {
+            OrderKind::Market => Self::Market,
+            OrderKind::Limit => Self::Limit,
+            OrderKind::Stop => Self::Stop,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Stop => "stop",
+            Self::StopLimit => "stop-limit",
+            Self::TrailingStop => "trailing-stop",
+        }
+    }
+}
+
+/// Time-In-Force instruction for paper execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TimeInForce {
+    #[default]
+    Gtc,
+    Ioc,
+    Fok,
+}
+
+impl TimeInForce {
+    pub fn parse(raw: &str) -> GalerResult<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "" | "GTC" => Ok(Self::Gtc),
+            "IOC" => Ok(Self::Ioc),
+            "FOK" => Ok(Self::Fok),
+            other => Err(GalerError::InvalidPayload(format!(
+                "invalid timeInForce: {other}"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gtc => "GTC",
+            Self::Ioc => "IOC",
+            Self::Fok => "FOK",
+        }
+    }
+}
+
+/// Resting conditional order (Limit, Stop, Stop-Limit, or Trailing Stop) tracked by the smart router.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingOrder {
     pub order_id: String,
@@ -95,6 +181,34 @@ pub struct PendingOrder {
     pub stop_loss: Option<f64>,
     pub take_profit: Option<f64>,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub order_type: OrderType,
+    #[serde(default)]
+    pub limit_price: Option<f64>,
+    #[serde(default)]
+    pub time_in_force: TimeInForce,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub post_only: bool,
+    #[serde(default)]
+    pub trailing_offset_bps: Option<f64>,
+    #[serde(default)]
+    pub trailing_anchor_price: Option<f64>,
+    #[serde(default)]
+    pub stop_triggered: bool,
+}
+
+impl PendingOrder {
+    /// Resolves effective [`OrderType`] cleanly even when deserialized from older snapshots where
+    /// `order_type` defaulted to `Market`.
+    pub fn effective_order_type(&self) -> OrderType {
+        if self.order_type == OrderType::Market && self.kind != OrderKind::Market {
+            OrderType::from_legacy_kind(self.kind)
+        } else {
+            self.order_type
+        }
+    }
 }
 
 /// Submission request for placing a resting Limit or Stop order.
@@ -105,6 +219,24 @@ pub struct OrderRequest {
     pub kind: OrderKind,
     pub quantity: f64,
     pub trigger_price: f64,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
+    pub timestamp_ms: i64,
+}
+
+/// Extended submission request supporting Stop-Limit, Trailing Stop, TIF, Reduce-Only, and Post-Only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProOrderRequest {
+    pub instrument: InstrumentId,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub quantity: f64,
+    pub trigger_price: f64,
+    pub limit_price: Option<f64>,
+    pub time_in_force: TimeInForce,
+    pub reduce_only: bool,
+    pub post_only: bool,
+    pub trailing_offset_bps: Option<f64>,
     pub stop_loss: Option<f64>,
     pub take_profit: Option<f64>,
     pub timestamp_ms: i64,
@@ -188,6 +320,37 @@ impl SmartRouter {
     }
 
     pub fn place_pending_order(&mut self, req: OrderRequest) -> GalerResult<PendingOrder> {
+        self.place_pro_pending_order(
+            ProOrderRequest {
+                instrument: req.instrument,
+                side: req.side,
+                order_type: OrderType::from_legacy_kind(req.kind),
+                quantity: req.quantity,
+                trigger_price: req.trigger_price,
+                limit_price: if req.kind == OrderKind::Limit {
+                    Some(req.trigger_price)
+                } else {
+                    None
+                },
+                time_in_force: TimeInForce::Gtc,
+                reduce_only: false,
+                post_only: false,
+                trailing_offset_bps: None,
+                stop_loss: req.stop_loss,
+                take_profit: req.take_profit,
+                timestamp_ms: req.timestamp_ms,
+            },
+            None,
+        )
+    }
+
+    /// Places a pro resting order (`Limit`, `Stop`, `StopLimit`, `TrailingStop`) with optional
+    /// `reduce_only`, `post_only`, `time_in_force`, and `trailing_offset_bps` validation.
+    pub fn place_pro_pending_order(
+        &mut self,
+        req: ProOrderRequest,
+        nbbo_for_post_only: Option<(f64, f64)>,
+    ) -> GalerResult<PendingOrder> {
         if !req.quantity.is_finite() || req.quantity <= 0.0 {
             return Err(GalerError::InvalidInput(
                 "order quantity must be finite and > 0".to_owned(),
@@ -198,10 +361,32 @@ impl SmartRouter {
                 "trigger_price must be finite and > 0".to_owned(),
             ));
         }
-        if req.kind == OrderKind::Market {
+        if req.order_type == OrderType::Market {
             return Err(GalerError::InvalidInput(
-                "pending order kind must be Limit or Stop".to_owned(),
+                "pending order type must be Limit, Stop, StopLimit, or TrailingStop".to_owned(),
             ));
+        }
+        if req.order_type == OrderType::StopLimit {
+            let lp = req.limit_price.ok_or_else(|| {
+                GalerError::InvalidInput("stop-limit order requires limit_price".to_owned())
+            })?;
+            if !lp.is_finite() || lp <= 0.0 {
+                return Err(GalerError::InvalidInput(
+                    "limit_price must be finite and > 0".to_owned(),
+                ));
+            }
+        }
+        if req.order_type == OrderType::TrailingStop {
+            let bps = req.trailing_offset_bps.ok_or_else(|| {
+                GalerError::InvalidInput(
+                    "trailing-stop order requires trailing_offset_bps > 0".to_owned(),
+                )
+            })?;
+            if !bps.is_finite() || bps <= 0.0 || bps >= 5_000.0 {
+                return Err(GalerError::InvalidInput(
+                    "trailing_offset_bps must be in (0, 5000)".to_owned(),
+                ));
+            }
         }
         if let Some(sl) = req.stop_loss
             && (!sl.is_finite() || sl <= 0.0)
@@ -217,7 +402,44 @@ impl SmartRouter {
                 "take_profit must be finite and > 0".to_owned(),
             ));
         }
-        let notional = req.quantity * req.trigger_price;
+
+        let mut quantity = req.quantity;
+        if req.reduce_only {
+            let open_qty = self
+                .positions
+                .get(req.instrument.as_str())
+                .map_or(0.0, |p| p.net_qty);
+            let reduces = match req.side {
+                Side::Sell => open_qty > 1e-12,
+                Side::Buy => open_qty < -1e-12,
+            };
+            if !reduces {
+                return Err(GalerError::RiskRejected(format!(
+                    "reduce-only {:?} order rejected: no opposing open position on {}",
+                    req.side, req.instrument
+                )));
+            }
+            quantity = quantity.min(open_qty.abs());
+        }
+
+        if req.post_only
+            && req.order_type == OrderType::Limit
+            && let Some((best_bid, best_ask)) = nbbo_for_post_only
+        {
+            let crosses = match req.side {
+                Side::Buy => req.trigger_price >= best_ask,
+                Side::Sell => req.trigger_price <= best_bid,
+            };
+            if crosses {
+                return Err(GalerError::RiskRejected(format!(
+                    "post-only {:?} limit {:.4} would cross the book (bid={best_bid:.4}, ask={best_ask:.4})",
+                    req.side, req.trigger_price
+                )));
+            }
+        }
+
+        let notional_px = req.limit_price.unwrap_or(req.trigger_price);
+        let notional = quantity * notional_px;
         if !notional.is_finite() || notional > self.policy.max_order_notional {
             return Err(GalerError::RiskRejected(format!(
                 "pending order notional {:.2} exceeds max_order_notional {:.2}",
@@ -225,20 +447,212 @@ impl SmartRouter {
             )));
         }
 
+        let trailing_anchor_price = if req.order_type == OrderType::TrailingStop {
+            Some(req.trigger_price)
+        } else {
+            None
+        };
+        let initial_trigger = if req.order_type == OrderType::TrailingStop
+            && let Some(bps) = req.trailing_offset_bps
+        {
+            let frac = bps / 10_000.0;
+            match req.side {
+                Side::Sell => (req.trigger_price * (1.0 - frac)).max(1e-8),
+                Side::Buy => req.trigger_price * (1.0 + frac),
+            }
+        } else {
+            req.trigger_price
+        };
+
         let seq = self.alloc_seq();
         let order = PendingOrder {
             order_id: format!("ord-{seq:06}"),
             instrument: req.instrument,
             side: req.side,
-            kind: req.kind,
-            quantity: req.quantity,
-            trigger_price: req.trigger_price,
+            kind: req.order_type.to_legacy_kind(),
+            quantity,
+            trigger_price: initial_trigger,
             stop_loss: req.stop_loss,
             take_profit: req.take_profit,
             created_at_ms: req.timestamp_ms,
+            order_type: req.order_type,
+            limit_price: req.limit_price,
+            time_in_force: req.time_in_force,
+            reduce_only: req.reduce_only,
+            post_only: req.post_only,
+            trailing_offset_bps: req.trailing_offset_bps,
+            trailing_anchor_price,
+            stop_triggered: false,
         };
         self.pending_orders.push(order.clone());
         Ok(order)
+    }
+
+    /// Modifies or clears `stop_loss` / `take_profit` on an existing open paper position.
+    /// Pass `Some(Some(px))` to set, `Some(None)` to clear, or `None` to leave unchanged.
+    pub fn modify_position_sl_tp(
+        &mut self,
+        instrument: &InstrumentId,
+        stop_loss: Option<Option<f64>>,
+        take_profit: Option<Option<f64>>,
+    ) -> GalerResult<PaperPosition> {
+        if let Some(Some(sl)) = stop_loss
+            && (!sl.is_finite() || sl <= 0.0)
+        {
+            return Err(GalerError::InvalidInput(
+                "stop_loss must be finite and > 0".to_owned(),
+            ));
+        }
+        if let Some(Some(tp)) = take_profit
+            && (!tp.is_finite() || tp <= 0.0)
+        {
+            return Err(GalerError::InvalidInput(
+                "take_profit must be finite and > 0".to_owned(),
+            ));
+        }
+        let pos = self
+            .positions
+            .get_mut(instrument.as_str())
+            .filter(|p| p.net_qty.abs() > 1e-12)
+            .ok_or_else(|| {
+                GalerError::NotFound(format!("no open paper position for {instrument}"))
+            })?;
+        if let Some(sl_update) = stop_loss {
+            pos.stop_loss = sl_update;
+        }
+        if let Some(tp_update) = take_profit {
+            pos.take_profit = tp_update;
+        }
+        Ok(pos.clone())
+    }
+
+    /// Partially closes an open paper position by `close_qty` (clamped to open position size),
+    /// preserving any remaining SL/TP brackets if the position remains open.
+    pub fn partial_close_position(
+        &mut self,
+        aggregator: &LiquidityAggregator,
+        instrument: &InstrumentId,
+        close_qty: f64,
+        quote_fallback: Option<(f64, f64, &str)>,
+        timestamp_ms: i64,
+    ) -> GalerResult<ExecutionReceipt> {
+        if self.policy.mode != ExecutionMode::Paper {
+            return Err(GalerError::RiskRejected(
+                "partial_close_position requires ExecutionMode::Paper".to_owned(),
+            ));
+        }
+        if !close_qty.is_finite() || close_qty <= 0.0 {
+            return Err(GalerError::InvalidInput(
+                "partial close quantity must be finite and > 0".to_owned(),
+            ));
+        }
+        let (close_side, effective_qty, entry_fallback) = match self.positions.get(instrument.as_str()) {
+            Some(pos) if pos.net_qty.abs() > 1e-12 => {
+                let side = if pos.net_qty > 0.0 {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                (side, close_qty.min(pos.net_qty.abs()), pos.avg_entry_price)
+            }
+            _ => {
+                return Err(GalerError::NotFound(format!(
+                    "no open paper position for {instrument}"
+                )));
+            }
+        };
+
+        let plan = match self.plan_order(aggregator, instrument, close_side, effective_qty) {
+            Ok(p) => p,
+            Err(_) => {
+                if let Some((bid, ask, venue_name)) = quote_fallback {
+                    self.plan_quote_order(instrument, close_side, effective_qty, bid, ask, venue_name)?
+                } else {
+                    let (ref_px, venue_hint) = match aggregator.nbbo(instrument) {
+                        Ok(nbbo) => {
+                            let v = match close_side {
+                                Side::Buy => nbbo.best_ask_venue.as_str().to_owned(),
+                                Side::Sell => nbbo.best_bid_venue.as_str().to_owned(),
+                            };
+                            (nbbo.mid_price, v)
+                        }
+                        Err(err) => {
+                            if entry_fallback.is_finite() && entry_fallback > 0.0 {
+                                (entry_fallback, "paper".to_owned())
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+                    self.synthetic_route_plan(
+                        instrument,
+                        close_side,
+                        effective_qty,
+                        ref_px,
+                        &venue_hint,
+                    )?
+                }
+            }
+        };
+        self.execute_paper(&plan, timestamp_ms)
+    }
+
+    /// Atomically reverses an open paper position from `net_qty` to `-net_qty` (executes `2 * |net_qty|`).
+    pub fn reverse_position(
+        &mut self,
+        aggregator: &LiquidityAggregator,
+        instrument: &InstrumentId,
+        quote_fallback: Option<(f64, f64, &str)>,
+        timestamp_ms: i64,
+    ) -> GalerResult<ExecutionReceipt> {
+        if self.policy.mode != ExecutionMode::Paper {
+            return Err(GalerError::RiskRejected(
+                "reverse_position requires ExecutionMode::Paper".to_owned(),
+            ));
+        }
+        let (rev_side, rev_qty, entry_fallback) = match self.positions.get(instrument.as_str()) {
+            Some(pos) if pos.net_qty.abs() > 1e-12 => {
+                let side = if pos.net_qty > 0.0 {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                (side, pos.net_qty.abs() * 2.0, pos.avg_entry_price)
+            }
+            _ => {
+                return Err(GalerError::NotFound(format!(
+                    "no open paper position for {instrument}"
+                )));
+            }
+        };
+
+        let plan = match self.plan_order(aggregator, instrument, rev_side, rev_qty) {
+            Ok(p) => p,
+            Err(_) => {
+                if let Some((bid, ask, venue_name)) = quote_fallback {
+                    self.plan_quote_order(instrument, rev_side, rev_qty, bid, ask, venue_name)?
+                } else {
+                    let (ref_px, venue_hint) = match aggregator.nbbo(instrument) {
+                        Ok(nbbo) => {
+                            let v = match rev_side {
+                                Side::Buy => nbbo.best_ask_venue.as_str().to_owned(),
+                                Side::Sell => nbbo.best_bid_venue.as_str().to_owned(),
+                            };
+                            (nbbo.mid_price, v)
+                        }
+                        Err(err) => {
+                            if entry_fallback.is_finite() && entry_fallback > 0.0 {
+                                (entry_fallback, "paper".to_owned())
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+                    self.synthetic_route_plan(instrument, rev_side, rev_qty, ref_px, &venue_hint)?
+                }
+            }
+        };
+        self.execute_paper(&plan, timestamp_ms)
     }
 
     pub fn cancel_order(&mut self, order_id: &str) -> bool {
@@ -261,6 +675,16 @@ impl SmartRouter {
         }
 
         let nbbo = aggregator.nbbo(instrument)?;
+        if nbbo.is_crossed {
+            return Err(GalerError::RiskRejected(format!(
+                "crossed NBBO for {instrument}: best_bid {:.4} ({}) > best_ask {:.4} ({}) (spread {:.2} bps)",
+                nbbo.best_bid,
+                nbbo.best_bid_venue,
+                nbbo.best_ask,
+                nbbo.best_ask_venue,
+                nbbo.spread_bps
+            )));
+        }
         let levels = aggregator.routable_levels(instrument, side)?;
 
         let mut remaining = quantity;
@@ -358,6 +782,90 @@ impl SmartRouter {
             estimated_slippage_bps,
             reference_mid: nbbo.mid_price,
             legs,
+            mode: self.policy.mode,
+        })
+    }
+
+    /// Plans a single-venue paper route from an L1 top-of-book quote (used for TradFi equities,
+    /// ETFs, FX, and commodities that do not carry multi-venue crypto L2 order books).
+    pub fn plan_quote_order(
+        &mut self,
+        instrument: &InstrumentId,
+        side: Side,
+        quantity: f64,
+        bid: f64,
+        ask: f64,
+        venue_name: &str,
+    ) -> GalerResult<RoutePlan> {
+        if !quantity.is_finite() || quantity <= 0.0 {
+            return Err(GalerError::InvalidInput(
+                "order quantity must be finite and > 0".to_owned(),
+            ));
+        }
+        if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask <= 0.0 {
+            return Err(GalerError::InvalidInput(
+                "quote bid and ask must be finite and > 0".to_owned(),
+            ));
+        }
+        if bid > ask {
+            return Err(GalerError::RiskRejected(format!(
+                "crossed quote for {instrument}: bid {bid:.4} > ask {ask:.4}"
+            )));
+        }
+        let fill_price = match side {
+            Side::Buy => ask,
+            Side::Sell => bid,
+        };
+        let total_notional = quantity * fill_price;
+        if !total_notional.is_finite() || total_notional > self.policy.max_order_notional {
+            return Err(GalerError::RiskRejected(format!(
+                "notional {:.2} exceeds max_order_notional {:.2}",
+                total_notional, self.policy.max_order_notional
+            )));
+        }
+        let venue = VenueId::new(venue_name).or_else(|_| VenueId::new("paper"))?;
+        let fee_bps = 1.0_f64;
+        let total_fees = total_notional * (fee_bps / 10_000.0);
+        let net_vwap_price = match side {
+            Side::Buy => (total_notional + total_fees) / quantity,
+            Side::Sell => (total_notional - total_fees) / quantity,
+        };
+        let mid_price = (bid + ask) * 0.5;
+        let estimated_slippage_bps = if mid_price > 0.0 {
+            match side {
+                Side::Buy => ((net_vwap_price - mid_price) / mid_price) * 10_000.0,
+                Side::Sell => ((mid_price - net_vwap_price) / mid_price) * 10_000.0,
+            }
+        } else {
+            0.0
+        };
+        if estimated_slippage_bps > self.policy.max_slippage_bps {
+            return Err(GalerError::RiskRejected(format!(
+                "estimated slippage {:.2} bps exceeds max {:.2} bps",
+                estimated_slippage_bps, self.policy.max_slippage_bps
+            )));
+        }
+        let seq = self.alloc_seq();
+        Ok(RoutePlan {
+            plan_id: format!("plan-{seq:06}"),
+            instrument: instrument.clone(),
+            side,
+            requested_qty: quantity,
+            filled_qty: quantity,
+            vwap_price: fill_price,
+            net_vwap_price,
+            total_notional,
+            total_fees,
+            estimated_slippage_bps,
+            reference_mid: mid_price,
+            legs: vec![RouteLeg {
+                venue,
+                quantity,
+                expected_price: fill_price,
+                fee_bps,
+                expected_fee: total_fees,
+                latency_ms: 15,
+            }],
             mode: self.policy.mode,
         })
     }
@@ -529,6 +1037,45 @@ impl SmartRouter {
         Ok(receipt)
     }
 
+    /// Closes an open paper position at a live L1 quote (for TradFi equities/FX/commodities
+    /// without multi-venue L2 order books) so realized P&L reflects live market prices.
+    pub fn close_position_at_quote(
+        &mut self,
+        instrument: &InstrumentId,
+        bid: f64,
+        ask: f64,
+        venue_name: &str,
+        timestamp_ms: i64,
+    ) -> GalerResult<ExecutionReceipt> {
+        if self.policy.mode != ExecutionMode::Paper {
+            return Err(GalerError::RiskRejected(
+                "close_position_at_quote requires ExecutionMode::Paper".to_owned(),
+            ));
+        }
+        let (side, qty) = match self.positions.get(instrument.as_str()) {
+            Some(pos) if pos.net_qty.abs() > 1e-12 => {
+                let close_side = if pos.net_qty > 0.0 {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                (close_side, pos.net_qty.abs())
+            }
+            _ => {
+                return Err(GalerError::NotFound(format!(
+                    "no open paper position for {instrument}"
+                )));
+            }
+        };
+        let plan = self.plan_quote_order(instrument, side, qty, bid, ask, venue_name)?;
+        let receipt = self.execute_paper(&plan, timestamp_ms)?;
+        if let Some(pos) = self.positions.get_mut(instrument.as_str()) {
+            pos.stop_loss = None;
+            pos.take_profit = None;
+        }
+        Ok(receipt)
+    }
+
     pub fn evaluate_live_price(
         &mut self,
         aggregator: &LiquidityAggregator,
@@ -542,18 +1089,56 @@ impl SmartRouter {
 
         let mut receipts = Vec::new();
 
-        // 1. Evaluate all resting Limit/Stop orders for this instrument.
+        // 1. Evaluate all resting Limit, Stop, StopLimit, and TrailingStop orders for this instrument.
         let mut remaining = Vec::with_capacity(self.pending_orders.len());
         let mut triggered = Vec::new();
-        for order in self.pending_orders.drain(..) {
-            let should_trigger = order.instrument == *instrument
-                && match (order.kind, order.side) {
-                    (OrderKind::Limit, Side::Buy) => live_price <= order.trigger_price,
-                    (OrderKind::Limit, Side::Sell) => live_price >= order.trigger_price,
-                    (OrderKind::Stop, Side::Buy) => live_price >= order.trigger_price,
-                    (OrderKind::Stop, Side::Sell) => live_price <= order.trigger_price,
-                    (OrderKind::Market, _) => false,
-                };
+        for mut order in self.pending_orders.drain(..) {
+            if order.instrument != *instrument {
+                remaining.push(order);
+                continue;
+            }
+            let eff_type = order.effective_order_type();
+            let should_trigger = match (eff_type, order.side) {
+                (OrderType::Limit, Side::Buy) => live_price <= order.trigger_price,
+                (OrderType::Limit, Side::Sell) => live_price >= order.trigger_price,
+                (OrderType::Stop, Side::Buy) => live_price >= order.trigger_price,
+                (OrderType::Stop, Side::Sell) => live_price <= order.trigger_price,
+                (OrderType::StopLimit, Side::Buy) => {
+                    if !order.stop_triggered && live_price >= order.trigger_price {
+                        order.stop_triggered = true;
+                    }
+                    let lim = order.limit_price.unwrap_or(order.trigger_price);
+                    order.stop_triggered && live_price <= lim
+                }
+                (OrderType::StopLimit, Side::Sell) => {
+                    if !order.stop_triggered && live_price <= order.trigger_price {
+                        order.stop_triggered = true;
+                    }
+                    let lim = order.limit_price.unwrap_or(order.trigger_price);
+                    order.stop_triggered && live_price >= lim
+                }
+                (OrderType::TrailingStop, Side::Sell) => {
+                    let offset_frac = order.trailing_offset_bps.unwrap_or(50.0) / 10_000.0;
+                    let anchor = order
+                        .trailing_anchor_price
+                        .map_or(live_price, |prev_hi| prev_hi.max(live_price));
+                    order.trailing_anchor_price = Some(anchor);
+                    let dynamic_stop = (anchor * (1.0 - offset_frac)).max(1e-8);
+                    order.trigger_price = order.trigger_price.max(dynamic_stop);
+                    live_price <= order.trigger_price
+                }
+                (OrderType::TrailingStop, Side::Buy) => {
+                    let offset_frac = order.trailing_offset_bps.unwrap_or(50.0) / 10_000.0;
+                    let anchor = order
+                        .trailing_anchor_price
+                        .map_or(live_price, |prev_lo| prev_lo.min(live_price));
+                    order.trailing_anchor_price = Some(anchor);
+                    let dynamic_stop = anchor * (1.0 + offset_frac);
+                    order.trigger_price = order.trigger_price.min(dynamic_stop);
+                    live_price >= order.trigger_price
+                }
+                (OrderType::Market, _) => false,
+            };
             if should_trigger {
                 triggered.push(order);
             } else {
@@ -563,14 +1148,36 @@ impl SmartRouter {
         self.pending_orders = remaining;
 
         for order in triggered {
+            let eff_qty = if order.reduce_only {
+                let open_qty = self
+                    .positions
+                    .get(instrument.as_str())
+                    .map_or(0.0, |p| p.net_qty);
+                let reduces = match order.side {
+                    Side::Sell => open_qty > 1e-12,
+                    Side::Buy => open_qty < -1e-12,
+                };
+                if !reduces {
+                    continue;
+                }
+                order.quantity.min(open_qty.abs())
+            } else {
+                order.quantity
+            };
+            let eff_type = order.effective_order_type();
+            let eff_limit = order.limit_price.unwrap_or(order.trigger_price);
             let book_plan = self
-                .plan_order(aggregator, instrument, order.side, order.quantity)
+                .plan_order(aggregator, instrument, order.side, eff_qty)
                 .ok()
                 .filter(|plan| {
                     let rel_diff = (plan.vwap_price - live_price).abs() / live_price;
-                    let respects_limit = match (order.kind, order.side) {
-                        (OrderKind::Limit, Side::Buy) => plan.vwap_price <= order.trigger_price,
-                        (OrderKind::Limit, Side::Sell) => plan.vwap_price >= order.trigger_price,
+                    let respects_limit = match (eff_type, order.side) {
+                        (OrderType::Limit | OrderType::StopLimit, Side::Buy) => {
+                            plan.vwap_price <= eff_limit
+                        }
+                        (OrderType::Limit | OrderType::StopLimit, Side::Sell) => {
+                            plan.vwap_price >= eff_limit
+                        }
                         _ => true,
                     };
                     rel_diff <= 0.0025 && respects_limit
@@ -589,7 +1196,7 @@ impl SmartRouter {
                     self.synthetic_route_plan(
                         instrument,
                         order.side,
-                        order.quantity,
+                        eff_qty,
                         live_price,
                         &venue_hint,
                     )
@@ -877,5 +1484,229 @@ mod tests {
 
         // Closing again when flat returns NotFound.
         assert!(router.close_position_market(&agg, &inst, 4_000).is_err());
+    }
+
+    #[test]
+    fn plan_order_rejects_crossed_fresh_nbbo_and_filters_stale_crossed_books() {
+        let inst = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+
+        // 1. Fresh crossed books -> explicit RiskRejected
+        let mut crossed_agg = LiquidityAggregator::new();
+        crossed_agg.upsert_book(
+            VenueBook::new(
+                VenueId::new("binance").unwrap(),
+                inst.clone(),
+                vec![PriceLevel::new(95_050.0, 2.0).unwrap()],
+                vec![PriceLevel::new(95_055.0, 2.0).unwrap()],
+                2.0,
+                10,
+                5_000,
+            )
+            .unwrap(),
+        );
+        crossed_agg.upsert_book(
+            VenueBook::new(
+                VenueId::new("bybit").unwrap(),
+                inst.clone(),
+                vec![PriceLevel::new(95_000.0, 2.0).unwrap()],
+                vec![PriceLevel::new(95_010.0, 2.0).unwrap()],
+                2.0,
+                12,
+                5_000,
+            )
+            .unwrap(),
+        );
+        let mut router = SmartRouter::new(RiskPolicy::default());
+        let err = router.plan_order(&crossed_agg, &inst, Side::Buy, 0.5).unwrap_err();
+        assert!(
+            matches!(err, GalerError::RiskRejected(ref msg) if msg.contains("crossed NBBO")),
+            "expected RiskRejected on crossed NBBO, got: {err}"
+        );
+
+        // 2. Stale crossed secondary book (>1.5s older) -> filtered via fresh_books_for, routes cleanly on Binance only
+        let mut stale_agg = LiquidityAggregator::new();
+        stale_agg.upsert_book(
+            VenueBook::new(
+                VenueId::new("okx").unwrap(),
+                inst.clone(),
+                vec![PriceLevel::new(94_900.0, 2.0).unwrap()],
+                vec![PriceLevel::new(94_910.0, 2.0).unwrap()],
+                2.0,
+                12,
+                1_000,
+            )
+            .unwrap(),
+        );
+        stale_agg.upsert_book(
+            VenueBook::new(
+                VenueId::new("binance").unwrap(),
+                inst.clone(),
+                vec![PriceLevel::new(95_000.0, 2.0).unwrap()],
+                vec![PriceLevel::new(95_005.0, 2.0).unwrap()],
+                2.0,
+                10,
+                5_000,
+            )
+            .unwrap(),
+        );
+        let plan = router.plan_order(&stale_agg, &inst, Side::Buy, 0.5).unwrap();
+        assert_eq!(plan.legs.len(), 1);
+        assert_eq!(plan.legs.first().unwrap().venue.as_str(), "binance");
+        assert!((plan.vwap_price - 95_005.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plan_quote_order_supports_tradfi_l1_without_fake_crypto_books() {
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+        let mut router = SmartRouter::new(RiskPolicy::default());
+        let plan = router
+            .plan_quote_order(&nvda, Side::Buy, 10.0, 142.75, 142.85, "nasdaq")
+            .unwrap();
+        assert_eq!(plan.legs.len(), 1);
+        assert_eq!(plan.legs.first().unwrap().venue.as_str(), "nasdaq");
+        assert!((plan.vwap_price - 142.85).abs() < 1e-6);
+
+        // Crossed L1 quote rejected explicitly
+        assert!(
+            router
+                .plan_quote_order(&nvda, Side::Buy, 10.0, 143.00, 142.50, "nasdaq")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pro_orders_stop_limit_trailing_stop_reduce_only_post_only_partial_close_and_reverse() {
+        let inst = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let agg = sample_aggregator(&inst, 95_000.0, 95_005.0);
+        let mut router = SmartRouter::new(RiskPolicy::default());
+
+        // 1. Post-only buy limit crossing best ask (95_005) is rejected
+        assert!(
+            router
+                .place_pro_pending_order(
+                    ProOrderRequest {
+                        instrument: inst.clone(),
+                        side: Side::Buy,
+                        order_type: OrderType::Limit,
+                        quantity: 0.2,
+                        trigger_price: 95_010.0,
+                        limit_price: Some(95_010.0),
+                        time_in_force: TimeInForce::Gtc,
+                        reduce_only: false,
+                        post_only: true,
+                        trailing_offset_bps: None,
+                        stop_loss: None,
+                        take_profit: None,
+                        timestamp_ms: 1_000,
+                    },
+                    Some((95_000.0, 95_005.0)),
+                )
+                .is_err()
+        );
+
+        // 2. Reduce-only sell when flat is rejected
+        assert!(
+            router
+                .place_pro_pending_order(
+                    ProOrderRequest {
+                        instrument: inst.clone(),
+                        side: Side::Sell,
+                        order_type: OrderType::Limit,
+                        quantity: 0.2,
+                        trigger_price: 96_000.0,
+                        limit_price: Some(96_000.0),
+                        time_in_force: TimeInForce::Gtc,
+                        reduce_only: true,
+                        post_only: false,
+                        trailing_offset_bps: None,
+                        stop_loss: None,
+                        take_profit: None,
+                        timestamp_ms: 1_000,
+                    },
+                    None,
+                )
+                .is_err()
+        );
+
+        // 3. Stop-Limit buy: triggers at 96_000, fills only when price <= 96_100
+        let _sl_ord = router
+            .place_pro_pending_order(
+                ProOrderRequest {
+                    instrument: inst.clone(),
+                    side: Side::Buy,
+                    order_type: OrderType::StopLimit,
+                    quantity: 0.5,
+                    trigger_price: 96_000.0,
+                    limit_price: Some(96_100.0),
+                    time_in_force: TimeInForce::Gtc,
+                    reduce_only: false,
+                    post_only: false,
+                    trailing_offset_bps: None,
+                    stop_loss: None,
+                    take_profit: None,
+                    timestamp_ms: 1_000,
+                },
+                None,
+            )
+            .unwrap();
+        // Gap past limit (96_250) arms stop_triggered but does NOT fill above 96_100
+        assert!(router.evaluate_live_price(&agg, &inst, 96_250.0, 2_000).is_empty());
+        assert!(router.pending_orders.first().unwrap().stop_triggered);
+        // Pulls back to 96_050 (<= 96_100) -> fills!
+        let sl_fills = router.evaluate_live_price(&agg, &inst, 96_050.0, 3_000);
+        assert_eq!(sl_fills.len(), 1);
+        assert!((router.positions.get(inst.as_str()).unwrap().net_qty - 0.5).abs() < 1e-9);
+
+        // 4. Modify SL/TP on open position
+        let updated_pos = router
+            .modify_position_sl_tp(&inst, Some(Some(94_000.0)), Some(Some(102_000.0)))
+            .unwrap();
+        assert_eq!(updated_pos.stop_loss, Some(94_000.0));
+        assert_eq!(updated_pos.take_profit, Some(102_000.0));
+
+        // 5. Partial close 50% (0.25 BTC) preserves remaining 0.25 BTC + brackets
+        let p_rec = router
+            .partial_close_position(&agg, &inst, 0.25, None, 4_000)
+            .unwrap();
+        assert!((p_rec.filled_qty - 0.25).abs() < 1e-9);
+        assert!((router.positions.get(inst.as_str()).unwrap().net_qty - 0.25).abs() < 1e-9);
+        assert_eq!(router.positions.get(inst.as_str()).unwrap().stop_loss, Some(94_000.0));
+
+        // 6. Trailing Stop Sell (100 bps = 1%) ratchets up as price rallies to 100_000, triggers at 98_900
+        let _ts_ord = router
+            .place_pro_pending_order(
+                ProOrderRequest {
+                    instrument: inst.clone(),
+                    side: Side::Sell,
+                    order_type: OrderType::TrailingStop,
+                    quantity: 0.25,
+                    trigger_price: 96_000.0,
+                    limit_price: None,
+                    time_in_force: TimeInForce::Gtc,
+                    reduce_only: true,
+                    post_only: false,
+                    trailing_offset_bps: Some(100.0),
+                    stop_loss: None,
+                    take_profit: None,
+                    timestamp_ms: 4_500,
+                },
+                None,
+            )
+            .unwrap();
+        // Rally to 100_000 ratchets trailing stop up to 99_000 without triggering
+        assert!(router.evaluate_live_price(&agg, &inst, 100_000.0, 5_000).is_empty());
+        assert!((router.pending_orders.first().unwrap().trigger_price - 99_000.0).abs() < 1e-6);
+        // Drop to 98_900 triggers trailing stop and closes remaining 0.25 BTC
+        let ts_fills = router.evaluate_live_price(&agg, &inst, 98_900.0, 6_000);
+        assert_eq!(ts_fills.len(), 1);
+        assert!(router.positions.get(inst.as_str()).unwrap().net_qty.abs() < 1e-12);
+
+        // 7. Reverse position: open +0.4 BTC then reverse -> -0.4 BTC
+        let plan = router.plan_order(&agg, &inst, Side::Buy, 0.4).unwrap();
+        router.execute_paper(&plan, 7_000).unwrap();
+        let rev = router.reverse_position(&agg, &inst, None, 8_000).unwrap();
+        assert_eq!(rev.side, Side::Sell);
+        assert!((rev.filled_qty - 0.8).abs() < 1e-9);
+        assert!((router.positions.get(inst.as_str()).unwrap().net_qty + 0.4).abs() < 1e-9);
     }
 }

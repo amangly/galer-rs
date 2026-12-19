@@ -135,13 +135,31 @@ pub enum IconKind {
     Undo,
     Redo,
     Monitor,
-    // Left Drawing Rail
+    // Left Drawing Rail (all 26 drawing tools + rail controls, 100% distinct vector icons)
     Cursor,
     Trendline,
+    HLine,
+    Ray,
+    ExtendedLine,
+    VLine,
+    HRay,
+    CrossLine,
+    ParallelChannel,
     Fib,
+    FibExtension,
+    Fvg,
+    OrderBlock,
+    ShortPosition,
+    DatePriceRange,
+    AnchoredVwap,
     Brush,
     Rect,
+    Ellipse,
+    Triangle,
+    Arrow,
     Text,
+    Callout,
+    PriceLabel,
     Flag,
     Measure,
     Eraser,
@@ -189,6 +207,47 @@ pub enum IconKind {
     ChevronUp,
     StarFilled,
     Bolt,
+}
+
+/// Maps every drawing tool ID from `galer_drawings::catalog()` to its own unique,
+/// unmistakable monochrome vector [`IconKind`] (zero duplicate icons across all 26 tools).
+pub fn drawing_tool_icon(tool_id: &str) -> IconKind {
+    match tool_id {
+        // Lines (8)
+        "trendline" => IconKind::Trendline,
+        "hline" => IconKind::HLine,
+        "ray" => IconKind::Ray,
+        "extended-line" => IconKind::ExtendedLine,
+        "vline" => IconKind::VLine,
+        "hray" => IconKind::HRay,
+        "cross-line" => IconKind::CrossLine,
+        "channel" => IconKind::ParallelChannel,
+        // Fibonacci & Price Action (4)
+        "fib-retracement" => IconKind::Fib,
+        "fib-extension" => IconKind::FibExtension,
+        "fvg" => IconKind::Fvg,
+        "order-block" => IconKind::OrderBlock,
+        // Patterns (1)
+        "xabcd" => IconKind::Patterns,
+        // Measurements & Positions (4)
+        "long-position" => IconKind::LongShort,
+        "short-position" => IconKind::ShortPosition,
+        "date-price-range" => IconKind::DatePriceRange,
+        "anchored-vwap" => IconKind::AnchoredVwap,
+        // Shapes & Brushes (5)
+        "rect" => IconKind::Rect,
+        "ellipse" => IconKind::Ellipse,
+        "triangle" => IconKind::Triangle,
+        "brush" => IconKind::Brush,
+        "arrow" => IconKind::Arrow,
+        // Text & Annotations (3)
+        "text" => IconKind::Text,
+        "callout" => IconKind::Callout,
+        "price-label" => IconKind::PriceLabel,
+        // Icons / Markers (1)
+        "flag" => IconKind::Flag,
+        _ => IconKind::Trendline,
+    }
 }
 
 /// Renders a crisp monochrome vector icon of `size_px × size_px` in `color`.
@@ -405,23 +464,184 @@ fn paint_icon(kind: IconKind, bounds: Bounds<Pixels>, color: Rgba, window: &mut 
             c.circle(0.20, 0.80, 0.08, window);
             c.circle(0.80, 0.20, 0.08, window);
         }
+        IconKind::HLine => {
+            c.stroke(&[&[(0.12, 0.50), (0.42, 0.50)], &[(0.58, 0.50), (0.88, 0.50)]], window);
+            c.circle(0.50, 0.50, 0.08, window);
+        }
+        IconKind::Ray => {
+            c.stroke(
+                &[
+                    &[(0.22, 0.78), (0.82, 0.18)],
+                    &[(0.62, 0.18), (0.82, 0.18), (0.82, 0.38)],
+                ],
+                window,
+            );
+            c.circle(0.22, 0.78, 0.08, window);
+        }
+        IconKind::ExtendedLine => {
+            c.stroke(&[&[(0.12, 0.88), (0.88, 0.12)]], window);
+            c.circle(0.36, 0.64, 0.075, window);
+            c.circle(0.64, 0.36, 0.075, window);
+        }
+        IconKind::VLine => {
+            c.stroke(&[&[(0.50, 0.12), (0.50, 0.42)], &[(0.50, 0.58), (0.50, 0.88)]], window);
+            c.circle(0.50, 0.50, 0.08, window);
+        }
+        IconKind::HRay => {
+            c.stroke(
+                &[
+                    &[(0.22, 0.50), (0.84, 0.50)],
+                    &[(0.70, 0.36), (0.84, 0.50), (0.70, 0.64)],
+                ],
+                window,
+            );
+            c.circle(0.22, 0.50, 0.08, window);
+        }
+        IconKind::CrossLine => {
+            c.stroke(
+                &[
+                    &[(0.14, 0.50), (0.42, 0.50)],
+                    &[(0.58, 0.50), (0.86, 0.50)],
+                    &[(0.50, 0.14), (0.50, 0.42)],
+                    &[(0.50, 0.58), (0.50, 0.86)],
+                ],
+                window,
+            );
+            c.circle(0.50, 0.50, 0.08, window);
+        }
+        IconKind::ParallelChannel => {
+            c.stroke(
+                &[
+                    &[(0.16, 0.62), (0.70, 0.18)],
+                    &[(0.30, 0.82), (0.84, 0.38)],
+                ],
+                window,
+            );
+            c.circle(0.16, 0.62, 0.065, window);
+            c.circle(0.70, 0.18, 0.065, window);
+            c.circle(0.57, 0.60, 0.065, window);
+        }
         IconKind::Fib => {
             c.stroke(
                 &[
-                    &[(0.16, 0.24), (0.84, 0.24)],
-                    &[(0.16, 0.42), (0.84, 0.42)],
+                    &[(0.16, 0.22), (0.84, 0.22)],
+                    &[(0.16, 0.41), (0.84, 0.41)],
                     &[(0.16, 0.60), (0.84, 0.60)],
-                    &[(0.16, 0.78), (0.84, 0.78)],
+                    &[(0.16, 0.79), (0.84, 0.79)],
+                ],
+                window,
+            );
+            c.circle(0.24, 0.79, 0.06, window);
+            c.circle(0.76, 0.22, 0.06, window);
+        }
+        IconKind::FibExtension => {
+            c.stroke(
+                &[
+                    &[(0.14, 0.76), (0.38, 0.28), (0.54, 0.56)],
+                    &[(0.54, 0.22), (0.88, 0.22)],
+                    &[(0.54, 0.40), (0.88, 0.40)],
+                    &[(0.54, 0.58), (0.88, 0.58)],
                 ],
                 window,
             );
         }
+        IconKind::Fvg => {
+            c.rect(0.14, 0.18, 0.16, 0.24, window);
+            c.rect(0.14, 0.62, 0.16, 0.22, window);
+            c.rect(0.36, 0.36, 0.50, 0.28, window);
+            c.stroke(&[&[(0.42, 0.50), (0.80, 0.50)]], window);
+        }
+        IconKind::OrderBlock => {
+            c.rect(0.14, 0.46, 0.20, 0.36, window);
+            c.stroke(
+                &[
+                    &[(0.24, 0.32), (0.24, 0.46)],
+                    &[(0.34, 0.46), (0.86, 0.46)],
+                    &[(0.34, 0.82), (0.86, 0.82)],
+                    &[(0.44, 0.64), (0.78, 0.64)],
+                ],
+                window,
+            );
+        }
+        IconKind::ShortPosition => {
+            // Short projection: compact stop zone above entry, tall downward target arrow below
+            c.rect(0.20, 0.16, 0.60, 0.22, window);
+            c.stroke(
+                &[
+                    &[(0.12, 0.38), (0.88, 0.38)],
+                    &[(0.50, 0.44), (0.50, 0.84)],
+                    &[(0.34, 0.68), (0.50, 0.84), (0.66, 0.68)],
+                ],
+                window,
+            );
+            c.circle(0.20, 0.38, 0.065, window);
+        }
+        IconKind::DatePriceRange => {
+            c.rect(0.18, 0.18, 0.64, 0.64, window);
+            c.stroke(
+                &[
+                    &[(0.50, 0.26), (0.50, 0.74)],
+                    &[(0.40, 0.36), (0.50, 0.26), (0.60, 0.36)],
+                    &[(0.26, 0.50), (0.74, 0.50)],
+                    &[(0.64, 0.40), (0.74, 0.50), (0.64, 0.60)],
+                ],
+                window,
+            );
+        }
+        IconKind::AnchoredVwap => {
+            c.circle(0.20, 0.74, 0.08, window);
+            c.stroke(
+                &[&[(0.26, 0.70), (0.44, 0.58), (0.64, 0.46), (0.86, 0.24)]],
+                window,
+            );
+            c.stroke(&[&[(0.20, 0.20), (0.20, 0.64)]], window);
+        }
         IconKind::Brush => {
-            c.stroke(&[&[(0.14, 0.74), (0.34, 0.30), (0.52, 0.62), (0.70, 0.26), (0.86, 0.74)]], window);
+            // Angled artist paintbrush + flowing stroke (unmistakably distinct from Patterns M)
+            c.stroke(
+                &[
+                    &[(0.76, 0.16), (0.42, 0.52), (0.50, 0.60), (0.84, 0.24), (0.76, 0.16)],
+                    &[
+                        (0.42, 0.52),
+                        (0.30, 0.60),
+                        (0.22, 0.74),
+                        (0.16, 0.84),
+                        (0.32, 0.80),
+                        (0.46, 0.72),
+                        (0.50, 0.60),
+                    ],
+                ],
+                window,
+            );
         }
         IconKind::Rect => {
-            c.rect(0.18, 0.20, 0.64, 0.60, window);
-            c.stroke(&[&[(0.18, 0.50), (0.82, 0.50)]], window);
+            // Clean hollow shape rectangle with 4 subtle corner handles (zero middle bar!)
+            c.rect(0.18, 0.24, 0.64, 0.52, window);
+            c.circle(0.18, 0.24, 0.06, window);
+            c.circle(0.82, 0.76, 0.06, window);
+        }
+        IconKind::Ellipse => {
+            c.circle(0.50, 0.50, 0.32, window);
+            c.circle(0.18, 0.50, 0.06, window);
+            c.circle(0.82, 0.50, 0.06, window);
+        }
+        IconKind::Triangle => {
+            c.stroke(
+                &[&[(0.50, 0.18), (0.84, 0.80), (0.16, 0.80), (0.50, 0.18)]],
+                window,
+            );
+            c.circle(0.50, 0.18, 0.06, window);
+            c.circle(0.16, 0.80, 0.06, window);
+            c.circle(0.84, 0.80, 0.06, window);
+        }
+        IconKind::Arrow => {
+            c.stroke(
+                &[
+                    &[(0.20, 0.80), (0.80, 0.20)],
+                    &[(0.48, 0.20), (0.80, 0.20), (0.80, 0.52)],
+                ],
+                window,
+            );
         }
         IconKind::Text => {
             c.stroke(
@@ -432,6 +652,40 @@ fn paint_icon(kind: IconKind, bounds: Bounds<Pixels>, color: Rgba, window: &mut 
                 ],
                 window,
             );
+        }
+        IconKind::Callout => {
+            c.stroke(
+                &[
+                    &[
+                        (0.16, 0.20),
+                        (0.84, 0.20),
+                        (0.84, 0.64),
+                        (0.46, 0.64),
+                        (0.26, 0.84),
+                        (0.30, 0.64),
+                        (0.16, 0.64),
+                        (0.16, 0.20),
+                    ],
+                    &[(0.30, 0.38), (0.70, 0.38)],
+                    &[(0.30, 0.50), (0.58, 0.50)],
+                ],
+                window,
+            );
+        }
+        IconKind::PriceLabel => {
+            c.stroke(
+                &[&[
+                    (0.14, 0.50),
+                    (0.34, 0.26),
+                    (0.86, 0.26),
+                    (0.86, 0.74),
+                    (0.34, 0.74),
+                    (0.14, 0.50),
+                ]],
+                window,
+            );
+            c.circle(0.42, 0.50, 0.07, window);
+            c.stroke(&[&[(0.56, 0.50), (0.76, 0.50)]], window);
         }
         IconKind::Flag => {
             c.stroke(
@@ -742,12 +996,28 @@ fn paint_icon(kind: IconKind, bounds: Bounds<Pixels>, color: Rgba, window: &mut 
             );
         }
         IconKind::LongShort => {
-            c.rect(0.18, 0.18, 0.64, 0.30, window);
-            c.rect(0.18, 0.52, 0.64, 0.30, window);
-            c.stroke(&[&[(0.14, 0.50), (0.86, 0.50)]], window);
+            // Long projection: upward target arrow above entry line + compact stop box below
+            c.stroke(
+                &[
+                    &[(0.50, 0.56), (0.50, 0.16)],
+                    &[(0.34, 0.32), (0.50, 0.16), (0.66, 0.32)],
+                    &[(0.12, 0.62), (0.88, 0.62)],
+                ],
+                window,
+            );
+            c.rect(0.20, 0.62, 0.60, 0.22, window);
+            c.circle(0.20, 0.62, 0.065, window);
         }
         IconKind::Patterns => {
-            c.stroke(&[&[(0.14, 0.74), (0.34, 0.24), (0.52, 0.60), (0.70, 0.22), (0.86, 0.72)]], window);
+            c.stroke(
+                &[&[(0.14, 0.74), (0.34, 0.24), (0.52, 0.60), (0.70, 0.22), (0.86, 0.72)]],
+                window,
+            );
+            c.circle(0.14, 0.74, 0.055, window);
+            c.circle(0.34, 0.24, 0.055, window);
+            c.circle(0.52, 0.60, 0.055, window);
+            c.circle(0.70, 0.22, 0.055, window);
+            c.circle(0.86, 0.72, 0.055, window);
         }
         IconKind::Workflow => {
             c.rect(0.14, 0.16, 0.24, 0.24, window);
@@ -834,5 +1104,42 @@ fn paint_icon(kind: IconKind, bounds: Bounds<Pixels>, color: Rgba, window: &mut 
                 window,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drawing_tool_icon;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn all_26_drawing_tools_and_parent_groups_have_distinct_icons() {
+        let catalog = galer_drawings::catalog();
+        assert_eq!(catalog.len(), 26);
+        let mut seen = BTreeSet::new();
+        for spec in &catalog {
+            let kind_dbg = format!("{:?}", drawing_tool_icon(&spec.id));
+            assert!(
+                seen.insert(kind_dbg.clone()),
+                "duplicate IconKind `{kind_dbg}` for drawing tool `{}`",
+                spec.id
+            );
+        }
+        assert_eq!(seen.len(), 26);
+
+        let parent_defaults = [
+            "trendline",
+            "fib-retracement",
+            "xabcd",
+            "long-position",
+            "rect",
+            "text",
+            "flag",
+        ];
+        let parent_icons: BTreeSet<String> = parent_defaults
+            .into_iter()
+            .map(|id| format!("{:?}", drawing_tool_icon(id)))
+            .collect();
+        assert_eq!(parent_icons.len(), 7);
     }
 }

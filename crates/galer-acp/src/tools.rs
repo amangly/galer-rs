@@ -1,4 +1,4 @@
-//! Unified Vela-grade Market Analysis, Chart Drawing, Indicator, Pine v6, Alert, and Execution
+//! Unified GALER institutional Market Analysis, Chart Drawing, Indicator, Pine v6, Alert, and Execution
 //! Tool-Calling Engine shared across:
 //! - Local BYOS AI CLIs (`Claude Code`, `Codex CLI`, `Gemini CLI`, `OpenCode`, custom ACP stdio)
 //! - In-process GALER Quant Coordinator & Specialist Swarm Workers
@@ -36,7 +36,7 @@ Operating Doctrine (TradingAgents Committee + Technical Analyst + Pre-Trade Risk
 1. Pure Structure First: Classify regime (Trending Bull, Trending Bear, Range/Compression, Exhaustion) from live OHLCV pivots, EMA9/20/50/200, VWAP, Supertrend(10,3), RSI(14), MACD, CVD, ATR(14), and SMC Fair Value Gaps / Order Blocks. Never invent prices or indicators.
 2. Adversarial Bull vs. Bear Scenarios: Always weigh both sides with exact trigger levels, structural invalidation prices, and probability-weighted scenarios.
 3. Strict Risk & Sizing Discipline: Never endorse a trade without an explicit ATR/structural Stop Loss, >= 2.0R asymmetric target, 1% equity risk position sizing, and 4-venue NBBO spread/slippage check.
-4. Active Charting Mandate (Vela Parity): Whenever asked to analyze a chart, put lines, mark S/R, draw trendlines/channels/Fibs/FVG/Order Blocks/trade setups, attach indicators, run Pine v6, or set alerts, ALWAYS emit concrete `galer-tools` JSON calls anchored to exact live `price` and `barOffset` values from the market snapshot.";
+4. Active Charting Mandate (GALER Live Chart): Whenever asked to analyze a chart, put lines, mark S/R, draw trendlines/channels/Fibs/FVG/Order Blocks/trade setups, attach indicators, run Pine v6, or set alerts, ALWAYS emit concrete `galer-tools` JSON calls anchored to exact live `price` and `barOffset` values from the market snapshot.";
 
 /// Locally installed expert-trader `SKILL.md` discovered from `~/.agents/skills/` or `~/.claude/skills/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +267,7 @@ fn core_tool_definitions_json() -> Value {
         },
         {
             "name": "draw_position",
-            "description": "Plot a TradingView/Vela Long Position or Short Position risk-reward projection box on the chart.",
+            "description": "Plot a GALER Long Position or Short Position risk-reward projection box on the chart.",
             "inputSchema": {
                 "type": "object",
                 "required": ["direction", "entryPrice", "targetPrice"],
@@ -329,7 +329,7 @@ fn core_tool_definitions_json() -> Value {
         },
         {
             "name": "add_indicator",
-            "description": "Attach any of GALER's 27 LuxAlgo/Vela indicators (e.g. ema-9, ema-20, ema-50, ema-200, sma-20, supertrend, ichimoku, psar, bb-20, kc-20, dc-20, atr-14, rsi-14, macd, stoch-rsi, adx-14, cci-20, vwap, obv, cvd, mfi-14, smc-swings, smc-fvg, smc-ob).",
+            "description": "Attach any of GALER's 27 institutional indicators (e.g. ema-9, ema-20, ema-50, ema-200, sma-20, supertrend, ichimoku, psar, bb-20, kc-20, dc-20, atr-14, rsi-14, macd, stoch-rsi, adx-14, cci-20, vwap, obv, cvd, mfi-14, smc-swings, smc-fvg, smc-ob).",
             "inputSchema": {
                 "type": "object",
                 "required": ["slug"],
@@ -979,7 +979,7 @@ pub fn build_byos_tool_context_for_prompt(
     // Tool-calling protocol instructions for BYOS CLIs
     out.push_str("\n=== GALER TOOL-CALLING PROTOCOL ===\n");
     out.push_str(
-        "You are operating inside GALER (a native trading workstation like Vela). \
+        "You are operating inside GALER (a native institutional trading workstation). \
 You CAN directly draw on the live chart, switch symbols/timeframes, add/remove indicators, \
 run Pine Script v6 backtests, set alerts, capture chart snapshots, and plan/place paper orders by emitting a fenced JSON block \
 tagged `galer-tools` containing an array of tool calls:\n\
@@ -1006,7 +1006,7 @@ PLUG-AND-PLAY RULES:\n\
 2. ALWAYS make ONE clear AI decision (`BUY`, `SELL`, or `WAIT`) — never punt the Buy vs Sell choice back to the user! Keep prose ULTRA-CONCISE (4–5 tight lines: AI Decision & Call with Entry/SL/TP/Size, Why, Key Levels, Liquidity). Never dump raw telemetry walls or file paths.\n\
 3. If emitting an interactive `galer-quiz` JSON block after an analysis, put YOUR decisive recommended AI action as option `A` (`\"recommended\": true`), followed by conservative/alert/HTF alternatives — never competing Buy vs Sell buttons:\n\
 ```galer-quiz\n\
-{\"question\": \"AI Decision: BUY — confirm?\", \"options\": [{\"key\": \"A\", \"label\": \"Auto-Execute BUY\", \"description\": \"AI Pick @ entry with SL/TP\", \"action_prompt\": \"buy 0.5\", \"recommended\": true}, {\"key\": \"B\", \"label\": \"Half-Size BUY\", \"description\": \"Lower 0.5x risk\", \"action_prompt\": \"buy 0.25\"}, {\"key\": \"C\", \"label\": \"Wait & Alert\", \"description\": \"Alert on breakout\", \"action_prompt\": \"set alert\"}, {\"key\": \"D\", \"label\": \"Verify 1h Chart\", \"description\": \"Confirm higher TF\", \"action_prompt\": \"analyze what next move trends for 1h\"}]}\n\
+{\"question\": \"AI Decision: BUY — confirm?\", \"options\": [{\"key\": \"A\", \"label\": \"Auto-Execute BUY\", \"description\": \"AI Pick @ entry with SL/TP\", \"action_prompt\": \"execute buy 0.5 sl 45280.00 tp 46400.00\", \"recommended\": true}, {\"key\": \"B\", \"label\": \"Half-Size BUY\", \"description\": \"Lower 0.5x risk\", \"action_prompt\": \"execute buy 0.25 sl 45280.00 tp 46400.00\"}, {\"key\": \"C\", \"label\": \"Wait & Alert\", \"description\": \"Alert on breakout\", \"action_prompt\": \"set alert\"}, {\"key\": \"D\", \"label\": \"Verify 1h Chart\", \"description\": \"Confirm higher TF\", \"action_prompt\": \"analyze what next move trends for 1h\"}]}\n\
 ```\n",
     );
 
@@ -1169,7 +1169,7 @@ pub fn is_chart_drawing_tool(tool_name: &str) -> bool {
     )
 }
 
-/// Detects a canonical Vela/GALER chart timeframe from natural trader phrasing such as
+/// Detects a canonical GALER chart timeframe from natural trader phrasing such as
 /// `"15mins"`, `"15 min"`, `"15 minutes"`, `"15m"`, `"5m"`, `"1 hour"`, `"4h"`, `"daily"`, `"1w"`.
 pub fn detect_requested_timeframe(prompt: &str) -> Option<&'static str> {
     let lower = prompt.to_lowercase();
@@ -1263,6 +1263,316 @@ pub fn is_buy_sell_consultation(prompt: &str) -> bool {
                 || lower.contains("need to")
                 || lower.contains("level")
                 || lower.contains("zone")))
+}
+
+/// Returns `true` when the engine's feed source represents synthetic / offline seed data
+/// rather than live market candles.
+pub fn is_offline_feed_source(source: &str) -> bool {
+    let low = source.to_ascii_lowercase();
+    low.contains("offline")
+        || low.contains("seed")
+        || low.contains("synthetic")
+        || low.contains("simulated")
+        || low.contains("deterministic")
+        || low.contains("mock")
+        || low.contains("prng")
+}
+
+/// Structured order intent parsed from natural or AI-Pick action prompts
+/// (e.g. `"execute buy 1.281 BTCUSDT sl 88500.00 tp 96250.00"` or `"sell 0.5 ETHUSDT stop_loss=3200 take_profit=2800"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOrderIntent {
+    pub side: String,
+    pub quantity: f64,
+    pub symbol: Option<String>,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
+}
+
+fn parse_positive_price_token(raw: &str) -> Option<f64> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '$' | ',' | ';' | ')' | '(' | '[' | ']'))
+        .replace(',', "");
+    cleaned
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn format_order_px(px: f64) -> String {
+    if px.abs() > 0.0 && px.abs() < 10.0 {
+        format!("{px:.4}")
+    } else {
+        format!("{px:.2}")
+    }
+}
+
+/// Extracts side, quantity, optional symbol, and optional protective `stop_loss` / `take_profit`
+/// prices from an imperative order or AI Pick action prompt without confusing SL/TP prices for quantity.
+pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let has_side_or_route = has_word(&lower, "buy")
+        || has_word(&lower, "sell")
+        || has_word(&lower, "short")
+        || has_word(&lower, "long")
+        || has_word(&lower, "route")
+        || has_word(&lower, "execute");
+    if !has_side_or_route {
+        return None;
+    }
+
+    let side = if has_word(&lower, "sell") || has_word(&lower, "short") {
+        "sell".to_owned()
+    } else {
+        "buy".to_owned()
+    };
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut stop_loss: Option<f64> = None;
+    let mut take_profit: Option<f64> = None;
+    let mut quantity: Option<f64> = None;
+    let mut symbol: Option<String> = None;
+
+    let mut idx = 0_usize;
+    while idx < tokens.len() {
+        let Some(&tok) = tokens.get(idx) else {
+            break;
+        };
+        let norm = tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+            .to_ascii_lowercase();
+
+        // Inline `sl=1234`, `sl:1234`, `stop_loss=1234`, `stop-loss:1234`
+        if let Some(rest) = norm
+            .strip_prefix("sl=")
+            .or_else(|| norm.strip_prefix("sl:"))
+            .or_else(|| norm.strip_prefix("stop_loss="))
+            .or_else(|| norm.strip_prefix("stop_loss:"))
+            .or_else(|| norm.strip_prefix("stop-loss="))
+            .or_else(|| norm.strip_prefix("stop-loss:"))
+            .or_else(|| norm.strip_prefix("stoploss="))
+            .or_else(|| norm.strip_prefix("stoploss:"))
+        {
+            if let Some(px) = parse_positive_price_token(rest) {
+                stop_loss = Some(px);
+                idx += 1;
+                continue;
+            }
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                stop_loss = Some(px);
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Inline `tp=1234`, `tp:1234`, `take_profit=1234`, `take-profit:1234`
+        if let Some(rest) = norm
+            .strip_prefix("tp=")
+            .or_else(|| norm.strip_prefix("tp:"))
+            .or_else(|| norm.strip_prefix("take_profit="))
+            .or_else(|| norm.strip_prefix("take_profit:"))
+            .or_else(|| norm.strip_prefix("take-profit="))
+            .or_else(|| norm.strip_prefix("take-profit:"))
+            .or_else(|| norm.strip_prefix("takeprofit="))
+            .or_else(|| norm.strip_prefix("takeprofit:"))
+        {
+            if let Some(px) = parse_positive_price_token(rest) {
+                take_profit = Some(px);
+                idx += 1;
+                continue;
+            }
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                take_profit = Some(px);
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Space-separated `sl <px>`, `stop_loss <px>`, `stop loss <px>`
+        if matches!(norm.as_str(), "sl" | "stop_loss" | "stop-loss" | "stoploss") {
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                stop_loss = Some(px);
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if norm == "stop"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.trim_end_matches(':').eq_ignore_ascii_case("loss"))
+        {
+            if let Some(px_tok) = tokens.get(idx + 2)
+                && let Some(px) = parse_positive_price_token(px_tok)
+            {
+                stop_loss = Some(px);
+                idx += 3;
+                continue;
+            }
+            idx += 2;
+            continue;
+        }
+
+        // Space-separated `tp <px>`, `take_profit <px>`, `take profit <px>`
+        if matches!(
+            norm.as_str(),
+            "tp" | "take_profit" | "take-profit" | "takeprofit"
+        ) {
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                take_profit = Some(px);
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if norm == "take"
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.trim_end_matches(':').eq_ignore_ascii_case("profit"))
+        {
+            if let Some(px_tok) = tokens.get(idx + 2)
+                && let Some(px) = parse_positive_price_token(px_tok)
+            {
+                take_profit = Some(px);
+                idx += 3;
+                continue;
+            }
+            idx += 2;
+            continue;
+        }
+
+        if quantity.is_none()
+            && !tok.starts_with('$')
+            && let Some(q) = parse_positive_price_token(tok)
+        {
+            quantity = Some(q);
+            idx += 1;
+            continue;
+        }
+
+        let clean_sym = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.' | '!'));
+        let is_kw = matches!(
+            norm.as_str(),
+            "buy"
+                | "sell"
+                | "short"
+                | "long"
+                | "execute"
+                | "paper"
+                | "route"
+                | "plan"
+                | "market"
+                | "limit"
+                | "order"
+                | "place"
+                | "open"
+                | "at"
+                | "on"
+                | "for"
+                | "with"
+                | "across"
+                | "and"
+                | "in"
+                | "of"
+                | "size"
+                | "qty"
+                | "quantity"
+                | "entry"
+                | "stop"
+                | "loss"
+                | "take"
+                | "profit"
+                | "binance"
+                | "coinbase"
+                | "okx"
+                | "kraken"
+                | "bybit"
+        );
+        if symbol.is_none()
+            && !is_kw
+            && clean_sym.len() >= 2
+            && clean_sym.chars().any(|c| c.is_ascii_alphabetic())
+            && clean_sym
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-' || c == '_')
+        {
+            symbol = Some(clean_sym.to_owned());
+        }
+
+        idx += 1;
+    }
+
+    Some(ParsedOrderIntent {
+        side,
+        quantity: quantity.unwrap_or(0.5),
+        symbol,
+        stop_loss,
+        take_profit,
+    })
+}
+
+/// Best-effort instrument resolution helper shared across `galer-acp` modules.
+pub(crate) fn resolve_instrument_id_opt(engine: &GalerEngine, raw: &str) -> Option<InstrumentId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        return InstrumentId::new(trimmed).ok();
+    }
+    let upper = trimmed.to_uppercase();
+    for key in engine.quotes.keys() {
+        let sym_part = key.split_once(':').map_or(key.as_str(), |(_, s)| s);
+        if sym_part.eq_ignore_ascii_case(&upper) {
+            return InstrumentId::new(key).ok();
+        }
+    }
+    for (key, _) in engine.series_cache.keys() {
+        let sym_part = key.split_once(':').map_or(key.as_str(), |(_, s)| s);
+        if sym_part.eq_ignore_ascii_case(&upper) {
+            return InstrumentId::new(key).ok();
+        }
+    }
+    let mapped = match upper.as_str() {
+        "BTC" | "BTCUSDT" => "BINANCE:BTCUSDT",
+        "ETH" | "ETHUSDT" => "BINANCE:ETHUSDT",
+        "SOL" | "SOLUSDT" => "BINANCE:SOLUSDT",
+        "XRP" | "XRPUSDT" => "BINANCE:XRPUSDT",
+        "BNB" | "BNBUSDT" => "BINANCE:BNBUSDT",
+        "DOGE" | "DOGEUSDT" => "BINANCE:DOGEUSDT",
+        "AVAX" | "AVAXUSDT" => "BINANCE:AVAXUSDT",
+        "NVDA" => "NASDAQ:NVDA",
+        "AAPL" => "NASDAQ:AAPL",
+        "MSFT" => "NASDAQ:MSFT",
+        "TSLA" => "NASDAQ:TSLA",
+        "META" => "NASDAQ:META",
+        "AMZN" => "NASDAQ:AMZN",
+        "QQQ" => "NASDAQ:QQQ",
+        "SPY" => "NYSE:SPY",
+        "IWM" => "NYSE:IWM",
+        "EURUSD" => "FX:EURUSD",
+        "USDJPY" => "FX:USDJPY",
+        "GBPUSD" => "FX:GBPUSD",
+        "XAUUSD" | "GOLD" => "COMMODITY:XAUUSD",
+        "USOIL" | "OIL" => "COMMODITY:USOIL",
+        _ => return None,
+    };
+    InstrumentId::new(mapped).ok()
 }
 
 /// Returns `true` ONLY when the prompt is an imperative command to execute/route a paper order
@@ -1551,6 +1861,9 @@ pub fn build_ai_decision_quiz(
         "BUY" => {
             let sl = (close - stop_dist).max(0.01);
             let tp = close + stop_dist * 2.5;
+            let close_str = format_order_px(close);
+            let sl_str = format_order_px(sl);
+            let tp_str = format_order_px(tp);
             ChatQuiz {
                 question: format!("AI Decision: BUY {sym} ({tf}) — confirm?"),
                 options: vec![
@@ -1558,18 +1871,18 @@ pub fn build_ai_decision_quiz(
                         key: "A".to_owned(),
                         label: format!("Auto-Execute BUY ({qty:.3} {sym})"),
                         description: format!(
-                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close:.2} · SL ${sl:.2} · TP ${tp:.2} (2.5R)"
+                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close_str} · SL ${sl_str} · TP ${tp_str} (2.5R)"
                         ),
-                        action_prompt: format!("buy {qty:.3} {sym}"),
+                        action_prompt: format!("execute buy {qty:.3} {sym} sl {sl_str} tp {tp_str}"),
                         recommended: true,
                     },
                     ChatQuizOption {
                         key: "B".to_owned(),
                         label: format!("Conservative Half-Size BUY ({half_qty:.3} {sym})"),
                         description: format!(
-                            "Lower risk (0.5x size) · same SL ${sl:.2} / TP ${tp:.2}"
+                            "Lower risk (0.5x size) · same SL ${sl_str} / TP ${tp_str}"
                         ),
-                        action_prompt: format!("buy {half_qty:.3} {sym}"),
+                        action_prompt: format!("execute buy {half_qty:.3} {sym} sl {sl_str} tp {tp_str}"),
                         recommended: false,
                     },
                     ChatQuizOption {
@@ -1596,6 +1909,9 @@ pub fn build_ai_decision_quiz(
         "SELL" => {
             let sl = close + stop_dist;
             let tp = (close - stop_dist * 2.5).max(0.01);
+            let close_str = format_order_px(close);
+            let sl_str = format_order_px(sl);
+            let tp_str = format_order_px(tp);
             ChatQuiz {
                 question: format!("AI Decision: SELL {sym} ({tf}) — confirm?"),
                 options: vec![
@@ -1603,18 +1919,18 @@ pub fn build_ai_decision_quiz(
                         key: "A".to_owned(),
                         label: format!("Auto-Execute SELL ({qty:.3} {sym})"),
                         description: format!(
-                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close:.2} · SL ${sl:.2} · TP ${tp:.2} (2.5R)"
+                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close_str} · SL ${sl_str} · TP ${tp_str} (2.5R)"
                         ),
-                        action_prompt: format!("sell {qty:.3} {sym}"),
+                        action_prompt: format!("execute sell {qty:.3} {sym} sl {sl_str} tp {tp_str}"),
                         recommended: true,
                     },
                     ChatQuizOption {
                         key: "B".to_owned(),
                         label: format!("Conservative Half-Size SELL ({half_qty:.3} {sym})"),
                         description: format!(
-                            "Lower risk (0.5x short) · same SL ${sl:.2} / TP ${tp:.2}"
+                            "Lower risk (0.5x short) · same SL ${sl_str} / TP ${tp_str}"
                         ),
-                        action_prompt: format!("sell {half_qty:.3} {sym}"),
+                        action_prompt: format!("execute sell {half_qty:.3} {sym} sl {sl_str} tp {tp_str}"),
                         recommended: false,
                     },
                     ChatQuizOption {
@@ -1641,11 +1957,13 @@ pub fn build_ai_decision_quiz(
         _ => {
             let bullish_lean = tech.supertrend_bullish.unwrap_or(true);
             let trigger = if bullish_lean { res } else { sup };
-            let (lean_lbl, lean_cmd) = if bullish_lean {
-                ("BUY", "buy")
+            let (lean_lbl, lean_cmd, lean_sl, lean_tp) = if bullish_lean {
+                ("BUY", "buy", (close - stop_dist).max(0.01), close + stop_dist * 2.5)
             } else {
-                ("SELL", "sell")
+                ("SELL", "sell", close + stop_dist, (close - stop_dist * 2.5).max(0.01))
             };
+            let lean_sl_str = format_order_px(lean_sl);
+            let lean_tp_str = format_order_px(lean_tp);
             ChatQuiz {
                 question: format!("AI Decision: WAIT on {sym} ({tf}) — stay flat"),
                 options: vec![
@@ -1683,9 +2001,11 @@ pub fn build_ai_decision_quiz(
                         key: "D".to_owned(),
                         label: format!("Override: Half-Size {lean_lbl} ({half_qty:.3} {sym})"),
                         description: format!(
-                            "Enter reduced 0.5x {lean_lbl} despite WAIT recommendation"
+                            "Enter reduced 0.5x {lean_lbl} despite WAIT · SL ${lean_sl_str} / TP ${lean_tp_str}"
                         ),
-                        action_prompt: format!("{lean_cmd} {half_qty:.3} {sym}"),
+                        action_prompt: format!(
+                            "execute {lean_cmd} {half_qty:.3} {sym} sl {lean_sl_str} tp {lean_tp_str}"
+                        ),
                         recommended: false,
                     },
                 ],
@@ -2386,6 +2706,19 @@ fn execute_tool_call_inner(
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Update Chart", "chart:setSymbol", "Plan-only mode");
             }
+            let target_sym_pre = args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .and_then(|s| resolve_instrument_id(engine, s).ok())
+                .or_else(|| engine.active_symbol());
+            let target_tf_pre = args
+                .get("timeframe")
+                .and_then(Value::as_str)
+                .and_then(|t| Timeframe::parse(t).ok())
+                .unwrap_or_else(|| engine.active_timeframe());
+            let had_live_series = target_sym_pre
+                .as_ref()
+                .is_some_and(|s| engine.has_live_series(s, target_tf_pre));
             let mut changes = Vec::new();
             let mut badges = Vec::new();
             let mut symbol_changed = false;
@@ -2429,8 +2762,17 @@ fn execute_tool_call_inner(
                 changes.push(format!("range={rng}"));
                 badges.push(ToolMetricBadge::new("Range", rng, "neutral"));
             }
+            let needs_live_sync = symbol_changed && !had_live_series;
+            let is_synthetic = !had_live_series
+                || !engine.is_feed_live()
+                || is_offline_feed_source(&engine.live_feed_source);
+            if needs_live_sync {
+                badges.push(ToolMetricBadge::new("Feed", "Synthetic PRNG", "warn"));
+            }
             let detail = if changes.is_empty() {
                 "No changes applied".to_owned()
+            } else if needs_live_sync {
+                format!("{} · synthetic PRNG fallback pending live sync", changes.join(" · "))
             } else {
                 changes.join(" · ")
             };
@@ -2441,7 +2783,13 @@ fn execute_tool_call_inner(
                 detail.clone(),
             );
             tc.key_metrics = badges;
-            tc.output_json = json!({ "changes": changes, "symbolChanged": symbol_changed });
+            tc.output_json = json!({
+                "changes": changes,
+                "symbolChanged": symbol_changed,
+                "isSynthetic": is_synthetic,
+                "needsLiveSync": needs_live_sync,
+                "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
+            });
             ToolExecResult {
                 tool_call: tc,
                 summary: format!("Updated chart: {detail}."),
@@ -3507,7 +3855,7 @@ fn resolve_instrument_id(engine: &GalerEngine, raw: &str) -> Result<InstrumentId
 fn fetch_bars_for_symbol(
     engine: &mut GalerEngine,
     args: &Value,
-) -> Result<(InstrumentId, Timeframe, Vec<Bar>), String> {
+) -> Result<(InstrumentId, Timeframe, Vec<Bar>, bool), String> {
     let inst = match get_str_arg(args, &["symbol"]) {
         Some(raw) => resolve_instrument_id(engine, raw)?,
         None => match engine.active_symbol() {
@@ -3519,19 +3867,22 @@ fn fetch_bars_for_symbol(
         Some(raw) => Timeframe::parse(raw).map_err(|e| e.to_string())?,
         None => engine.active_timeframe(),
     };
+    let has_live = engine.has_live_series(&inst, tf);
+    let is_synthetic =
+        !has_live || !engine.is_feed_live() || is_offline_feed_source(&engine.live_feed_source);
     let bars: Vec<Bar> = engine
         .ensure_series(&inst, tf)
         .map_err(|e| e.to_string())?
         .iter()
         .collect();
-    Ok((inst, tf, bars))
+    Ok((inst, tf, bars, is_synthetic))
 }
 
-fn default_periods_and_rf(inst: &InstrumentId, args: &Value) -> (f64, f64) {
+fn default_periods_and_rf(inst: &InstrumentId, tf: Timeframe, args: &Value) -> (f64, f64) {
     let is_crypto = is_crypto_instrument(inst);
     let ppy = get_f64_arg(args, &["periodsPerYear", "periods_per_year"])
         .filter(|v| *v > 0.0)
-        .unwrap_or(if is_crypto { 365.0 } else { 252.0 });
+        .unwrap_or_else(|| crate::compute::periods_per_year_for_timeframe(tf.seconds, is_crypto));
     let rf = get_f64_arg(
         args,
         &["riskFreePct", "risk_free_pct", "riskFreeAnnualPct"],
@@ -3631,12 +3982,19 @@ fn display_labels_for_instruments(instruments: &[InstrumentId]) -> Vec<String> {
 }
 
 fn exec_compute_returns_risk(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
-    let (inst, tf, bars) = match fetch_bars_for_symbol(engine, args) {
+    let (inst, tf, bars, is_synthetic) = match fetch_bars_for_symbol(engine, args) {
         Ok(v) => v,
         Err(e) => return compute_failed_result("Returns & Risk", "tool:compute_returns_risk", e),
     };
-    let (ppy, rf) = default_periods_and_rf(&inst, args);
-    let rep = compute_extended_returns_risk(&bars, ppy, rf);
+    let (ppy, rf) = default_periods_and_rf(&inst, tf, args);
+    let mut rep = compute_extended_returns_risk(&bars, ppy, rf);
+    if is_synthetic {
+        rep.notes.push(format!(
+            "Synthetic PRNG fallback bars analyzed for {} ({}) — live candles not yet fetched.",
+            inst.as_str(),
+            tf.label()
+        ));
+    }
     let sym_short = inst.symbol_part();
 
     let dd_val = rep
@@ -3728,13 +4086,20 @@ fn exec_compute_returns_risk(engine: &mut GalerEngine, args: &Value) -> ToolExec
     tc.output_json = json!({
         "symbol": inst.as_str(),
         "timeframe": tf.label(),
+        "isSynthetic": is_synthetic,
+        "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
+    let synthetic_note = if is_synthetic {
+        " [Synthetic PRNG bars — not live market data]"
+    } else {
+        ""
+    };
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "{sym_short} ({}) Returns & Risk ({} bars): Total {:+.2}% · 20b {} · Vol {} · 95% VaR {} / CVaR {} · MaxDD {} · Sharpe {} · Sortino {} · Calmar {}.",
+            "{sym_short} ({}) Returns & Risk ({} bars): Total {:+.2}% · 20b {} · Vol {} · 95% VaR {} / CVaR {} · MaxDD {} · Sharpe {} · Sortino {} · Calmar {}.{synthetic_note}",
             tf.label(),
             rep.bar_count,
             rep.total_return_pct,
@@ -3754,7 +4119,7 @@ fn exec_compute_returns_risk(engine: &mut GalerEngine, args: &Value) -> ToolExec
 }
 
 fn exec_compute_beta_alpha(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
-    let (asset_inst, tf, asset_bars) = match fetch_bars_for_symbol(engine, args) {
+    let (asset_inst, tf, asset_bars, asset_synthetic) = match fetch_bars_for_symbol(engine, args) {
         Ok(v) => v,
         Err(e) => return compute_failed_result("Beta & Alpha", "tool:compute_beta_alpha", e),
     };
@@ -3764,12 +4129,25 @@ fn exec_compute_beta_alpha(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
         Ok(id) => id,
         Err(e) => return compute_failed_result("Beta & Alpha", "tool:compute_beta_alpha", e),
     };
+    let bench_has_live = engine.has_live_series(&bench_inst, tf);
+    let is_synthetic = asset_synthetic
+        || !bench_has_live
+        || !engine.is_feed_live()
+        || is_offline_feed_source(&engine.live_feed_source);
     let bench_bars: Vec<Bar> = match engine.ensure_series(&bench_inst, tf) {
         Ok(s) => s.iter().collect(),
         Err(e) => return compute_failed_result("Beta & Alpha", "tool:compute_beta_alpha", e.to_string()),
     };
-    let (ppy, rf) = default_periods_and_rf(&asset_inst, args);
-    let rep = compute_beta_alpha(&asset_bars, &bench_bars, ppy, rf);
+    let (ppy, rf) = default_periods_and_rf(&asset_inst, tf, args);
+    let mut rep = compute_beta_alpha(&asset_bars, &bench_bars, ppy, rf);
+    if is_synthetic {
+        rep.notes.push(format!(
+            "Synthetic PRNG fallback bars used for {} / {} ({}) — not live market data.",
+            asset_inst.as_str(),
+            bench_inst.as_str(),
+            tf.label()
+        ));
+    }
 
     let a_lbl = asset_inst.symbol_part();
     let b_lbl = bench_inst.symbol_part();
@@ -3827,18 +4205,21 @@ fn exec_compute_beta_alpha(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
         "symbol": asset_inst.as_str(),
         "benchmark": bench_inst.as_str(),
         "timeframe": tf.label(),
+        "isSynthetic": is_synthetic,
+        "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "{a_lbl} vs {b_lbl} ({} aligned returns): Beta {beta_str}, R² {}, Jensen's Alpha {}, Tracking Error {}, Information Ratio {}.",
+            "{a_lbl} vs {b_lbl} ({} aligned returns): Beta {beta_str}, R² {}, Jensen's Alpha {}, Tracking Error {}, Information Ratio {}.{}",
             rep.observations,
             fmt_opt_f(rep.r_squared, 3),
             fmt_opt_signed_pct(rep.alpha_annual_pct),
             fmt_opt_pct(rep.tracking_error_pct),
             fmt_opt_f(rep.information_ratio, 2),
+            if is_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -3868,8 +4249,13 @@ fn exec_compute_correlation(engine: &mut GalerEngine, args: &Value) -> ToolExecR
     let instruments = resolve_symbol_list(engine, args, 4);
     let labels = display_labels_for_instruments(&instruments);
 
+    let mut any_synthetic =
+        !engine.is_feed_live() || is_offline_feed_source(&engine.live_feed_source);
     let mut series: Vec<(String, Vec<f64>)> = Vec::with_capacity(instruments.len());
     for (inst, lbl) in instruments.iter().zip(labels.iter()) {
+        if !engine.has_live_series(inst, tf) {
+            any_synthetic = true;
+        }
         match engine.ensure_series(inst, tf) {
             Ok(s) => {
                 let closes: Vec<f64> = s.iter().map(|b| b.close).collect();
@@ -3963,15 +4349,18 @@ fn exec_compute_correlation(engine: &mut GalerEngine, args: &Value) -> ToolExecR
     tc.output_json = json!({
         "timeframe": tf.label(),
         "symbols": full_ids,
+        "isSynthetic": any_synthetic,
+        "dataSource": if any_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "Computed {m}x{m} {mode_lbl} correlation matrix across [{}] ({} aligned obs).",
+            "Computed {m}x{m} {mode_lbl} correlation matrix across [{}] ({} aligned obs).{}",
             rep.labels.join(", "),
             rep.observations,
+            if any_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -3980,7 +4369,7 @@ fn exec_compute_correlation(engine: &mut GalerEngine, args: &Value) -> ToolExecR
 }
 
 fn exec_compute_indicators_history(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
-    let (inst, tf, bars) = match fetch_bars_for_symbol(engine, args) {
+    let (inst, tf, bars, is_synthetic) = match fetch_bars_for_symbol(engine, args) {
         Ok(v) => v,
         Err(e) => {
             return compute_failed_result(
@@ -4065,13 +4454,15 @@ fn exec_compute_indicators_history(engine: &mut GalerEngine, args: &Value) -> To
     tc.output_json = json!({
         "symbol": inst.as_str(),
         "timeframe": tf.label(),
+        "isSynthetic": is_synthetic,
+        "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "{sym_short} ({}, {lookback}b window): ROC12 {}, BB %B {} (BW {}), Slow Stoch {stoch_str}, Z75 {}, RSI14 {}, ADX14 {}, {total_crosses} dated crossing event(s).",
+            "{sym_short} ({}, {lookback}b window): ROC12 {}, BB %B {} (BW {}), Slow Stoch {stoch_str}, Z75 {}, RSI14 {}, ADX14 {}, {total_crosses} dated crossing event(s).{}",
             tf.label(),
             fmt_opt_signed_pct(rep.roc_12),
             fmt_opt_f(rep.bb_percent_b, 2),
@@ -4079,6 +4470,7 @@ fn exec_compute_indicators_history(engine: &mut GalerEngine, args: &Value) -> To
             fmt_opt_f(rep.zscore_75, 2),
             fmt_opt_f(rep.rsi_14, 1),
             fmt_opt_f(rep.adx_14, 1),
+            if is_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -4167,12 +4559,17 @@ fn exec_compute_portfolio_risk(engine: &mut GalerEngine, args: &Value) -> ToolEx
     let all_crypto = insts.iter().all(is_crypto_instrument);
     let ppy = get_f64_arg(args, &["periodsPerYear", "periods_per_year"])
         .filter(|v| *v > 0.0)
-        .unwrap_or(if all_crypto { 365.0 } else { 252.0 });
+        .unwrap_or_else(|| crate::compute::periods_per_year_for_timeframe(tf.seconds, all_crypto));
     let rf = get_f64_arg(args, &["riskFreePct", "risk_free_pct", "riskFreeAnnualPct"])
         .unwrap_or(if all_crypto { 0.0 } else { 4.25 });
 
+    let mut any_synthetic =
+        !engine.is_feed_live() || is_offline_feed_source(&engine.live_feed_source);
     let mut holdings_data: Vec<(String, f64, Vec<f64>)> = Vec::with_capacity(parsed.len());
     for ((inst, w), lbl) in parsed.iter().zip(labels.iter()) {
+        if !engine.has_live_series(inst, tf) {
+            any_synthetic = true;
+        }
         match engine.ensure_series(inst, tf) {
             Ok(s) => {
                 let closes: Vec<f64> = s.iter().map(|b| b.close).collect();
@@ -4245,6 +4642,8 @@ fn exec_compute_portfolio_risk(engine: &mut GalerEngine, args: &Value) -> ToolEx
     tc.output_json = json!({
         "source": source,
         "timeframe": tf.label(),
+        "isSynthetic": any_synthetic,
+        "dataSource": if any_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
@@ -4292,12 +4691,17 @@ fn exec_optimize_portfolio(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
     let all_crypto = instruments.iter().all(is_crypto_instrument);
     let ppy = get_f64_arg(args, &["periodsPerYear", "periods_per_year"])
         .filter(|v| *v > 0.0)
-        .unwrap_or(if all_crypto { 365.0 } else { 252.0 });
+        .unwrap_or_else(|| crate::compute::periods_per_year_for_timeframe(tf.seconds, all_crypto));
     let rf = get_f64_arg(args, &["riskFreePct", "risk_free_pct", "riskFreeAnnualPct"])
         .unwrap_or(if all_crypto { 0.0 } else { 4.25 });
 
+    let mut any_synthetic =
+        !engine.is_feed_live() || is_offline_feed_source(&engine.live_feed_source);
     let mut series: Vec<(String, Vec<f64>)> = Vec::with_capacity(instruments.len());
     for (inst, lbl) in instruments.iter().zip(labels.iter()) {
+        if !engine.has_live_series(inst, tf) {
+            any_synthetic = true;
+        }
         match engine.ensure_series(inst, tf) {
             Ok(s) => {
                 let closes: Vec<f64> = s.iter().map(|b| b.close).collect();
@@ -4324,6 +4728,8 @@ fn exec_optimize_portfolio(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
         tc.error = Some(err.clone());
         tc.output_json = json!({
             "timeframe": tf.label(),
+            "isSynthetic": any_synthetic,
+            "dataSource": if any_synthetic { "synthetic_prng" } else { "live_cached" },
             "report": rep,
         });
         return ToolExecResult {
@@ -4383,6 +4789,8 @@ fn exec_optimize_portfolio(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
     });
     tc.output_json = json!({
         "timeframe": tf.label(),
+        "isSynthetic": any_synthetic,
+        "dataSource": if any_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
@@ -4394,7 +4802,7 @@ fn exec_optimize_portfolio(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "Optimized {} portfolio (Ledoit-Wolf shrinkage {:.2}, {} obs): [{}] · ExpRet {:+.2}% · Vol {:.2}% · Sharpe {}.",
+            "Optimized {} portfolio (Ledoit-Wolf shrinkage {:.2}, {} obs): [{}] · ExpRet {:+.2}% · Vol {:.2}% · Sharpe {}.{}",
             rep.method,
             rep.shrinkage,
             rep.observations,
@@ -4402,6 +4810,7 @@ fn exec_optimize_portfolio(engine: &mut GalerEngine, args: &Value) -> ToolExecRe
             rep.expected_return_pct,
             rep.volatility_pct,
             fmt_opt_f(rep.sharpe, 2),
+            if any_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -4579,7 +4988,7 @@ fn exec_eval_calc(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
 
     let mut vars: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut sym_label = String::new();
-    if let Ok((inst, _tf, bars)) = fetch_bars_for_symbol(engine, args) {
+    if let Ok((inst, _tf, bars, _is_synthetic)) = fetch_bars_for_symbol(engine, args) {
         sym_label = inst.as_str().to_owned();
         if !bars.is_empty() {
             vars.insert("closes".to_owned(), bars.iter().map(|b| b.close).collect());
@@ -4651,7 +5060,7 @@ fn exec_eval_calc(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
 fn exec_compute_position_size(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
     let tech = compute_live_technicals(engine);
     let (sym_short, fallback_close, fallback_atr) = match fetch_bars_for_symbol(engine, args) {
-        Ok((inst, _tf, bars)) => {
+        Ok((inst, _tf, bars, _is_synthetic)) => {
             let st = compute_market_structure(&bars);
             let c = bars.last().map_or(tech.close, |b| b.close);
             (inst.symbol_part().to_owned(), c, st.atr_14)
@@ -4787,7 +5196,7 @@ fn exec_compute_position_size(engine: &mut GalerEngine, args: &Value) -> ToolExe
 }
 
 fn exec_compute_regime_detection(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
-    let (inst, tf, bars) = match fetch_bars_for_symbol(engine, args) {
+    let (inst, tf, bars, is_synthetic) = match fetch_bars_for_symbol(engine, args) {
         Ok(v) => v,
         Err(e) => {
             return compute_failed_result("Regime Detection", "tool:compute_regime_detection", e);
@@ -4863,13 +5272,15 @@ fn exec_compute_regime_detection(engine: &mut GalerEngine, args: &Value) -> Tool
     tc.output_json = json!({
         "symbol": inst.as_str(),
         "timeframe": tf.label(),
+        "isSynthetic": is_synthetic,
+        "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "{sym_short} ({}) Regime: {} ({:.0}% conf) · ADX14 {} · BB BW {} · Squeeze {} · Strategy: {}.",
+            "{sym_short} ({}) Regime: {} ({:.0}% conf) · ADX14 {} · BB BW {} · Squeeze {} · Strategy: {}.{}",
             tf.label(),
             rep.regime,
             rep.confidence,
@@ -4877,6 +5288,7 @@ fn exec_compute_regime_detection(engine: &mut GalerEngine, args: &Value) -> Tool
             fmt_opt_pct(rep.bb_bandwidth_pct),
             if rep.squeeze_active { "ACTIVE" } else { "off" },
             rep.suggested_strategy_family,
+            if is_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -4885,13 +5297,13 @@ fn exec_compute_regime_detection(engine: &mut GalerEngine, args: &Value) -> Tool
 }
 
 fn exec_compute_scenario_analysis(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
-    let (inst, tf, bars) = match fetch_bars_for_symbol(engine, args) {
+    let (inst, tf, bars, is_synthetic) = match fetch_bars_for_symbol(engine, args) {
         Ok(v) => v,
         Err(e) => {
             return compute_failed_result("Scenario Analysis", "tool:compute_scenario_analysis", e);
         }
     };
-    let (ppy, rf) = default_periods_and_rf(&inst, args);
+    let (ppy, rf) = default_periods_and_rf(&inst, tf, args);
     let stop_mult = get_f64_arg(args, &["stopMult", "stop_mult"]).unwrap_or(1.5);
     let target_mult = get_f64_arg(args, &["targetMult", "target_mult"]).unwrap_or(2.5);
     let risk = compute_extended_returns_risk(&bars, ppy, rf);
@@ -4972,13 +5384,15 @@ fn exec_compute_scenario_analysis(engine: &mut GalerEngine, args: &Value) -> Too
     tc.output_json = json!({
         "symbol": inst.as_str(),
         "timeframe": tf.label(),
+        "isSynthetic": is_synthetic,
+        "dataSource": if is_synthetic { "synthetic_prng" } else { "live_cached" },
         "report": rep,
     });
 
     ToolExecResult {
         tool_call: tc,
         summary: format!(
-            "{sym_short} ({}) Scenarios @ ${:.2}: Bull ${:.2} ({:+.2}%) | Base ${:.2} ({:+.2}%) | Bear ${:.2} ({:+.2}%) · Skew {:.2}x · {:.2}R. Pre-mortem: {}",
+            "{sym_short} ({}) Scenarios @ ${:.2}: Bull ${:.2} ({:+.2}%) | Base ${:.2} ({:+.2}%) | Bear ${:.2} ({:+.2}%) · Skew {:.2}x · {:.2}R. Pre-mortem: {}{}",
             tf.label(),
             rep.current_price,
             rep.bull.target_price,
@@ -4990,6 +5404,7 @@ fn exec_compute_scenario_analysis(engine: &mut GalerEngine, args: &Value) -> Too
             rep.skew_ratio,
             rep.r_multiple,
             rep.pre_mortem_cause,
+            if is_synthetic { " [Synthetic PRNG bars]" } else { "" },
         ),
         pending_approval: None,
         symbol_changed: false,
@@ -6511,5 +6926,35 @@ Momentum favors continuation above $45,600.
         } else if decision_q.question.contains("AI Decision: SELL") {
             assert_eq!(pos_dir, "short");
         }
+    }
+
+    #[test]
+    fn parse_order_intent_extracts_side_qty_symbol_and_brackets_cleanly() {
+        let p1 = parse_order_intent("execute buy 1.281 BTCUSDT sl 88500.25 tp 96250.75").unwrap();
+        assert_eq!(p1.side, "buy");
+        assert!((p1.quantity - 1.281).abs() < 1e-9);
+        assert_eq!(p1.symbol.as_deref(), Some("BTCUSDT"));
+        assert_eq!(p1.stop_loss, Some(88_500.25));
+        assert_eq!(p1.take_profit, Some(96_250.75));
+
+        let p2 = parse_order_intent("sell 0.75 ETHUSDT stop_loss=$3,420.50 take_profit=$2,950.00").unwrap();
+        assert_eq!(p2.side, "sell");
+        assert!((p2.quantity - 0.75).abs() < 1e-9);
+        assert_eq!(p2.symbol.as_deref(), Some("ETHUSDT"));
+        assert_eq!(p2.stop_loss, Some(3_420.50));
+        assert_eq!(p2.take_profit, Some(2_950.00));
+
+        let p3 = parse_order_intent("buy 0.5 NVDA stop loss 120.50 take profit 155.25").unwrap();
+        assert_eq!(p3.side, "buy");
+        assert!((p3.quantity - 0.5).abs() < 1e-9);
+        assert_eq!(p3.symbol.as_deref(), Some("NVDA"));
+        assert_eq!(p3.stop_loss, Some(120.50));
+        assert_eq!(p3.take_profit, Some(155.25));
+
+        let p4 = parse_order_intent("route buy 0.5 paper").unwrap();
+        assert_eq!(p4.side, "buy");
+        assert!((p4.quantity - 0.5).abs() < 1e-9);
+        assert_eq!(p4.stop_loss, None);
+        assert_eq!(p4.take_profit, None);
     }
 }

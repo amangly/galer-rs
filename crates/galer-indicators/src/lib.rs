@@ -24,6 +24,199 @@ pub struct IndicatorPlot {
     pub values: ValueSeries,
 }
 
+/// Price source selector for parameterized indicators (`Close`, `HL2`, `HLC3`, `OHLC4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceSource {
+    #[default]
+    Close,
+    Hl2,
+    Hlc3,
+    Ohlc4,
+}
+
+impl PriceSource {
+    pub const ALL: [Self; 4] = [Self::Close, Self::Hl2, Self::Hlc3, Self::Ohlc4];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Close => "Close",
+            Self::Hl2 => "HL2",
+            Self::Hlc3 => "HLC3",
+            Self::Ohlc4 => "OHLC4",
+        }
+    }
+
+    pub fn extract(self, bar: &Bar) -> f64 {
+        match self {
+            Self::Close => bar.close,
+            Self::Hl2 => 0.5 * (bar.high + bar.low),
+            Self::Hlc3 => (bar.high + bar.low + bar.close) / 3.0,
+            Self::Ohlc4 => 0.25 * (bar.open + bar.high + bar.low + bar.close),
+        }
+    }
+
+    pub fn series(self, bars: &[Bar]) -> ValueSeries {
+        bars.iter().map(|b| Some(self.extract(b))).collect()
+    }
+}
+
+/// Editable indicator calculation & styling parameters (backwards-compatible via `#[serde(default)]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndicatorParams {
+    pub period: usize,
+    pub fast_period: usize,
+    pub slow_period: usize,
+    pub signal_period: usize,
+    pub std_dev: f64,
+    pub source: PriceSource,
+    pub color_hex: Option<u32>,
+    pub line_width: f32,
+}
+
+impl Default for IndicatorParams {
+    fn default() -> Self {
+        Self {
+            period: 14,
+            fast_period: 12,
+            slow_period: 26,
+            signal_period: 9,
+            std_dev: 2.0,
+            source: PriceSource::Close,
+            color_hex: None,
+            line_width: 1.5,
+        }
+    }
+}
+
+impl IndicatorParams {
+    /// Returns the canonical default parameter set for any built-in indicator `slug`.
+    pub fn for_slug(slug: &str) -> Self {
+        let mut p = Self::default();
+        match slug {
+            "ema-9" => {
+                p.period = 9;
+                p.color_hex = Some(0x0038_BDF8);
+            }
+            "ema-20" | "ema" => {
+                p.period = 20;
+                p.color_hex = Some(0x005C_DCF5);
+            }
+            "ema-50" => {
+                p.period = 50;
+                p.color_hex = Some(0x00FF_C060);
+            }
+            "ema-200" => {
+                p.period = 200;
+                p.color_hex = Some(0x00F4_72B6);
+            }
+            "sma-20" | "sma" => {
+                p.period = 20;
+                p.color_hex = Some(0x00B6_D2F9);
+            }
+            "sma-50" => {
+                p.period = 50;
+                p.color_hex = Some(0x00FB_BF24);
+            }
+            "sma-200" => {
+                p.period = 200;
+                p.color_hex = Some(0x00E8_79F9);
+            }
+            "wma-20" | "wma" => {
+                p.period = 20;
+                p.color_hex = Some(0x0081_8CF8);
+            }
+            "supertrend" => {
+                p.period = 10;
+                p.std_dev = 3.0;
+                p.color_hex = Some(0x0022_AB94);
+            }
+            "ichimoku" => {
+                p.period = 9;
+                p.fast_period = 26;
+                p.slow_period = 52;
+                p.color_hex = Some(0x0038_BDF8);
+            }
+            "psar" => {
+                p.std_dev = 0.02;
+                p.color_hex = Some(0x00FB_923C);
+            }
+            "bb-20" | "bb" => {
+                p.period = 20;
+                p.std_dev = 2.0;
+                p.color_hex = Some(0x006E_E2F6);
+            }
+            "kc-20" | "kc" => {
+                p.period = 20;
+                p.fast_period = 10;
+                p.std_dev = 2.0;
+                p.color_hex = Some(0x00A7_8BFA);
+            }
+            "dc-20" | "dc" => {
+                p.period = 20;
+                p.color_hex = Some(0x002D_D4BF);
+            }
+            "atr-14" | "atr" => {
+                p.period = 14;
+                p.color_hex = Some(0x00F5_9E0B);
+            }
+            "rsi-14" | "rsi" => {
+                p.period = 14;
+                p.color_hex = Some(0x00B6_D2F9);
+            }
+            "macd" => {
+                p.fast_period = 12;
+                p.slow_period = 26;
+                p.signal_period = 9;
+                p.color_hex = Some(0x0038_BDF8);
+            }
+            "stoch-rsi" | "stoch" => {
+                p.period = 14;
+                p.fast_period = 3;
+                p.slow_period = 3;
+                p.color_hex = Some(0x0038_BDF8);
+            }
+            "adx-14" | "adx" => {
+                p.period = 14;
+                p.color_hex = Some(0x00FB_BF24);
+            }
+            "cci-20" | "cci" => {
+                p.period = 20;
+                p.color_hex = Some(0x00C0_84FC);
+            }
+            "vwap" => {
+                p.std_dev = 1.0;
+                p.source = PriceSource::Hlc3;
+                p.color_hex = Some(0x00FF_8A1A);
+            }
+            "obv" => {
+                p.color_hex = Some(0x0038_BDF8);
+            }
+            "cvd" => {
+                p.color_hex = Some(0x0034_D399);
+            }
+            "mfi-14" | "mfi" => {
+                p.period = 14;
+                p.color_hex = Some(0x00A8_55F7);
+            }
+            "smc-swings" => {
+                p.period = 5;
+                p.color_hex = Some(0x0022_AB94);
+            }
+            "smc-fvg" => {
+                p.color_hex = Some(0x0034_D399);
+            }
+            "smc-ob" => {
+                p.period = 14;
+                p.color_hex = Some(0x0022_AB94);
+            }
+            _ => {}
+        }
+        p
+    }
+}
+
 fn meta(
     slug: &str,
     name: &str,
@@ -1308,21 +1501,64 @@ fn plot(name: &str, color_hex: u32, overlay: bool, values: ValueSeries) -> Indic
     }
 }
 
-/// Evaluates an indicator slug over a `BarSeries`.
+/// Evaluates an indicator slug over a `BarSeries` with default parameters.
 pub fn evaluate_slug(series: &BarSeries, slug: &str) -> Vec<IndicatorPlot> {
+    let params = IndicatorParams::for_slug(slug);
+    evaluate_with_params(series, slug, &params)
+}
+
+/// Evaluates an indicator `slug` over `series` honoring user-configured [`IndicatorParams`]
+/// (`period`, `fast_period`, `slow_period`, `signal_period`, `std_dev`, `source`, `color_hex`, `line_width`).
+pub fn evaluate_with_params(
+    series: &BarSeries,
+    slug: &str,
+    params: &IndicatorParams,
+) -> Vec<IndicatorPlot> {
     let bars: Vec<Bar> = series.iter().collect();
+    let period = params.period.max(1);
+    let fast_p = params.fast_period.max(1);
+    let slow_p = params.slow_period.max(1);
+    let sig_p = params.signal_period.max(1);
+    let mult = if params.std_dev.is_finite() && params.std_dev > 0.0 {
+        params.std_dev
+    } else {
+        2.0
+    };
+    let src = params.source.series(&bars);
+    let primary_color = |default_hex: u32| params.color_hex.unwrap_or(default_hex);
+
     match slug {
         // Trend
-        "ema-9" => vec![plot("EMA 9", 0x0038_BDF8, true, ema(&bars, 9))],
-        "ema-20" => vec![plot("EMA 20", 0x005C_DCF5, true, ema(&bars, 20))],
-        "ema-50" => vec![plot("EMA 50", 0x00FF_C060, true, ema(&bars, 50))],
-        "ema-200" => vec![plot("EMA 200", 0x00F4_72B6, true, ema(&bars, 200))],
-        "sma-20" => vec![plot("SMA 20", 0x00B6_D2F9, true, sma(&bars, 20))],
-        "sma-50" => vec![plot("SMA 50", 0x00FB_BF24, true, sma(&bars, 50))],
-        "sma-200" => vec![plot("SMA 200", 0x00E8_79F9, true, sma(&bars, 200))],
-        "wma-20" => vec![plot("WMA 20", 0x0081_8CF8, true, wma(&bars, 20))],
+        "ema-9" | "ema-20" | "ema-50" | "ema-200" | "ema" => {
+            let def_col = IndicatorParams::for_slug(slug)
+                .color_hex
+                .unwrap_or(0x005C_DCF5);
+            vec![plot(
+                &format!("EMA {period}"),
+                primary_color(def_col),
+                true,
+                ema_values(&src, period),
+            )]
+        }
+        "sma-20" | "sma-50" | "sma-200" | "sma" => {
+            let def_col = IndicatorParams::for_slug(slug)
+                .color_hex
+                .unwrap_or(0x00B6_D2F9);
+            vec![plot(
+                &format!("SMA {period}"),
+                primary_color(def_col),
+                true,
+                sma_values(&src, period),
+            )]
+        }
+        "wma-20" | "wma" => vec![plot(
+            &format!("WMA {period}"),
+            primary_color(0x0081_8CF8),
+            true,
+            wma_values(&src, period),
+        )],
         "supertrend" => {
-            let (st, dir) = supertrend(&bars, 10, 3.0);
+            let (st, dir) = supertrend(&bars, period, mult);
             let mut bull = Vec::with_capacity(bars.len());
             let mut bear = Vec::with_capacity(bars.len());
             for (v_opt, d_opt) in st.into_iter().zip(dir) {
@@ -1342,108 +1578,198 @@ pub fn evaluate_slug(series: &BarSeries, slug: &str) -> Vec<IndicatorPlot> {
                 }
             }
             vec![
-                plot("Supertrend Bull", 0x0022_AB94, true, bull),
+                plot("Supertrend Bull", primary_color(0x0022_AB94), true, bull),
                 plot("Supertrend Bear", 0x00F9_5F6B, true, bear),
             ]
         }
         "ichimoku" => {
-            let (tenkan, kijun, span_a, span_b) = ichimoku(&bars, 9, 26, 52);
+            let (tenkan, kijun, span_a, span_b) = ichimoku(&bars, period, fast_p, slow_p);
             vec![
-                plot("Tenkan-sen", 0x0038_BDF8, true, tenkan),
+                plot("Tenkan-sen", primary_color(0x0038_BDF8), true, tenkan),
                 plot("Kijun-sen", 0x00F9_5F6B, true, kijun),
                 plot("Senkou Span A", 0x0022_AB94, true, span_a),
                 plot("Senkou Span B", 0x00F5_9E0B, true, span_b),
             ]
         }
-        "psar" => vec![plot("Parabolic SAR", 0x00FB_923C, true, psar(&bars, 0.02, 0.2))],
+        "psar" => {
+            let step = if params.std_dev.is_finite() && params.std_dev > 0.0 && params.std_dev < 0.5 {
+                params.std_dev
+            } else {
+                0.02
+            };
+            vec![plot(
+                "Parabolic SAR",
+                primary_color(0x00FB_923C),
+                true,
+                psar(&bars, step, 0.2),
+            )]
+        }
 
         // Volatility
-        "bb-20" => {
-            let closes = close_series(&bars);
-            let (basis, upper, lower) = bollinger_values(&closes, 20, 2.0);
+        "bb-20" | "bb" => {
+            let (basis, upper, lower) = bollinger_values(&src, period, mult);
+            let band_col = primary_color(0x006E_E2F6);
             vec![
-                plot("BB Upper", 0x006E_E2F6, true, upper),
+                plot("BB Upper", band_col, true, upper),
                 plot("BB Basis", 0x0094_A3B8, true, basis),
-                plot("BB Lower", 0x006E_E2F6, true, lower),
+                plot("BB Lower", band_col, true, lower),
             ]
         }
-        "kc-20" => {
-            let (upper, basis, lower) = keltner(&bars, 20, 10, 2.0);
+        "kc-20" | "kc" => {
+            let basis = ema_values(&src, period);
+            let atr_vals = atr(&bars, fast_p);
+            let mut upper = Vec::with_capacity(bars.len());
+            let mut lower = Vec::with_capacity(bars.len());
+            for (b_opt, a_opt) in basis.iter().zip(atr_vals.iter()) {
+                match (*b_opt, *a_opt) {
+                    (Some(b), Some(a)) => {
+                        upper.push(Some(b + mult * a));
+                        lower.push(Some(b - mult * a));
+                    }
+                    _ => {
+                        upper.push(None);
+                        lower.push(None);
+                    }
+                }
+            }
+            let band_col = primary_color(0x00A7_8BFA);
             vec![
-                plot("KC Upper", 0x00A7_8BFA, true, upper),
+                plot("KC Upper", band_col, true, upper),
                 plot("KC Basis", 0x00C4_B5FD, true, basis),
-                plot("KC Lower", 0x00A7_8BFA, true, lower),
+                plot("KC Lower", band_col, true, lower),
             ]
         }
-        "dc-20" => {
-            let (upper, mid, lower) = donchian(&bars, 20);
+        "dc-20" | "dc" => {
+            let (upper, mid, lower) = donchian(&bars, period);
+            let band_col = primary_color(0x002D_D4BF);
             vec![
-                plot("DC Upper", 0x002D_D4BF, true, upper),
+                plot("DC Upper", band_col, true, upper),
                 plot("DC Mid", 0x0094_A3B8, true, mid),
-                plot("DC Lower", 0x002D_D4BF, true, lower),
+                plot("DC Lower", band_col, true, lower),
             ]
         }
-        "atr-14" => vec![plot("ATR 14", 0x00F5_9E0B, false, atr(&bars, 14))],
+        "atr-14" | "atr" => vec![plot(
+            &format!("ATR {period}"),
+            primary_color(0x00F5_9E0B),
+            false,
+            atr(&bars, period),
+        )],
 
         // Momentum
-        "rsi-14" => vec![plot("RSI 14", 0x00B6_D2F9, false, rsi(&bars, 14))],
+        "rsi-14" | "rsi" => vec![plot(
+            &format!("RSI {period}"),
+            primary_color(0x00B6_D2F9),
+            false,
+            rsi_values(&src, period),
+        )],
         "macd" => {
-            let (line, sig, hist) = macd(&bars, 12, 26, 9);
+            let (line, sig, hist) = macd_values(&src, fast_p, slow_p, sig_p);
             vec![
-                plot("MACD", 0x0038_BDF8, false, line),
+                plot("MACD", primary_color(0x0038_BDF8), false, line),
                 plot("MACD Signal", 0x00FB_923C, false, sig),
                 plot("MACD Hist", 0x0022_AB94, false, hist),
             ]
         }
-        "stoch-rsi" => {
-            let (k, d) = stoch_rsi(&bars, 14, 14, 3, 3);
+        "stoch-rsi" | "stoch" => {
+            let r = rsi_values(&src, period);
+            let hi = highest_values(&r, period);
+            let lo = lowest_values(&r, period);
+            let mut raw_k = Vec::with_capacity(bars.len());
+            for ((r_opt, h_opt), l_opt) in r.iter().zip(hi.iter()).zip(lo.iter()) {
+                let val = match (*r_opt, *h_opt, *l_opt) {
+                    (Some(rv), Some(hv), Some(lv)) => {
+                        let span = hv - lv;
+                        if span <= 1e-12 {
+                            Some(50.0)
+                        } else {
+                            Some((((rv - lv) / span) * 100.0).clamp(0.0, 100.0))
+                        }
+                    }
+                    _ => None,
+                };
+                raw_k.push(val);
+            }
+            let k = sma_values(&raw_k, fast_p);
+            let d = sma_values(&k, slow_p);
             vec![
-                plot("StochRSI %K", 0x0038_BDF8, false, k),
+                plot("StochRSI %K", primary_color(0x0038_BDF8), false, k),
                 plot("StochRSI %D", 0x00FB_923C, false, d),
             ]
         }
-        "adx-14" => {
-            let (adx_l, plus_di, minus_di) = adx(&bars, 14);
+        "adx-14" | "adx" => {
+            let (adx_l, plus_di, minus_di) = adx(&bars, period);
             vec![
-                plot("ADX 14", 0x00FB_BF24, false, adx_l),
-                plot("+DI 14", 0x0022_AB94, false, plus_di),
-                plot("-DI 14", 0x00F9_5F6B, false, minus_di),
+                plot(&format!("ADX {period}"), primary_color(0x00FB_BF24), false, adx_l),
+                plot(&format!("+DI {period}"), 0x0022_AB94, false, plus_di),
+                plot(&format!("-DI {period}"), 0x00F9_5F6B, false, minus_di),
             ]
         }
-        "cci-20" => vec![plot("CCI 20", 0x00C0_84FC, false, cci(&bars, 20))],
+        "cci-20" | "cci" => vec![plot(
+            &format!("CCI {period}"),
+            primary_color(0x00C0_84FC),
+            false,
+            cci(&bars, period),
+        )],
 
         // Liquidity & Volume / Order Flow
         "vwap" => {
-            let (line, upper, lower) = vwap_bands(&bars, 1.0);
+            let mut line = Vec::with_capacity(bars.len());
+            let mut upper = Vec::with_capacity(bars.len());
+            let mut lower = Vec::with_capacity(bars.len());
+            let mut cum_pv = 0.0_f64;
+            let mut cum_p2v = 0.0_f64;
+            let mut cum_v = 0.0_f64;
+            for b in &bars {
+                let px = params.source.extract(b);
+                cum_pv += px * b.volume;
+                cum_p2v += px * px * b.volume;
+                cum_v += b.volume;
+                if cum_v > 0.0 {
+                    let v = cum_pv / cum_v;
+                    let sd = (cum_p2v / cum_v - v * v).max(0.0).sqrt();
+                    line.push(Some(v));
+                    upper.push(Some(v + mult * sd));
+                    lower.push(Some(v - mult * sd));
+                } else {
+                    line.push(Some(px));
+                    upper.push(Some(px));
+                    lower.push(Some(px));
+                }
+            }
             vec![
-                plot("VWAP", 0x00FF_8A1A, true, line),
-                plot("VWAP +1σ", 0x00FDBA74, true, upper),
-                plot("VWAP -1σ", 0x00FDBA74, true, lower),
+                plot("VWAP", primary_color(0x00FF_8A1A), true, line),
+                plot(&format!("VWAP +{mult:.1}σ"), 0x00FD_BA74, true, upper),
+                plot(&format!("VWAP -{mult:.1}σ"), 0x00FD_BA74, true, lower),
             ]
         }
-        "obv" => vec![plot("OBV", 0x0038_BDF8, false, obv(&bars))],
-        "cvd" => vec![plot("CVD", 0x0034_D399, false, cvd(&bars))],
-        "mfi-14" => vec![plot("MFI 14", 0x00A8_55F7, false, mfi(&bars, 14))],
+        "obv" => vec![plot("OBV", primary_color(0x0038_BDF8), false, obv(&bars))],
+        "cvd" => vec![plot("CVD", primary_color(0x0034_D399), false, cvd(&bars))],
+        "mfi-14" | "mfi" => vec![plot(
+            &format!("MFI {period}"),
+            primary_color(0x00A8_55F7),
+            false,
+            mfi(&bars, period),
+        )],
 
         // Structure / LuxAlgo SMC
         "smc-swings" => {
-            let (hi, lo) = smc_swings(&bars, 5);
+            let (hi, lo) = smc_swings(&bars, period);
             vec![
-                plot("Swing High", 0x0022_AB94, true, hi),
+                plot("Swing High", primary_color(0x0022_AB94), true, hi),
                 plot("Swing Low", 0x00F9_5F6B, true, lo),
             ]
         }
         "smc-fvg" => {
             let (bull, bear) = smc_fvg(&bars);
             vec![
-                plot("Bullish FVG", 0x0034_D399, true, bull),
+                plot("Bullish FVG", primary_color(0x0034_D399), true, bull),
                 plot("Bearish FVG", 0x00FB_7185, true, bear),
             ]
         }
         "smc-ob" => {
-            let (bull, bear) = smc_ob(&bars, 14);
+            let (bull, bear) = smc_ob(&bars, period);
             vec![
-                plot("Bullish OB", 0x0022_AB94, true, bull),
+                plot("Bullish OB", primary_color(0x0022_AB94), true, bull),
                 plot("Bearish OB", 0x00F9_5F6B, true, bear),
             ]
         }
@@ -1655,5 +1981,68 @@ mod tests {
         let vw = vwap_values(&data, &vols);
         // bar 1: (10*1 + 20*2) / 3 = 50/3
         assert!((vw.get(1).and_then(|v| *v).unwrap() - (50.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parameterized_indicators_respect_period_source_std_dev_and_color() {
+        let series = synthetic_market_series(120);
+
+        // Custom EMA period + HL2 source + color override
+        let custom_ema = IndicatorParams {
+            period: 13,
+            source: PriceSource::Hl2,
+            color_hex: Some(0x00AA_BBCC),
+            line_width: 2.25,
+            ..IndicatorParams::for_slug("ema-20")
+        };
+        let ema_default = evaluate_slug(&series, "ema-20");
+        let ema_custom = evaluate_with_params(&series, "ema-20", &custom_ema);
+        assert_eq!(ema_custom.len(), 1);
+        assert_eq!(ema_custom.first().unwrap().name, "EMA 13");
+        assert_eq!(ema_custom.first().unwrap().color_hex, 0x00AA_BBCC);
+        assert_ne!(
+            ema_default.first().unwrap().values.last(),
+            ema_custom.first().unwrap().values.last()
+        );
+
+        // Custom Bollinger Bands width (3.0σ vs 2.0σ)
+        let bb_wide = IndicatorParams {
+            period: 15,
+            std_dev: 3.0,
+            ..IndicatorParams::for_slug("bb-20")
+        };
+        let bb_def = evaluate_slug(&series, "bb-20");
+        let bb_custom = evaluate_with_params(&series, "bb-20", &bb_wide);
+        assert_eq!(bb_custom.len(), 3);
+        let def_spread = bb_def.first().unwrap().values.last().unwrap().unwrap()
+            - bb_def.get(2).unwrap().values.last().unwrap().unwrap();
+        let wide_spread = bb_custom.first().unwrap().values.last().unwrap().unwrap()
+            - bb_custom.get(2).unwrap().values.last().unwrap().unwrap();
+        assert!(wide_spread > def_spread * 1.15);
+
+        // Custom MACD fast/slow/signal periods
+        let macd_fast = IndicatorParams {
+            fast_period: 5,
+            slow_period: 13,
+            signal_period: 4,
+            ..IndicatorParams::for_slug("macd")
+        };
+        let m_def = evaluate_slug(&series, "macd");
+        let m_fast = evaluate_with_params(&series, "macd", &macd_fast);
+        assert_eq!(m_fast.len(), 3);
+        assert_ne!(
+            m_def.first().unwrap().values.last(),
+            m_fast.first().unwrap().values.last()
+        );
+
+        // Custom RSI period + HLC3 source
+        let rsi_7 = IndicatorParams {
+            period: 7,
+            source: PriceSource::Hlc3,
+            ..IndicatorParams::for_slug("rsi-14")
+        };
+        let r_custom = evaluate_with_params(&series, "rsi-14", &rsi_7);
+        assert_eq!(r_custom.first().unwrap().name, "RSI 7");
+        assert!(r_custom.first().unwrap().values.get(7).unwrap().is_some());
     }
 }

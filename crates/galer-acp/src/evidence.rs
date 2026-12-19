@@ -450,6 +450,59 @@ impl DecisionMemory {
         &self.decisions
     }
 
+    /// Total number of recorded decisions.
+    pub fn len(&self) -> usize {
+        self.decisions.len()
+    }
+
+    /// Returns `true` when no decisions have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.decisions.is_empty()
+    }
+
+    /// Count of unsettled (open) decisions awaiting price settlement.
+    pub fn open_count(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|d| d.settled_return_pct.is_none())
+            .count()
+    }
+
+    /// Count of decisions already settled against subsequent price moves.
+    pub fn settled_count(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|d| d.settled_return_pct.is_some())
+            .count()
+    }
+
+    /// Retains at most the most recent `max_records` decisions to keep persisted state bounded.
+    pub fn retain_recent(&mut self, max_records: usize) {
+        if self.decisions.len() > max_records {
+            let overflow = self.decisions.len().saturating_sub(max_records);
+            self.decisions.drain(0..overflow);
+        }
+    }
+
+    /// Serializes the full `DecisionMemory` ledger to pretty JSON for export / persistence.
+    pub fn export_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("decision memory export failed: {e}"))
+    }
+
+    /// Deserializes a `DecisionMemory` ledger from JSON, restoring monotonic `next_id`.
+    pub fn import_json(raw: &str) -> Result<Self, String> {
+        let mut mem: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("decision memory import failed: {e}"))?;
+        let max_seen = mem
+            .decisions
+            .iter()
+            .filter_map(|d| d.id.strip_prefix('d').and_then(|n| n.parse::<usize>().ok()))
+            .max()
+            .unwrap_or(0);
+        mem.next_id = mem.next_id.max(max_seen).max(mem.decisions.len());
+        Ok(mem)
+    }
+
     /// Settles every open (unsettled) decision matching `symbol` against `current_price`,
     /// recording realized return percentage and a concise post-trade lesson.
     ///
@@ -752,5 +805,63 @@ mod tests {
         let cited = store.citations_of("Reverse [e4-e2] and missing [e9]");
         assert_eq!(cited, vec!["e4", "e3", "e2", "e9"]);
         assert_eq!(store.missing_citations("Reverse [e4-e2] and missing [e9]"), vec!["e9"]);
+    }
+
+    #[test]
+    fn decision_memory_json_export_import_retain_and_counts_work() {
+        let mut mem = DecisionMemory::new();
+        assert!(mem.is_empty());
+        for idx in 1..=5 {
+            mem.record(DecisionRecord {
+                id: String::new(),
+                symbol: "BINANCE:BTCUSDT".to_owned(),
+                timeframe: "15m".to_owned(),
+                rating: "BUY".to_owned(),
+                horizon: "Intraday".to_owned(),
+                entry_price: 90_000.0 + (idx as f64) * 100.0,
+                stop_price: 89_000.0,
+                target_price: 94_000.0,
+                confidence_score: 70.0,
+                thesis_summary: format!("Setup #{idx}"),
+                evidence_ids: vec!["e1".to_owned()],
+                recorded_at_ms: idx * 1_000,
+                settled_return_pct: None,
+                lesson: None,
+            });
+        }
+        assert_eq!(mem.len(), 5);
+        assert_eq!(mem.open_count(), 5);
+        assert_eq!(mem.settled_count(), 0);
+
+        mem.retain_recent(3);
+        assert_eq!(mem.len(), 3);
+        assert_eq!(mem.all().first().unwrap().id, "d3");
+
+        let settled = mem.settle_against_price("BINANCE:BTCUSDT", 95_000.0);
+        assert_eq!(settled, 3);
+        assert_eq!(mem.open_count(), 0);
+        assert_eq!(mem.settled_count(), 3);
+
+        let raw = mem.export_json().unwrap();
+        let mut restored = DecisionMemory::import_json(&raw).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.settled_count(), 3);
+        let next_id = restored.record(DecisionRecord {
+            id: String::new(),
+            symbol: "NASDAQ:NVDA".to_owned(),
+            timeframe: "1D".to_owned(),
+            rating: "HOLD".to_owned(),
+            horizon: "Position".to_owned(),
+            entry_price: 140.0,
+            stop_price: 132.0,
+            target_price: 160.0,
+            confidence_score: 55.0,
+            thesis_summary: "Consolidation".to_owned(),
+            evidence_ids: vec!["e2".to_owned()],
+            recorded_at_ms: 9_000,
+            settled_return_pct: None,
+            lesson: None,
+        });
+        assert_eq!(next_id, "d6", "imported DecisionMemory must preserve monotonic next_id");
     }
 }

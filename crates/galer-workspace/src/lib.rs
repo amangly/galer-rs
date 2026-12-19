@@ -3,8 +3,9 @@ use galer_types::{
     InstrumentId, PriceStyle, SnapMode, Timeframe, ViewMode,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// Supported multi-chart grid layouts (1..=16 cells).
+/// Supported multi-chart grid layouts (1..=16 cells), including asymmetric Vela presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum GridLayout {
@@ -12,19 +13,31 @@ pub enum GridLayout {
     Single,
     SplitHorizontal,
     SplitVertical,
+    ThreeByOne,
+    TwoPlusOne,
+    OnePlusTwo,
     Grid2x2,
+    ThreePlusOne,
     Grid2x3,
+    ThreeByTwo,
+    FourByTwo,
     Grid3x3,
     Grid4x4,
 }
 
 impl GridLayout {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
         Self::Single,
         Self::SplitHorizontal,
         Self::SplitVertical,
+        Self::ThreeByOne,
+        Self::TwoPlusOne,
+        Self::OnePlusTwo,
         Self::Grid2x2,
+        Self::ThreePlusOne,
         Self::Grid2x3,
+        Self::ThreeByTwo,
+        Self::FourByTwo,
         Self::Grid3x3,
         Self::Grid4x4,
     ];
@@ -34,28 +47,78 @@ impl GridLayout {
             Self::Single => "1x1",
             Self::SplitHorizontal => "1x2",
             Self::SplitVertical => "2x1",
+            Self::ThreeByOne => "3x1",
+            Self::TwoPlusOne => "2+1",
+            Self::OnePlusTwo => "1+2",
             Self::Grid2x2 => "2x2",
+            Self::ThreePlusOne => "3+1",
             Self::Grid2x3 => "2x3",
+            Self::ThreeByTwo => "3x2",
+            Self::FourByTwo => "4x2",
             Self::Grid3x3 => "3x3",
             Self::Grid4x4 => "4x4",
         }
     }
 
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single (1x1)",
+            Self::SplitHorizontal => "Split Horizontal (1x2)",
+            Self::SplitVertical => "Split Vertical (2x1)",
+            Self::ThreeByOne => "Three Columns (3x1)",
+            Self::TwoPlusOne => "Two + One (2+1)",
+            Self::OnePlusTwo => "One + Two (1+2)",
+            Self::Grid2x2 => "Quad Grid (2x2)",
+            Self::ThreePlusOne => "Three + One (3+1)",
+            Self::Grid2x3 => "Six Grid (2x3)",
+            Self::ThreeByTwo => "Six Tall (3x2)",
+            Self::FourByTwo => "Eight Grid (4x2)",
+            Self::Grid3x3 => "Nine Grid (3x3)",
+            Self::Grid4x4 => "Sixteen Grid (4x4)",
+        }
+    }
+
+    /// Returns `(rows, cols)` bounding dimensions for this grid preset.
     pub const fn dimensions(self) -> (usize, usize) {
         match self {
             Self::Single => (1, 1),
             Self::SplitHorizontal => (1, 2),
             Self::SplitVertical => (2, 1),
+            Self::ThreeByOne => (1, 3),
+            Self::TwoPlusOne => (2, 2),
+            Self::OnePlusTwo => (2, 2),
             Self::Grid2x2 => (2, 2),
+            Self::ThreePlusOne => (2, 3),
             Self::Grid2x3 => (2, 3),
+            Self::ThreeByTwo => (3, 2),
+            Self::FourByTwo => (2, 4),
             Self::Grid3x3 => (3, 3),
             Self::Grid4x4 => (4, 4),
         }
     }
 
+    /// Alias for [`Self::dimensions`] returning `(rows, cols)`.
+    pub const fn rows_cols(self) -> (usize, usize) {
+        self.dimensions()
+    }
+
+    /// Exact chart cell count rendered by this layout (handles asymmetric presets accurately).
     pub const fn cell_count(self) -> usize {
-        let (r, c) = self.dimensions();
-        r * c
+        match self {
+            Self::Single => 1,
+            Self::SplitHorizontal | Self::SplitVertical => 2,
+            Self::ThreeByOne | Self::TwoPlusOne | Self::OnePlusTwo => 3,
+            Self::Grid2x2 | Self::ThreePlusOne => 4,
+            Self::Grid2x3 | Self::ThreeByTwo => 6,
+            Self::FourByTwo => 8,
+            Self::Grid3x3 => 9,
+            Self::Grid4x4 => 16,
+        }
+    }
+
+    /// Returns `true` for asymmetric multi-chart presets (`2+1`, `1+2`, `3+1`).
+    pub const fn is_asymmetric(self) -> bool {
+        matches!(self, Self::TwoPlusOne | Self::OnePlusTwo | Self::ThreePlusOne)
     }
 
     pub fn parse(spec: &str) -> GalerResult<Self> {
@@ -63,12 +126,23 @@ impl GridLayout {
             "1x1" | "single" => Ok(Self::Single),
             "1x2" | "split-horizontal" | "2h" => Ok(Self::SplitHorizontal),
             "2x1" | "split-vertical" | "2v" => Ok(Self::SplitVertical),
+            "3x1" | "three-by-one" | "3h" => Ok(Self::ThreeByOne),
+            "2+1" | "two-plus-one" => Ok(Self::TwoPlusOne),
+            "1+2" | "one-plus-two" => Ok(Self::OnePlusTwo),
             "2x2" | "grid-2x2" | "4" => Ok(Self::Grid2x2),
+            "3+1" | "three-plus-one" => Ok(Self::ThreePlusOne),
             "2x3" | "grid-2x3" | "6" => Ok(Self::Grid2x3),
+            "3x2" | "three-by-two" => Ok(Self::ThreeByTwo),
+            "4x2" | "four-by-two" | "8" => Ok(Self::FourByTwo),
             "3x3" | "grid-3x3" | "9" => Ok(Self::Grid3x3),
             "4x4" | "grid-4x4" | "16" => Ok(Self::Grid4x4),
             other => Err(GalerError::InvalidInput(format!("unknown layout: {other}"))),
         }
+    }
+
+    /// Convenience `Option`-returning lookup matching [`Self::id`] / [`Self::parse`].
+    pub fn from_str_id(spec: &str) -> Option<Self> {
+        Self::parse(spec).ok()
     }
 }
 
@@ -262,22 +336,29 @@ pub struct IndicatorTemplate {
     pub indicators: Vec<String>,
 }
 
-/// Trade journal note entry (`Journal` panel).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Trade journal note entry (`Journal` panel) with optional execution receipt & realized P&L link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub id: String,
     pub timestamp_ms: i64,
     pub symbol: String,
     pub tag: String,
     pub note: String,
+    #[serde(default)]
+    pub trade_id: Option<String>,
+    #[serde(default)]
+    pub realized_pnl: Option<f64>,
 }
 
-/// Watchlist container synced between right dock and tray popover.
+/// Watchlist container synced between right dock and tray popover, including per-symbol color flags.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Watchlist {
     pub id: String,
     pub name: String,
     pub symbols: Vec<InstrumentId>,
+    /// Optional color flag tag keyed by canonical `InstrumentId` string (e.g. `"red"`, `"green"`, `"amber"`, `"blue"`).
+    #[serde(default)]
+    pub flags: BTreeMap<String, String>,
 }
 
 /// Persisted desktop preferences mirroring `settings.json`.
@@ -503,6 +584,7 @@ impl WorkspaceDocument {
                 id: "wl-core".to_owned(),
                 name: "Global Liquidity".to_owned(),
                 symbols: vec![btc.clone(), eth, sol, nvda, aapl, eurusd, xauusd],
+                flags: BTreeMap::new(),
             },
             Watchlist {
                 id: "wl-crypto".to_owned(),
@@ -512,6 +594,7 @@ impl WorkspaceDocument {
                     InstrumentId::new("BINANCE:ETHUSDT")?,
                     InstrumentId::new("BINANCE:SOLUSDT")?,
                 ],
+                flags: BTreeMap::new(),
             },
         ];
 
@@ -586,6 +669,8 @@ impl WorkspaceDocument {
                 symbol: "BINANCE:BTCUSDT".to_owned(),
                 tag: "Liquidity Sweep".to_owned(),
                 note: "Monitored multi-venue NBBO tightening to 2.00 bps ahead of breakout.".to_owned(),
+                trade_id: None,
+                realized_pnl: None,
             }],
             pine_script_source: default_pine_source(),
             settings,
@@ -616,6 +701,22 @@ impl WorkspaceDocument {
     pub fn active_cell_mut(&mut self) -> Option<&mut ChartCell> {
         self.active_tab_mut().and_then(WorkspaceTab::active_cell_mut)
     }
+
+    pub fn active_watchlist(&self) -> Option<&Watchlist> {
+        self.watchlists
+            .iter()
+            .find(|w| w.id == self.active_watchlist_id)
+            .or_else(|| self.watchlists.first())
+    }
+
+    pub fn active_watchlist_mut(&mut self) -> Option<&mut Watchlist> {
+        let target_id = self.active_watchlist_id.clone();
+        if let Some(pos) = self.watchlists.iter().position(|w| w.id == target_id) {
+            self.watchlists.get_mut(pos)
+        } else {
+            self.watchlists.first_mut()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -632,5 +733,28 @@ mod tests {
         assert_eq!(doc.active_tab().unwrap().cells.len(), 16);
         doc.active_tab_mut().unwrap().set_layout(GridLayout::Single);
         assert_eq!(doc.active_tab().unwrap().cells.len(), 1);
+    }
+
+    #[test]
+    fn all_13_grid_layouts_including_asymmetric_presets_roundtrip() {
+        assert_eq!(GridLayout::ALL.len(), 13);
+        let mut doc = WorkspaceDocument::default_seeded().unwrap();
+        for layout in GridLayout::ALL {
+            assert_eq!(GridLayout::parse(layout.id()).unwrap(), layout);
+            assert_eq!(GridLayout::from_str_id(layout.id()), Some(layout));
+            assert!(!layout.label().is_empty());
+            doc.active_tab_mut().unwrap().set_layout(layout);
+            assert_eq!(doc.active_tab().unwrap().cells.len(), layout.cell_count());
+        }
+        assert_eq!(GridLayout::ThreeByOne.cell_count(), 3);
+        assert_eq!(GridLayout::TwoPlusOne.cell_count(), 3);
+        assert_eq!(GridLayout::OnePlusTwo.cell_count(), 3);
+        assert_eq!(GridLayout::ThreePlusOne.cell_count(), 4);
+        assert_eq!(GridLayout::ThreeByTwo.cell_count(), 6);
+        assert_eq!(GridLayout::FourByTwo.cell_count(), 8);
+        assert!(GridLayout::TwoPlusOne.is_asymmetric());
+        assert!(GridLayout::OnePlusTwo.is_asymmetric());
+        assert!(GridLayout::ThreePlusOne.is_asymmetric());
+        assert!(!GridLayout::Grid2x2.is_asymmetric());
     }
 }

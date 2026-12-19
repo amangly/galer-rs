@@ -1161,6 +1161,7 @@ mod tests {
                 label: None,
                 color_hex: 0x38C0FD,
                 locked: false,
+                style: galer_drawings::DrawingStyle::default(),
             },
             DrawingObject {
                 id: "d2".to_owned(),
@@ -1173,6 +1174,7 @@ mod tests {
                 label: None,
                 color_hex: 0xFF9800,
                 locked: false,
+                style: galer_drawings::DrawingStyle::default(),
             },
             DrawingObject {
                 id: "d3".to_owned(),
@@ -1185,6 +1187,7 @@ mod tests {
                 label: None,
                 color_hex: 0x2962FF,
                 locked: false,
+                style: galer_drawings::DrawingStyle::default(),
             },
             DrawingObject {
                 id: "d4".to_owned(),
@@ -1197,6 +1200,7 @@ mod tests {
                 label: None,
                 color_hex: 0x089981,
                 locked: false,
+                style: galer_drawings::DrawingStyle::default(),
             },
             DrawingObject {
                 id: "d5".to_owned(),
@@ -1206,6 +1210,7 @@ mod tests {
                 label: None,
                 color_hex: 0xA855F7,
                 locked: false,
+                style: galer_drawings::DrawingStyle::default(),
             },
         ];
         let refs: Vec<&DrawingObject> = objs.iter().collect();

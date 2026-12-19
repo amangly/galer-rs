@@ -23,26 +23,33 @@ pub mod popovers;
 pub mod state;
 
 use crate::chart::{
-    CanvasPaintData, OscillatorLine, RsiPaintData, compute_measure_badge, format_price,
-    hit_test_drawing, paint_gpui_chart, paint_rsi_subpane, to_gpui_rgba,
+    CanvasPaintData, ChartPaintOptions, ChartTradeOverlayLine, OscillatorLine, PriceScaleMode,
+    SubpaneSpec, TradeOverlayKind, compute_measure_badge, format_price,
+    hit_test_anchor_for_selection, hit_test_drawing_with_scale, hit_test_trade_overlay_line,
+    paint_gpui_chart_with_options, paint_stacked_subpanes, to_gpui_rgba,
 };
-use crate::icons::{IconKind, galer_logo, icon};
+use crate::icons::{IconKind, drawing_tool_icon, galer_logo, icon};
 use crate::state::{
     AgentSetupTab, AlertConditionKind, CanvasDrawing, CaptureRect, CompareOverlay, ConnectAgentTab,
-    IndicatorCategoryTab, InputStore, InputTarget, MeasureOverlay, OrderTicketState,
-    PendingDrawing, PopoverKind, QuantPanelView, SettingsTab, SymbolClassTab, WorkflowsScopeTab,
+    ContextMenuState, DrawingDragMode, IndicatorCategoryTab, InputStore, InputTarget,
+    MeasureOverlay, OrderTicketState, PendingDrawing, PopoverKind, QuantPanelView, SettingsTab,
+    StrategyTesterTab, SymbolClassTab, WorkflowsScopeTab,
 };
 use galer_acp::{
-    AcpAgent, AcpChatEntry, AgentOrchestrator, AgentProviderInfo, AsyncPromptPrep,
-    JsonRpcRequest, discover_subscription_agents,
+    AcpAgent, AcpChatEntry, AgentOrchestrator, AgentProviderInfo, AsyncPromptPrep, BgPromptJob,
+    JsonRpcRequest, McpClientKind, McpClientStatus, McpInstallPreview, TurnCancelHandle,
+    TurnStreamEvent, detect_mcp_clients, discover_subscription_agents, fetch_live_acp_registry,
 };
 use galer_data::{
-    LiveStreamHandle, fetch_live_24h_quotes, fetch_live_instrument_snapshot, fetch_live_klines,
-    fetch_live_secondary_venue_books, fetch_live_symbol_search, fetch_live_ticker_news,
-    start_live_ws_stream,
+    AvailableRelease, DEFAULT_RELEASE_REPO, LiveStreamHandle, UpdateStatus, check_github_release,
+    default_updates_dir, download_and_verify_update, fetch_live_24h_quotes,
+    fetch_live_instrument_snapshot, fetch_live_klines, fetch_live_secondary_venue_books,
+    fetch_live_symbol_search, fetch_live_ticker_news, fetch_older_candles,
+    launch_windows_installer, start_multi_venue_ws_stream,
 };
-use galer_drawings::{ChartPoint, DrawingKind, catalog as drawing_catalog};
-use galer_engine::GalerEngine;
+use galer_drawings::{ChartPoint, DrawingKind, DrawingStyle, LineStyle, catalog as drawing_catalog};
+use galer_engine::{FeedStatus, GalerEngine};
+use galer_indicators::IndicatorParams;
 use galer_render_cpu::{ChartScene, render_chart_cpu};
 use galer_router::RoutePlan;
 use galer_storage::GalerStorage;
@@ -56,10 +63,11 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,9 +83,11 @@ struct IndicatorCacheKey {
     last_close_bits: u64,
     indicators: Vec<String>,
     hidden_indicators: Vec<String>,
+    params_hash: u64,
 }
 
 struct CachedOscLine {
+    slug: String,
     name: String,
     color_hex: u32,
     values: Vec<Option<f64>>,
@@ -89,7 +99,6 @@ struct CachedCellIndicators {
     key: IndicatorCacheKey,
     overlay_lines: Vec<(u32, Vec<Option<f64>>)>,
     osc_lines: Vec<CachedOscLine>,
-    osc_titles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +106,8 @@ struct SmoothZoomState {
     cell_idx: usize,
     current_bars: f64,
     target_bars: f64,
+    anchor_x_frac: f32,
+    offset_residual: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +161,73 @@ pub(crate) fn advance_exponential_smooth(
     }
 }
 
+/// Visual status tone for the topbar market feed badge (never displays green `"LIVE"`
+/// when offline or synthetic sine-wave drift is active).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveBadgeTone {
+    Live,
+    Reconnecting,
+    Simulated,
+    Paused,
+}
+
+/// Validates that a cached [`RoutePlan`] still matches the active Order Panel ticket
+/// (exact instrument, side, and finite positive quantity).
+pub(crate) fn route_plan_matches_ticket(
+    plan: &RoutePlan,
+    active_symbol: &galer_types::InstrumentId,
+    expected_side: galer_types::Side,
+    qty: f64,
+) -> bool {
+    plan.instrument == *active_symbol
+        && plan.side == expected_side
+        && qty.is_finite()
+        && qty > 0.0
+        && (plan.requested_qty - qty).abs() <= 1e-6
+}
+
+/// Computes an honest topbar feed badge `(tone, label)` reflecting real WebSocket / exchange
+/// connectivity and [`FeedStatus`] vs reconnecting / simulated / offline / paused states.
+pub(crate) fn compute_live_badge(
+    live_streaming: bool,
+    offline_mode: bool,
+    feed_status: FeedStatus,
+    ws_stats: Option<galer_data::LiveStreamStats>,
+    live_feed_source: &str,
+) -> (LiveBadgeTone, String) {
+    if !live_streaming {
+        return (LiveBadgeTone::Paused, "PAUSED".to_owned());
+    }
+    if offline_mode || feed_status == FeedStatus::Offline {
+        return (LiveBadgeTone::Simulated, "SIM · OFFLINE".to_owned());
+    }
+    if ws_stats.is_some_and(|s| s.connected) {
+        let label = match ws_stats {
+            Some(st) if st.wire_latency_ms > 0 && st.msgs_per_sec > 0 => {
+                format!("WS · {}ms · {}/s", st.wire_latency_ms, st.msgs_per_sec)
+            }
+            Some(st) if st.wire_latency_ms > 0 => {
+                format!("WS · {}ms", st.wire_latency_ms)
+            }
+            _ => "WS · LIVE".to_owned(),
+        };
+        return (LiveBadgeTone::Live, label);
+    }
+    match feed_status {
+        FeedStatus::Live => {
+            let label = if live_feed_source.starts_with("WS") {
+                "WS · LIVE".to_owned()
+            } else {
+                "LIVE · EXCH".to_owned()
+            };
+            (LiveBadgeTone::Live, label)
+        }
+        FeedStatus::Reconnecting => (LiveBadgeTone::Reconnecting, "RECONNECTING".to_owned()),
+        FeedStatus::Simulated => (LiveBadgeTone::Simulated, "SIMULATED".to_owned()),
+        FeedStatus::Offline => (LiveBadgeTone::Simulated, "SIM · OFFLINE".to_owned()),
+    }
+}
+
 /// Root GPUI workstation view.
 pub struct GalerWorkstationView {
     pub engine: GalerEngine,
@@ -166,12 +244,101 @@ pub struct GalerWorkstationView {
     pub model_picker_show_legacy: bool,
     pub model_picker_perms_open: bool,
     pub expanded_tool_calls: std::collections::BTreeSet<String>,
+    /// Expanded Reasoning/Thinking accordions keyed by `{thread_id}-{entry_idx}`.
+    pub expanded_thinking: BTreeSet<String>,
+    /// Explicitly expanded multi-tool work-group accordions keyed by `{thread_id}-{entry_idx}`.
+    pub expanded_work_groups: BTreeSet<String>,
+    /// Explicitly collapsed multi-tool work-group accordions keyed by `{thread_id}-{entry_idx}`.
+    pub collapsed_work_groups: BTreeSet<String>,
+    /// Live streamed assistant tokens while a BYOS/ACP turn is actively generating.
+    pub streaming_turn_text: String,
+    /// Live streamed reasoning/thinking summary while a turn is working.
+    pub streaming_turn_thinking: String,
+    /// Live streamed turn status text (replaces static rotating placeholders).
+    pub streaming_status: Option<String>,
+    /// Live streamed tool execution feed `(tool_name, ok_opt, summary)`.
+    pub streaming_tools: Vec<(String, Option<bool>, String)>,
+    /// Most recent streamed `(input_tokens, output_tokens)` telemetry.
+    pub last_stream_usage: Option<(u64, u64)>,
+    /// Live incremental `TurnStreamEvent` receiver drained every 16ms frame.
+    active_stream_rx: Option<(String, u64, std::sync::mpsc::Receiver<TurnStreamEvent>)>,
+    /// Highlighted row index in the Quant Composer `/` or `@` autocomplete popup.
+    pub composer_autocomplete_idx: usize,
+    /// Suppresses composer autocomplete until the user types again after pressing Esc.
+    pub composer_autocomplete_dismissed: bool,
+    /// Keyboard cursor index in the T3 Model Picker center list.
+    pub model_picker_cursor: usize,
+    /// User-pinned thread IDs sorted to top in Threads panel.
+    pub pinned_threads: BTreeSet<String>,
+    /// Archived thread IDs hidden from active list unless archived view is toggled.
+    pub archived_threads: BTreeSet<String>,
+    /// Whether the Threads panel is viewing archived threads.
+    pub show_archived_threads: bool,
+    /// Thread ID currently being inline-renamed.
+    pub renaming_thread_id: Option<String>,
+    /// Active sub-tab in the Strategy Backtester bottom drawer.
+    pub strategy_tester_tab: StrategyTesterTab,
+    /// Currently selected vector drawing ID on the chart canvas (shows anchor handles & style bar).
+    pub selected_drawing_id: Option<String>,
+    /// Currently hovered drawing anchor `(drawing_id, anchor_index)`.
+    pub hovered_anchor: Option<(String, usize)>,
+    /// Active drawing drag operation (Move whole drawing or Resize single anchor).
+    pub drawing_drag: Option<DrawingDragMode>,
+    /// Active drag of an on-chart SL/TP position bracket `(cell_idx, symbol_key, is_tp, live_price)`.
+    pub trade_overlay_drag: Option<(usize, String, bool, f64)>,
+    /// Active freehand brush drag `(cell_idx, points, color_hex)`.
+    pub pending_brush: Option<(usize, Vec<ChartPoint>, u32)>,
+    /// Active 3..5-point drawing accumulation `(cell_idx, kind, points, color_hex)`.
+    pub pending_multi_points: Option<(usize, DrawingKind, Vec<ChartPoint>, u32)>,
+    /// Per-cell Y-axis price scale mode (`Auto` / `Log` / `%` / `100`).
+    pub cell_scale_modes: BTreeMap<usize, PriceScaleMode>,
+    /// Active right-click context menu (chart canvas or workspace tab).
+    pub context_menu: Option<ContextMenuState>,
+    /// Active horizontal drag on bottom time axis `(last_mouse_x, cell_idx)`.
+    pub drag_time_axis: Option<(f32, usize)>,
+    /// Indicator slug currently open in the Parameter Editor popover.
+    pub editing_indicator_slug: Option<String>,
+    /// User-customized indicator parameters keyed by indicator slug.
+    pub indicator_params_map: BTreeMap<String, IndicatorParams>,
+    /// Active multi-watchlist tab index.
+    pub active_watchlist_idx: usize,
+    /// `(symbol, tf_secs)` pairs currently paginating older historical candles off-thread.
+    historical_fetch_inflight: BTreeSet<(String, u32)>,
+    /// `(symbol, tf_secs)` pairs where exchanges returned no older candles.
+    historical_exhausted: BTreeSet<(String, u32)>,
+    /// T3-style GitHub Releases desktop auto-update status.
+    pub update_status: UpdateStatus,
+    /// Release version explicitly dismissed by the user in this session.
+    pub update_dismissed_version: Option<String>,
+    /// Last monotonic timestamp an automatic or manual GitHub update check started.
+    pub last_update_check_at: Option<Instant>,
+    /// Shared live `(downloaded_bytes, total_bytes)` atomics during installer download.
+    update_download_progress: Option<Arc<(AtomicU64, AtomicU64)>>,
+    /// Cached external MCP client detection statuses (`Claude Code`, `Codex`, `Cursor`).
+    pub mcp_clients_cache: Vec<McpClientStatus>,
+    /// Currently previewed MCP client install diff inside Agent Settings.
+    pub mcp_preview_client: Option<McpClientKind>,
+    pub mcp_preview_data: Option<McpInstallPreview>,
+    /// Inline Sign-in method selector dropdown open inside Agent Settings Runtime section.
+    pub signin_dropdown_open: bool,
     pub show_add_custom_model: bool,
     pub show_add_env_var: bool,
     pub provider_env_sensitive: bool,
     pub show_subagent_details: bool,
     pub shimmer_tick: u64,
     pub working_started_at: Option<std::time::Instant>,
+    /// Real monotonic last-activity timestamps per agent thread ID for accurate idle ages.
+    pub thread_last_activity: BTreeMap<String, Instant>,
+    /// Active in-flight prompt turn ID per thread (for real Stop/Cancel discarding).
+    active_turn_by_thread: BTreeMap<String, u64>,
+    /// Active backend cancellation handles per thread (kills spawned BYOS CLI subprocess on Stop).
+    active_cancel_handles: BTreeMap<String, TurnCancelHandle>,
+    /// Monotonic sequence counter for prompt turns.
+    next_turn_seq: u64,
+    /// Cancelled turn IDs whose late background completions must be silently discarded.
+    cancelled_turn_ids: BTreeSet<u64>,
+    /// `(symbol, timeframe_seconds)` pairs that have received verified live exchange candles.
+    live_synced_series: BTreeSet<(String, u32)>,
     pub providers: Vec<AgentProviderInfo>,
     pub selected_provider_id: String,
     pub chat_history: Vec<AcpChatEntry>,
@@ -231,6 +398,11 @@ pub struct GalerWorkstationView {
     pub acp_handshake_status: String,
     pub focus_handle: Option<gpui::FocusHandle>,
     pub chat_scroll: gpui::ScrollHandle,
+    pub quant_prompt_scroll: gpui::ScrollHandle,
+    /// Last selected child tool ID per left-rail drawing parent group (`Lines`, `Shapes`, etc.).
+    pub remembered_group_tools: BTreeMap<String, String>,
+    /// Window-space Y anchor captured when opening a left-rail drawing group flyout.
+    pub drawing_flyout_anchor_y: Option<f32>,
     chat_autoscroll_frames: u8,
     chat_pinned_bottom: bool,
     chat_last_max_scroll_y: f32,
@@ -339,6 +511,27 @@ impl GalerWorkstationView {
         init_inputs.set(InputTarget::ProviderBinaryPath, default_settings_bin);
         init_inputs.set(InputTarget::ProviderLaunchArgs, default_settings_args);
 
+        let init_now = Instant::now();
+        let thread_last_activity: BTreeMap<String, Instant> = orchestrator
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), init_now))
+            .collect();
+        let mut remembered_group_tools = BTreeMap::from([
+            ("Lines".to_owned(), "trendline".to_owned()),
+            ("Fibonacci".to_owned(), "fib-retracement".to_owned()),
+            ("Patterns".to_owned(), "xabcd".to_owned()),
+            ("Measurements".to_owned(), "long-position".to_owned()),
+            ("Shapes".to_owned(), "rect".to_owned()),
+            ("Text".to_owned(), "text".to_owned()),
+            ("Icons".to_owned(), "flag".to_owned()),
+        ]);
+        if let Some(ref armed) = engine.workspace.armed_tool
+            && let Some(grp) = Self::drawing_group_for_tool(armed)
+        {
+            remembered_group_tools.insert(grp, armed.clone());
+        }
+
         Self {
             engine,
             acp,
@@ -354,12 +547,57 @@ impl GalerWorkstationView {
             model_picker_show_legacy: false,
             model_picker_perms_open: false,
             expanded_tool_calls: std::collections::BTreeSet::new(),
+            expanded_thinking: BTreeSet::new(),
+            expanded_work_groups: BTreeSet::new(),
+            collapsed_work_groups: BTreeSet::new(),
+            streaming_turn_text: String::new(),
+            streaming_turn_thinking: String::new(),
+            streaming_status: None,
+            streaming_tools: Vec::new(),
+            last_stream_usage: None,
+            active_stream_rx: None,
+            composer_autocomplete_idx: 0,
+            composer_autocomplete_dismissed: false,
+            model_picker_cursor: 0,
+            pinned_threads: BTreeSet::new(),
+            archived_threads: BTreeSet::new(),
+            show_archived_threads: false,
+            renaming_thread_id: None,
+            strategy_tester_tab: StrategyTesterTab::Overview,
+            selected_drawing_id: None,
+            hovered_anchor: None,
+            drawing_drag: None,
+            trade_overlay_drag: None,
+            pending_brush: None,
+            pending_multi_points: None,
+            cell_scale_modes: BTreeMap::new(),
+            context_menu: None,
+            drag_time_axis: None,
+            editing_indicator_slug: None,
+            indicator_params_map: BTreeMap::new(),
+            active_watchlist_idx: 0,
+            historical_fetch_inflight: BTreeSet::new(),
+            historical_exhausted: BTreeSet::new(),
+            update_status: UpdateStatus::Idle,
+            update_dismissed_version: None,
+            last_update_check_at: None,
+            update_download_progress: None,
+            mcp_clients_cache: Vec::new(),
+            mcp_preview_client: None,
+            mcp_preview_data: None,
+            signin_dropdown_open: false,
             show_add_custom_model: false,
             show_add_env_var: false,
             provider_env_sensitive: true,
             show_subagent_details: false,
             shimmer_tick: 0,
             working_started_at: None,
+            thread_last_activity,
+            active_turn_by_thread: BTreeMap::new(),
+            active_cancel_handles: BTreeMap::new(),
+            next_turn_seq: 0,
+            cancelled_turn_ids: BTreeSet::new(),
+            live_synced_series: BTreeSet::new(),
             providers,
             selected_provider_id: active_chat_pid,
             chat_history,
@@ -407,6 +645,9 @@ impl GalerWorkstationView {
             acp_handshake_status: "Ready (ACP v1 · zero auth)".to_owned(),
             focus_handle: None,
             chat_scroll: gpui::ScrollHandle::new(),
+            quant_prompt_scroll: gpui::ScrollHandle::new(),
+            remembered_group_tools,
+            drawing_flyout_anchor_y: None,
             chat_autoscroll_frames: 4,
             chat_pinned_bottom: true,
             chat_last_max_scroll_y: 0.0,
@@ -420,6 +661,1604 @@ impl GalerWorkstationView {
         }
     }
 
+    /// Invalidates any cached Order Panel smart-route plan so stale side/qty/symbol plans can never execute.
+    pub(crate) fn clear_cached_route_plan(&mut self) {
+        self.last_route_plan = None;
+    }
+
+    /// Returns the cached Order Panel [`RoutePlan`] ONLY if its instrument, side, and quantity
+    /// exactly match the current ticket state.
+    pub(crate) fn cached_route_plan_matches(&self, side_buy: bool, qty: f64) -> Option<&RoutePlan> {
+        let plan = self.last_route_plan.as_ref()?;
+        let active_sym = self.engine.active_symbol()?;
+        let expected_side = if side_buy {
+            galer_types::Side::Buy
+        } else {
+            galer_types::Side::Sell
+        };
+        route_plan_matches_ticket(plan, &active_sym, expected_side, qty).then_some(plan)
+    }
+
+    /// Returns the left-rail parent group name (`Lines`, `Fibonacci`, ...) for a drawing tool ID.
+    pub(crate) fn drawing_group_for_tool(tool_id: &str) -> Option<String> {
+        drawing_catalog()
+            .into_iter()
+            .find(|spec| spec.id == tool_id)
+            .map(|spec| spec.group)
+    }
+
+    /// Returns the remembered active child tool ID for a left-rail drawing parent group.
+    pub(crate) fn remembered_tool_for_group(&self, group: &str) -> String {
+        if let Some(tid) = self.remembered_group_tools.get(group) {
+            return tid.clone();
+        }
+        match group {
+            "Fibonacci" => "fib-retracement",
+            "Patterns" => "xabcd",
+            "Measurements" => "long-position",
+            "Shapes" => "rect",
+            "Text" => "text",
+            "Icons" => "flag",
+            _ => "trendline",
+        }
+        .to_owned()
+    }
+
+    /// Deterministic default window-space Y coordinate (px) for each left-rail parent group row.
+    ///
+    /// App header (`38px`) + Chart topbar (`39px`) + Rail top padding (`7px`) + Pointer (`30px`)
+    /// + Gap (`4px`) = `118px` for row 0 (`Lines`), advancing `32px` per row (`28px` + `4px` gap).
+    pub(crate) fn drawing_group_default_y(group: &str) -> f32 {
+        let idx: usize = match group {
+            "Lines" => 0,
+            "Fibonacci" => 1,
+            "Patterns" => 2,
+            "Measurements" => 3,
+            "Shapes" => 4,
+            "Text" => 5,
+            "Icons" => 6,
+            _ => 0,
+        };
+        118.0 + (idx as f32) * 32.0
+    }
+
+    /// Records a real monotonic activity timestamp for `thread_id`.
+    pub(crate) fn record_thread_activity(&mut self, thread_id: &str) {
+        self.thread_last_activity
+            .insert(thread_id.to_owned(), Instant::now());
+    }
+
+    /// Ensures every current thread has a real monotonic activity timestamp and prunes removed IDs.
+    pub(crate) fn sync_thread_activity_timestamps(&mut self) {
+        let now = Instant::now();
+        let ids: BTreeSet<String> = self
+            .orchestrator
+            .threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        for id in &ids {
+            self.thread_last_activity.entry(id.clone()).or_insert(now);
+        }
+        self.thread_last_activity.retain(|k, _| ids.contains(k));
+    }
+
+    fn allocate_turn_id(&mut self, thread_id: &str) -> u64 {
+        self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        let turn_id = self.next_turn_seq;
+        if let Some(prev) = self
+            .active_turn_by_thread
+            .insert(thread_id.to_owned(), turn_id)
+        {
+            self.cancelled_turn_ids.insert(prev);
+        }
+        turn_id
+    }
+
+    fn is_turn_cancelled(&self, thread_id: &str, turn_id: u64) -> bool {
+        self.cancelled_turn_ids.contains(&turn_id)
+            || self.active_turn_by_thread.get(thread_id) != Some(&turn_id)
+    }
+
+    /// Cancels the active thread's in-flight turn (signalling [`TurnCancelHandle`] +
+    /// [`AgentOrchestrator::cancel_active_thread_turns`] to terminate any spawned CLI process)
+    /// and marks the turn cancelled so any late completion is silently discarded and never
+    /// appends text or executes `galer-tools`.
+    pub(crate) fn cancel_active_turn_if_working(&mut self) -> bool {
+        let active_tid = self.orchestrator.active_thread_id.clone();
+        let was_working = self
+            .orchestrator
+            .active_thread()
+            .is_some_and(|t| t.status == galer_acp::ThreadStatus::Working);
+        let orch_cancelled = self.orchestrator.cancel_active_thread_turns();
+        let handle_cancelled = self.active_cancel_handles.remove(&active_tid);
+        if let Some(ref handle) = handle_cancelled {
+            handle.cancel();
+        }
+        let had_turn = self.active_turn_by_thread.remove(&active_tid);
+        if let Some(turn_id) = had_turn {
+            self.cancelled_turn_ids.insert(turn_id);
+        }
+        if was_working
+            || had_turn.is_some()
+            || handle_cancelled.is_some()
+            || !orch_cancelled.is_empty()
+        {
+            if let Some(t) = self.orchestrator.active_thread_mut() {
+                t.status = galer_acp::ThreadStatus::Idle;
+            }
+            let any_still_working = self
+                .orchestrator
+                .threads
+                .iter()
+                .any(|t| t.status == galer_acp::ThreadStatus::Working);
+            if !any_still_working {
+                self.working_started_at = None;
+            }
+            self.record_thread_activity(&active_tid);
+            return true;
+        }
+        false
+    }
+
+    /// Cancels the active thread's in-flight turn, persists orchestrator state, and updates UI.
+    pub(crate) fn cancel_active_turn(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_active_turn_if_working() {
+            self.clear_streaming_turn_state();
+            self.persist_orchestrator();
+            self.status_banner = "Stopped in-flight turn".to_owned();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_streaming_turn_state(&mut self) {
+        self.streaming_turn_text.clear();
+        self.streaming_turn_thinking.clear();
+        self.streaming_status = None;
+        self.streaming_tools.clear();
+        self.active_stream_rx = None;
+    }
+
+    /// Fetches the live official ACP Agent Registry off-thread and merges into `orchestrator.registry`.
+    pub(crate) fn refresh_acp_registry_async(&mut self, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            self.status_banner = "Offline mode — using bundled ACP registry".to_owned();
+            cx.notify();
+            return;
+        }
+        let existing = self.orchestrator.registry.clone();
+        self.status_banner = "Refreshing ACP Agent Registry…".to_owned();
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let (entries, live, note) = cx
+                .background_executor()
+                .spawn(async move { fetch_live_acp_registry(&existing) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !entries.is_empty() {
+                    this.orchestrator.apply_live_acp_registry(entries);
+                    this.persist_orchestrator();
+                }
+                this.status_banner = if live {
+                    format!("ACP Registry synced live ({note})")
+                } else {
+                    note
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Clears all messages, queued prompts, and pending approvals on the active Quant thread.
+    pub(crate) fn clear_active_chat_thread(&mut self, cx: &mut Context<Self>) {
+        let _ = self.cancel_active_turn_if_working();
+        self.clear_streaming_turn_state();
+        if let Some(t) = self.orchestrator.active_thread_mut() {
+            t.entries.clear();
+            t.pending_approval = None;
+            t.queued_prompts.clear();
+            t.status = galer_acp::ThreadStatus::Idle;
+        }
+        self.chat_history.clear();
+        self.expanded_thinking.clear();
+        self.expanded_work_groups.clear();
+        self.collapsed_work_groups.clear();
+        self.persist_orchestrator();
+        self.status_banner = "Cleared active chat history".to_owned();
+        cx.notify();
+    }
+
+    /// Dispatches a prompt immediately when idle, or appends to `queued_prompts` when the active
+    /// thread is already working (auto-drained as soon as the current turn completes).
+    pub(crate) fn enqueue_or_send_acp_prompt(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let is_working = self
+            .orchestrator
+            .active_thread()
+            .is_some_and(|t| t.status == galer_acp::ThreadStatus::Working);
+        if is_working {
+            if let Some(t) = self.orchestrator.active_thread_mut() {
+                t.queued_prompts.push(trimmed.to_owned());
+                let count = t.queued_prompts.len();
+                self.status_banner = format!("Queued prompt (#{count}) — runs after current turn");
+            }
+            self.persist_orchestrator();
+            cx.notify();
+            return;
+        }
+        self.send_acp_prompt(trimmed, cx);
+    }
+
+    /// Regenerates the assistant reply at `assistant_idx` by locating its preceding user prompt,
+    /// truncating the thread back to before that user turn, and re-sending cleanly.
+    pub(crate) fn regenerate_chat_turn(&mut self, assistant_idx: usize, cx: &mut Context<Self>) {
+        let _ = self.cancel_active_turn_if_working();
+        self.clear_streaming_turn_state();
+        let prompt_to_resend = {
+            let Some(t) = self.orchestrator.active_thread_mut() else {
+                return;
+            };
+            let clamped = assistant_idx.min(t.entries.len().saturating_sub(1));
+            let user_idx = t
+                .entries
+                .iter()
+                .take(clamped.saturating_add(1))
+                .rposition(|e| e.role.eq_ignore_ascii_case("user"));
+            let Some(u_idx) = user_idx else {
+                return;
+            };
+            let text = t
+                .entries
+                .get(u_idx)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return;
+            }
+            t.entries.truncate(u_idx);
+            t.pending_approval = None;
+            t.status = galer_acp::ThreadStatus::Idle;
+            text
+        };
+        self.persist_orchestrator();
+        self.send_acp_prompt(&prompt_to_resend, cx);
+    }
+
+    /// Forks the active Quant thread up through `up_to_idx` into a new independent branch thread.
+    pub(crate) fn fork_chat_thread_at(&mut self, up_to_idx: usize, cx: &mut Context<Self>) {
+        let Some(src) = self.orchestrator.active_thread().cloned() else {
+            return;
+        };
+        let keep_len = up_to_idx.saturating_add(1).min(src.entries.len());
+        let mut forked = src.clone();
+        self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        let new_id = format!(
+            "fork-{}-{}",
+            self.orchestrator.threads.len().saturating_add(1),
+            self.next_turn_seq
+        );
+        forked.id = new_id.clone();
+        forked.title = format!("{} (fork)", src.title);
+        forked.parent_thread_id = Some(src.id.clone());
+        forked.entries.truncate(keep_len);
+        forked.pending_approval = None;
+        forked.queued_prompts.clear();
+        forked.status = galer_acp::ThreadStatus::Idle;
+        self.orchestrator.threads.push(forked);
+        self.orchestrator.active_thread_id = new_id.clone();
+        self.record_thread_activity(&new_id);
+        self.persist_orchestrator();
+        self.chat_pinned_bottom = true;
+        self.chat_autoscroll_frames = 4;
+        self.status_banner = "Forked conversation into new thread".to_owned();
+        cx.notify();
+    }
+
+    /// Deletes a Quant thread by ID (or clears it when it is the sole remaining thread).
+    pub(crate) fn delete_quant_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        if self.orchestrator.active_thread_id == thread_id {
+            let _ = self.cancel_active_turn_if_working();
+            self.clear_streaming_turn_state();
+        }
+        if self.orchestrator.threads.len() <= 1 {
+            if let Some(t) = self.orchestrator.threads.first_mut() {
+                t.entries.clear();
+                t.pending_approval = None;
+                t.queued_prompts.clear();
+                t.status = galer_acp::ThreadStatus::Idle;
+            }
+            self.persist_orchestrator();
+            self.status_banner = "Cleared last remaining thread".to_owned();
+            cx.notify();
+            return;
+        }
+        self.orchestrator.threads.retain(|t| t.id != thread_id);
+        self.pinned_threads.remove(thread_id);
+        self.archived_threads.remove(thread_id);
+        self.thread_last_activity.remove(thread_id);
+        if self.renaming_thread_id.as_deref() == Some(thread_id) {
+            self.renaming_thread_id = None;
+        }
+        if self.orchestrator.active_thread_id == thread_id
+            && let Some(first) = self.orchestrator.threads.first()
+        {
+            self.orchestrator.active_thread_id = first.id.clone();
+        }
+        self.persist_orchestrator();
+        self.status_banner = "Deleted thread".to_owned();
+        cx.notify();
+    }
+
+    /// Computes the ordered `(provider_id, provider_label, model_id, model_name)` list currently
+    /// visible in the T3 Model Picker center column for ArrowUp/ArrowDown/Enter keyboard navigation.
+    pub(crate) fn model_picker_visible_candidates(&self) -> Vec<(String, String, String, String)> {
+        let search_query = self
+            .inputs
+            .get(InputTarget::ModelPickerSearch)
+            .trim()
+            .to_lowercase();
+        let active_prov = self
+            .orchestrator
+            .active_thread()
+            .map_or_else(|| self.selected_provider_id.clone(), |t| t.provider_id.clone());
+        let enabled_ids: Vec<&str> = self
+            .orchestrator
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        let effective_tab = if self.model_picker_tab == "favorites" {
+            "favorites".to_owned()
+        } else if enabled_ids.iter().any(|id| *id == self.model_picker_tab) {
+            self.model_picker_tab.clone()
+        } else if enabled_ids.iter().any(|id| *id == active_prov) {
+            active_prov
+        } else {
+            enabled_ids
+                .first()
+                .map(|id| (*id).to_owned())
+                .unwrap_or_else(|| "favorites".to_owned())
+        };
+
+        let mut out = Vec::new();
+        if !search_query.is_empty() {
+            for prov in &self.orchestrator.providers {
+                if !prov.enabled {
+                    continue;
+                }
+                for m in &prov.models {
+                    if !m.enabled {
+                        continue;
+                    }
+                    let hits = m.name.to_lowercase().contains(&search_query)
+                        || m.id.to_lowercase().contains(&search_query)
+                        || prov.label.to_lowercase().contains(&search_query)
+                        || m.sub_provider
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&search_query));
+                    if hits {
+                        out.push((
+                            prov.id.clone(),
+                            prov.label.clone(),
+                            m.id.clone(),
+                            m.name.clone(),
+                        ));
+                    }
+                }
+            }
+        } else if effective_tab == "favorites" {
+            for prov in &self.orchestrator.providers {
+                if !prov.enabled {
+                    continue;
+                }
+                for m in &prov.models {
+                    if m.enabled && m.favorite {
+                        out.push((
+                            prov.id.clone(),
+                            prov.label.clone(),
+                            m.id.clone(),
+                            m.name.clone(),
+                        ));
+                    }
+                }
+            }
+        } else if let Some(prov) = self
+            .orchestrator
+            .providers
+            .iter()
+            .find(|p| p.id == effective_tab)
+        {
+            for m in prov
+                .models
+                .iter()
+                .filter(|m| m.enabled && (!m.is_legacy || m.favorite))
+            {
+                out.push((
+                    prov.id.clone(),
+                    prov.label.clone(),
+                    m.id.clone(),
+                    m.name.clone(),
+                ));
+            }
+            if self.model_picker_show_legacy {
+                for m in prov
+                    .models
+                    .iter()
+                    .filter(|m| m.enabled && m.is_legacy && !m.favorite)
+                {
+                    out.push((
+                        prov.id.clone(),
+                        prov.label.clone(),
+                        m.id.clone(),
+                        m.name.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn move_model_picker_cursor(&mut self, delta: isize) {
+        let len = self.model_picker_visible_candidates().len();
+        if len == 0 {
+            self.model_picker_cursor = 0;
+            return;
+        }
+        let cur = self.model_picker_cursor.min(len.saturating_sub(1));
+        self.model_picker_cursor = if delta < 0 {
+            if cur == 0 {
+                len.saturating_sub(1)
+            } else {
+                cur.saturating_sub(1)
+            }
+        } else {
+            cur.saturating_add(1) % len
+        };
+    }
+
+    pub(crate) fn activate_model_picker_cursor(&mut self) -> bool {
+        let candidates = self.model_picker_visible_candidates();
+        if candidates.is_empty() {
+            return false;
+        }
+        let idx = self.model_picker_cursor.min(candidates.len().saturating_sub(1));
+        let Some((pid, plabel, mid, mname)) = candidates.get(idx) else {
+            return false;
+        };
+        self.orchestrator.select_provider_model(pid, mid);
+        self.selected_provider_id = pid.clone();
+        self.model_picker_perms_open = false;
+        self.active_popover = None;
+        self.focused_input = None;
+        self.persist_orchestrator();
+        self.status_banner = format!("Switched model to {mname} ({plabel})");
+        true
+    }
+
+    /// Returns the active [`PriceScaleMode`] for `cell_idx`.
+    pub(crate) fn cell_scale_mode(&self, cell_idx: usize) -> PriceScaleMode {
+        self.cell_scale_modes
+            .get(&cell_idx)
+            .copied()
+            .unwrap_or(PriceScaleMode::Linear)
+    }
+
+    /// Returns the active [`PriceScaleMode`] for the currently focused chart cell.
+    pub(crate) fn active_cell_scale_mode(&self) -> PriceScaleMode {
+        let idx = self
+            .engine
+            .workspace
+            .active_tab()
+            .map_or(0, |t| t.active_cell);
+        self.cell_scale_mode(idx)
+    }
+
+    /// Sets the [`PriceScaleMode`] for the active cell (and synced cells if time/scale sync is enabled).
+    pub(crate) fn set_active_cell_scale_mode(&mut self, mode: PriceScaleMode, cx: &mut Context<Self>) {
+        let active_idx = self
+            .engine
+            .workspace
+            .active_tab()
+            .map_or(0, |t| t.active_cell);
+        if self.engine.workspace.layout_sync.time {
+            let count = self
+                .engine
+                .workspace
+                .active_tab()
+                .map_or(1, |t| t.cells.len());
+            for i in 0..count {
+                self.cell_scale_modes.insert(i, mode);
+            }
+        } else {
+            self.cell_scale_modes.insert(active_idx, mode);
+        }
+        self.status_banner = format!("Price scale set to {}", mode.label());
+        cx.notify();
+    }
+
+    /// Creates a new named watchlist tab via `watchlists:create` and switches to it.
+    pub(crate) fn create_watchlist_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.dispatch_command("watchlists:create", json!({ "name": trimmed }), cx);
+        self.active_watchlist_idx = self.engine.workspace.watchlists.len().saturating_sub(1);
+    }
+
+    /// Renames the currently selected watchlist tab via `watchlists:rename`.
+    pub(crate) fn rename_active_watchlist(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let active_id = self
+            .engine
+            .workspace
+            .active_watchlist()
+            .map(|w| w.id.clone());
+        let payload = match active_id {
+            Some(id) => json!({ "id": id, "name": trimmed }),
+            None => json!({ "name": trimmed }),
+        };
+        self.dispatch_command("watchlists:rename", payload, cx);
+    }
+
+    /// Deletes the currently selected watchlist via `watchlists:delete` (keeping at least one).
+    pub(crate) fn delete_active_watchlist(&mut self, cx: &mut Context<Self>) {
+        if self.engine.workspace.watchlists.len() <= 1 {
+            self.status_banner = "Cannot delete the last remaining watchlist".to_owned();
+            cx.notify();
+            return;
+        }
+        let active_id = self
+            .engine
+            .workspace
+            .active_watchlist()
+            .map(|w| w.id.clone());
+        let payload = match active_id {
+            Some(id) => json!({ "id": id }),
+            None => json!({}),
+        };
+        self.dispatch_command("watchlists:delete", payload, cx);
+        self.active_watchlist_idx = self
+            .active_watchlist_idx
+            .min(self.engine.workspace.watchlists.len().saturating_sub(1));
+    }
+
+    /// Returns the effective [`IndicatorParams`] for `slug` (custom override or canonical default).
+    pub(crate) fn indicator_params_for(&self, slug: &str) -> IndicatorParams {
+        self.indicator_params_map
+            .get(slug)
+            .cloned()
+            .unwrap_or_else(|| IndicatorParams::for_slug(slug))
+    }
+
+    fn indicator_params_hash(&self, slugs: &[String]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for slug in slugs {
+            if let Some(p) = self.indicator_params_map.get(slug) {
+                for b in slug.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x1000_0000_01b3);
+                }
+                let fields = [
+                    p.period as u64,
+                    p.fast_period as u64,
+                    p.slow_period as u64,
+                    p.signal_period as u64,
+                    p.std_dev.to_bits(),
+                    p.color_hex.unwrap_or(0) as u64,
+                    p.line_width.to_bits() as u64,
+                    p.source as u64,
+                ];
+                for f in fields {
+                    h ^= f;
+                    h = h.wrapping_mul(0x1000_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+
+    /// Opens the interactive Indicator Parameter & Style Editor popover for `slug`.
+    pub(crate) fn open_indicator_params_editor(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let params = self.indicator_params_for(slug);
+        self.editing_indicator_slug = Some(slug.to_owned());
+        self.inputs
+            .set(InputTarget::IndicatorPeriod, params.period.to_string());
+        self.inputs.set(
+            InputTarget::IndicatorFastPeriod,
+            params.fast_period.to_string(),
+        );
+        self.inputs.set(
+            InputTarget::IndicatorSlowPeriod,
+            params.slow_period.to_string(),
+        );
+        self.inputs.set(
+            InputTarget::IndicatorSignalPeriod,
+            params.signal_period.to_string(),
+        );
+        self.inputs.set(
+            InputTarget::IndicatorStdDev,
+            format!("{:.2}", params.std_dev),
+        );
+        self.open_popover(
+            PopoverKind::IndicatorParamsPopover(slug.to_owned()),
+            Some(InputTarget::IndicatorPeriod),
+            cx,
+        );
+    }
+
+    /// Parses edited indicator parameter inputs and live-updates the chart overlay/subpane.
+    pub(crate) fn apply_indicator_params_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(slug) = self.editing_indicator_slug.clone() else {
+            return;
+        };
+        let mut params = self.indicator_params_for(&slug);
+        if let Ok(v) = self
+            .inputs
+            .get(InputTarget::IndicatorPeriod)
+            .trim()
+            .parse::<usize>()
+        {
+            params.period = v.clamp(1, 500);
+        }
+        if let Ok(v) = self
+            .inputs
+            .get(InputTarget::IndicatorFastPeriod)
+            .trim()
+            .parse::<usize>()
+        {
+            params.fast_period = v.clamp(1, 500);
+        }
+        if let Ok(v) = self
+            .inputs
+            .get(InputTarget::IndicatorSlowPeriod)
+            .trim()
+            .parse::<usize>()
+        {
+            params.slow_period = v.clamp(1, 500);
+        }
+        if let Ok(v) = self
+            .inputs
+            .get(InputTarget::IndicatorSignalPeriod)
+            .trim()
+            .parse::<usize>()
+        {
+            params.signal_period = v.clamp(1, 500);
+        }
+        if let Ok(v) = self
+            .inputs
+            .get(InputTarget::IndicatorStdDev)
+            .trim()
+            .parse::<f64>()
+            && v.is_finite()
+        {
+            params.std_dev = v.clamp(0.01, 20.0);
+        }
+        self.indicator_params_map.insert(slug.clone(), params);
+        self.indicator_cache.borrow_mut().clear();
+        self.status_banner = format!("Updated parameters for {slug}");
+        cx.notify();
+    }
+
+    /// Checks GitHub Releases off-thread for a newer GALER desktop release.
+    pub(crate) fn check_for_updates_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        if self.offline_mode {
+            if manual {
+                self.update_status = UpdateStatus::Error(
+                    "Offline mode enabled — unset GALER_OFFLINE to check for updates".to_owned(),
+                );
+                self.status_banner = "Update check skipped (offline mode)".to_owned();
+                cx.notify();
+            }
+            return;
+        }
+        self.last_update_check_at = Some(Instant::now());
+        self.update_status = UpdateStatus::Checking;
+        if manual {
+            self.update_dismissed_version = None;
+            self.status_banner = "Checking GitHub Releases for GALER updates…".to_owned();
+        }
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    check_github_release(DEFAULT_RELEASE_REPO, env!("CARGO_PKG_VERSION"))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let UpdateStatus::Available(ref rel) = status
+                    && this.update_dismissed_version.as_deref() != Some(rel.latest_version.as_str())
+                    && manual
+                {
+                    this.status_banner = format!(
+                        "GALER v{} available (current v{})",
+                        rel.latest_version, rel.current_version
+                    );
+                } else if manual {
+                    match &status {
+                        UpdateStatus::UpToDate {
+                            current_version, ..
+                        } => {
+                            this.status_banner =
+                                format!("GALER v{current_version} is up to date");
+                        }
+                        UpdateStatus::Error(err) => {
+                            this.status_banner = format!("Update check error: {err}");
+                        }
+                        _ => {}
+                    }
+                }
+                this.update_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads and SHA-256 verifies the Windows installer for `release` off-thread.
+    pub(crate) fn download_available_update_async(
+        &mut self,
+        release: AvailableRelease,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.update_status, UpdateStatus::Downloading { .. }) {
+            return;
+        }
+        let latest_version = release.latest_version.clone();
+        let sha_present = release.installer_sha256.is_some();
+        let progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        let progress_bg = Arc::clone(&progress);
+        self.update_download_progress = Some(progress);
+        self.update_status = UpdateStatus::Downloading {
+            latest_version: latest_version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        self.status_banner = format!("Downloading GALER v{latest_version}…");
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let dest = default_updates_dir();
+                    download_and_verify_update(&release, &dest, move |dl, total| {
+                        progress_bg.0.store(dl, Ordering::Relaxed);
+                        progress_bg.1.store(total.unwrap_or(0), Ordering::Relaxed);
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_download_progress = None;
+                match res {
+                    Ok(path) => {
+                        this.update_status = UpdateStatus::ReadyToInstall {
+                            latest_version: latest_version.clone(),
+                            installer_path: path,
+                            sha256_verified: sha_present,
+                        };
+                        this.status_banner = format!(
+                            "GALER v{latest_version} ready — click Restart & Install"
+                        );
+                    }
+                    Err(err) => {
+                        this.update_status = UpdateStatus::Error(err.clone());
+                        this.status_banner = format!("Update download failed: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Launches the verified Inno Setup installer detached and exits GALER cleanly.
+    pub(crate) fn install_ready_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let installer_path = match &self.update_status {
+            UpdateStatus::ReadyToInstall { installer_path, .. } => installer_path.clone(),
+            _ => return,
+        };
+        if let Some(ref db_path) = self.db_path
+            && let Ok(storage) = GalerStorage::open(db_path)
+        {
+            let _ = self.engine.persist_to_storage(&storage);
+            if let Ok(val) = serde_json::to_value(&self.orchestrator) {
+                let _ = storage.save_orchestrator_json(&val);
+            }
+        }
+        match launch_windows_installer(&installer_path) {
+            Ok(()) => {
+                window.remove_window();
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_status = UpdateStatus::Error(err.clone());
+                self.status_banner = format!("Installer launch failed: {err}");
+                cx.notify();
+            }
+        }
+    }
+
+    /// Checks whether `cell_idx` has panned close to the oldest loaded candle and fetches
+    /// 240 older candles off-thread via [`fetch_older_candles`] for seamless infinite scrollback.
+    fn maybe_trigger_historical_pagination(&mut self, cell_idx: usize, cx: &mut Context<Self>) {
+        if self.offline_mode || self.engine.workspace.replay.active {
+            return;
+        }
+        let Some(cell) = self
+            .engine
+            .workspace
+            .active_tab()
+            .and_then(|t| t.cells.get(cell_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let key = (cell.symbol.as_str().to_owned(), cell.timeframe.seconds);
+        if self.historical_fetch_inflight.contains(&key)
+            || self.historical_exhausted.contains(&key)
+        {
+            return;
+        }
+        let Some(series) = self.engine.series_cache.get(&key) else {
+            return;
+        };
+        let total = series.len();
+        if total < 20 {
+            return;
+        }
+        let vis = cell.visible_bars.clamp(15, total.max(15));
+        let back_shift = (-cell.right_offset).max(0) as usize;
+        let end_idx = total.saturating_sub(back_shift).max(vis.min(total));
+        let start_idx = end_idx.saturating_sub(vis);
+        if start_idx > 14 {
+            return;
+        }
+        let Some(oldest) = series.iter().next() else {
+            return;
+        };
+        let before_ms = oldest.time_ms;
+        let sym = cell.symbol.clone();
+        let tf = cell.timeframe;
+        self.historical_fetch_inflight.insert(key.clone());
+        cx.spawn(async move |weak, cx| {
+            let sym_bg = sym.clone();
+            let older_res = cx
+                .background_executor()
+                .spawn(async move { fetch_older_candles(&sym_bg, tf, before_ms, 240) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.historical_fetch_inflight.remove(&key);
+                match older_res {
+                    Ok(older) if !older.is_empty() => {
+                        match this.engine.prepend_historical_bars(&sym, tf, older) {
+                            Ok(added) if added > 0 => {
+                                this.indicator_cache.borrow_mut().clear();
+                                this.status_banner = format!(
+                                    "Loaded +{added} historical {} {} bars",
+                                    sym.symbol_part(),
+                                    tf.label()
+                                );
+                                cx.notify();
+                            }
+                            _ => {
+                                this.historical_exhausted.insert(key);
+                            }
+                        }
+                    }
+                    _ => {
+                        this.historical_exhausted.insert(key);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Builds on-chart horizontal position / working order / SL / TP overlay lines for `sym`.
+    fn build_cell_trade_overlays(
+        &self,
+        sym: &galer_types::InstrumentId,
+        last_price: f64,
+    ) -> Vec<ChartTradeOverlayLine> {
+        let mut lines = Vec::new();
+        let key = sym.as_str();
+        if let Some(pos) = self.engine.router.positions.get(key)
+            && pos.net_qty.abs() > 1e-9
+        {
+            let side_buy = pos.net_qty > 0.0;
+            let qty = pos.net_qty.abs();
+            let upnl = if last_price.is_finite() && last_price > 0.0 {
+                (last_price - pos.avg_entry_price) * pos.net_qty
+            } else {
+                0.0
+            };
+            let dir = if side_buy { "LONG" } else { "SHORT" };
+            lines.push(ChartTradeOverlayLine {
+                id: format!("pos-{key}"),
+                kind: TradeOverlayKind::PositionEntry,
+                price: pos.avg_entry_price,
+                qty,
+                side_buy,
+                label: format!("{dir} {qty:.4}"),
+                pnl_text: Some(format!("{upnl:+.2}")),
+            });
+            if let Some(sl) = pos.stop_loss
+                && sl.is_finite()
+                && sl > 0.0
+            {
+                let sl_pnl = (sl - pos.avg_entry_price) * pos.net_qty;
+                lines.push(ChartTradeOverlayLine {
+                    id: format!("sl-{key}"),
+                    kind: TradeOverlayKind::StopLoss,
+                    price: sl,
+                    qty,
+                    side_buy,
+                    label: format!("SL {}", format_price(sl)),
+                    pnl_text: Some(format!("{sl_pnl:+.2}")),
+                });
+            }
+            if let Some(tp) = pos.take_profit
+                && tp.is_finite()
+                && tp > 0.0
+            {
+                let tp_pnl = (tp - pos.avg_entry_price) * pos.net_qty;
+                lines.push(ChartTradeOverlayLine {
+                    id: format!("tp-{key}"),
+                    kind: TradeOverlayKind::TakeProfit,
+                    price: tp,
+                    qty,
+                    side_buy,
+                    label: format!("TP {}", format_price(tp)),
+                    pnl_text: Some(format!("{tp_pnl:+.2}")),
+                });
+            }
+        }
+        for ord in &self.engine.router.pending_orders {
+            if ord.instrument != *sym {
+                continue;
+            }
+            let side_buy = ord.side == galer_types::Side::Buy;
+            let eff_type = ord.effective_order_type();
+            let kind = match eff_type {
+                galer_router::OrderType::Limit => TradeOverlayKind::LimitOrder,
+                _ => TradeOverlayKind::StopOrder,
+            };
+            let price = ord.limit_price.unwrap_or(ord.trigger_price);
+            lines.push(ChartTradeOverlayLine {
+                id: ord.order_id.clone(),
+                kind,
+                price,
+                qty: ord.quantity,
+                side_buy,
+                label: format!(
+                    "{} {} {:.4}",
+                    eff_type.as_str().to_uppercase(),
+                    if side_buy { "BUY" } else { "SELL" },
+                    ord.quantity
+                ),
+                pnl_text: None,
+            });
+        }
+        lines
+    }
+
+    /// Floating drawing style toolbar anchored at top-center of chart stage when a drawing is selected.
+    fn render_floating_drawing_toolbar(
+        &self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let sel_id = self.selected_drawing_id.as_ref()?;
+        let drw = self.engine.drawings.get(sel_id)?.clone();
+        let swatches: [u32; 7] = [
+            0x0038_C0FD,
+            0x0022_AB94,
+            0x00F2_3645,
+            0x00FF_C060,
+            0x00A7_8BFA,
+            0x00EC_4899,
+            0x00E5_E7EB,
+        ];
+        let mut bar = div()
+            .id("floating-drawing-toolbar")
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(to_gpui_rgba(pal.surface_elev))
+            .border_1()
+            .border_color(to_gpui_rgba(pal.border_strong))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgba(pal.fg_bright))
+                    .child(drw.kind.label()),
+            );
+
+        // Color swatches
+        let mut sw_row = div().flex().items_center().gap(px(3.0));
+        for (idx, hex) in swatches.into_iter().enumerate() {
+            let did = drw.id.clone();
+            let active = drw.color_hex == hex;
+            sw_row = sw_row.child(
+                div()
+                    .id(SharedString::from(format!("drw-sw-{idx}")))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(99.0))
+                    .bg(to_gpui_rgba(Rgba8::from_hex(hex)))
+                    .border_1()
+                    .border_color(to_gpui_rgba(if active {
+                        pal.fg_bright
+                    } else {
+                        pal.border
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.engine.drawings.set_color(&did, hex);
+                            this.flush_storage_async(cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        bar = bar.child(sw_row);
+
+        // Line widths (1px, 2px, 3px)
+        let cur_style = drw.style;
+        for (w_idx, lw) in [1.0_f32, 2.0, 3.0].into_iter().enumerate() {
+            let did = drw.id.clone();
+            let active = (cur_style.line_width - lw).abs() < 0.45;
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("drw-lw-{w_idx}")))
+                    .px(px(4.5))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
+                    .text_size(px(9.5))
+                    .font_family("Consolas")
+                    .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let mut next = cur_style;
+                            next.line_width = lw;
+                            let _ = this.engine.drawings.set_style(&did, next);
+                            this.flush_storage_async(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("{}px", lw as u32)),
+            );
+        }
+
+        // Line styles (Solid / Dashed / Dotted)
+        for (s_idx, ls) in LineStyle::ALL.into_iter().enumerate() {
+            let did = drw.id.clone();
+            let active = cur_style.line_style == ls;
+            let glyph = match ls {
+                LineStyle::Solid => "—",
+                LineStyle::Dashed => "--",
+                LineStyle::Dotted => "··",
+            };
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("drw-ls-{s_idx}")))
+                    .px(px(4.5))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
+                    .text_size(px(9.5))
+                    .font_family("Consolas")
+                    .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let mut next = cur_style;
+                            next.line_style = ls;
+                            let _ = this.engine.drawings.set_style(&did, next);
+                            this.flush_storage_async(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(glyph),
+            );
+        }
+
+        // Inline Label input
+        bar = bar.child(div().w(px(96.0)).child(crate::input::render_compact_input(
+            self,
+            "in-drw-label",
+            InputTarget::DrawingLabelEdit,
+            "Label…",
+            pal,
+            cx,
+        )));
+
+        // Lock / Unlock
+        let did_lock = drw.id.clone();
+        let locked = drw.locked;
+        bar = bar.child(
+            div()
+                .id("drw-tb-lock")
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .bg(to_gpui_rgba(if locked { pal.selected_bg } else { pal.bg }))
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(if locked {
+                    pal.flare_warm
+                } else {
+                    pal.fg_muted
+                }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = this.engine.drawings.set_locked(&did_lock, !locked);
+                        this.flush_storage_async(cx);
+                        cx.notify();
+                    }),
+                )
+                .child(if locked { "Locked" } else { "Lock" }),
+        );
+
+        // Clone drawing
+        let drw_clone = drw.clone();
+        bar = bar.child(
+            div()
+                .id("drw-tb-clone")
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(pal.fg_soft))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let pts: Vec<Value> = drw_clone
+                            .points
+                            .iter()
+                            .map(|pt| {
+                                json!({
+                                    "time_ms": pt.time_ms,
+                                    "price": pt.price * 1.004
+                                })
+                            })
+                            .collect();
+                        let tid = drawing_catalog()
+                            .into_iter()
+                            .find(|s| DrawingKind::from_tool_id(&s.id) == Some(drw_clone.kind))
+                            .map_or_else(|| "trendline".to_owned(), |s| s.id);
+                        this.dispatch_command(
+                            "chart:addDrawing",
+                            json!({
+                                "type": tid,
+                                "points": pts,
+                                "color": drw_clone.color_hex,
+                                "label": drw_clone.label
+                            }),
+                            cx,
+                        );
+                    }),
+                )
+                .child("Clone"),
+        );
+
+        // Delete drawing
+        let did_del = drw.id.clone();
+        bar = bar.child(
+            div()
+                .id("drw-tb-del")
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(pal.down))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.selected_drawing_id = None;
+                        this.dispatch_command(
+                            "chart:removeDrawing",
+                            json!({ "id": did_del }),
+                            cx,
+                        );
+                    }),
+                )
+                .child("Delete"),
+        );
+
+        // Close toolbar
+        bar = bar.child(
+            div()
+                .id("drw-tb-close")
+                .px(px(4.0))
+                .text_size(px(11.0))
+                .text_color(to_gpui_rgba(pal.fg_muted))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.selected_drawing_id = None;
+                        this.hovered_anchor = None;
+                        cx.notify();
+                    }),
+                )
+                .child("×"),
+        );
+
+        Some(bar.into_any_element())
+    }
+
+    /// Renders floating right-click context menu for Chart Canvas or Workspace Tab.
+    fn render_context_menu_overlay(
+        &self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let menu = self.context_menu.clone()?;
+        let hover_bg = pal.selected_bg;
+        type ContextMenuAction =
+            Box<dyn Fn(&mut GalerWorkstationView, &mut Context<GalerWorkstationView>)>;
+        let row_item = |id: &'static str,
+                        label: String,
+                        accent: Option<Rgba8>,
+                        on_click: ContextMenuAction,
+                        cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
+                .text_size(px(11.5))
+                .text_color(to_gpui_rgba(accent.unwrap_or(pal.fg_bright)))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        on_click(this, cx);
+                    }),
+                )
+                .child(label)
+        };
+
+        let panel = match menu {
+            ContextMenuState::ChartCanvas {
+                x,
+                y,
+                cell_idx,
+                price,
+                ..
+            } => {
+                let px_str = format_price(price);
+                let px_copy = px_str.clone();
+                let cur_scale = self.cell_scale_mode(cell_idx);
+                let next_scale = match cur_scale {
+                    PriceScaleMode::Linear => PriceScaleMode::Logarithmic,
+                    PriceScaleMode::Logarithmic => PriceScaleMode::Percent,
+                    PriceScaleMode::Percent => PriceScaleMode::IndexedTo100,
+                    PriceScaleMode::IndexedTo100 => PriceScaleMode::Linear,
+                };
+                div()
+                    .id("ctx-chart-menu")
+                    .absolute()
+                    .left(px(x.clamp(12.0, 960.0)))
+                    .top(px(y.clamp(44.0, 560.0)))
+                    .w(px(214.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(to_gpui_rgba(pal.surface_elev))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_strong))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(row_item(
+                        "ctx-add-alert",
+                        format!("Add Alert @ {px_str}"),
+                        Some(pal.flare_warm),
+                        Box::new(move |this, cx| {
+                            this.dispatch_command(
+                                "alerts:create",
+                                json!({
+                                    "condition": "crossing",
+                                    "price": price,
+                                    "message": format!("Price crossed {}", format_price(price))
+                                }),
+                                cx,
+                            );
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-limit-buy",
+                        format!("Limit Buy @ {px_str}"),
+                        Some(pal.up),
+                        Box::new(move |this, cx| {
+                            this.order_ticket.side_buy = true;
+                            this.order_ticket.kind = galer_types::OrderKind::Limit;
+                            this.order_ticket.stop_limit_mode = false;
+                            this.order_ticket.trailing_stop_mode = false;
+                            this.inputs
+                                .set(InputTarget::OrderLimitPrice, format!("{price:.2}"));
+                            this.clear_cached_route_plan();
+                            this.dispatch_command("trading:open", json!({ "tab": "order" }), cx);
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-limit-sell",
+                        format!("Limit Sell @ {px_str}"),
+                        Some(pal.down),
+                        Box::new(move |this, cx| {
+                            this.order_ticket.side_buy = false;
+                            this.order_ticket.kind = galer_types::OrderKind::Limit;
+                            this.order_ticket.stop_limit_mode = false;
+                            this.order_ticket.trailing_stop_mode = false;
+                            this.inputs
+                                .set(InputTarget::OrderLimitPrice, format!("{price:.2}"));
+                            this.clear_cached_route_plan();
+                            this.dispatch_command("trading:open", json!({ "tab": "order" }), cx);
+                        }),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .h(px(1.0))
+                            .my(px(2.0))
+                            .bg(to_gpui_rgba(pal.border_faint)),
+                    )
+                    .child(row_item(
+                        "ctx-copy-price",
+                        format!("Copy Price ({px_str})"),
+                        None,
+                        Box::new(move |this, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(px_copy.clone()));
+                            this.status_banner = format!("Copied price {px_copy}");
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-cycle-scale",
+                        format!("Scale: {} → {}", cur_scale.short_label(), next_scale.short_label()),
+                        None,
+                        Box::new(move |this, cx| {
+                            this.set_active_cell_scale_mode(next_scale, cx);
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-reset-view",
+                        "Reset Chart View".to_owned(),
+                        None,
+                        Box::new(move |this, cx| {
+                            this.cell_scale_modes
+                                .insert(cell_idx, PriceScaleMode::Linear);
+                            this.dispatch_command("chart:setYZoom", json!({ "zoom": 1.0 }), cx);
+                            this.dispatch_command("chart:setRange", json!({ "range": "1M" }), cx);
+                        }),
+                        cx,
+                    ))
+            }
+            ContextMenuState::WorkspaceTab { x, y, tab_id } => {
+                let dup_id = tab_id.clone();
+                let close_id = tab_id.clone();
+                let others_id = tab_id.clone();
+                div()
+                    .id("ctx-tab-menu")
+                    .absolute()
+                    .left(px(x.clamp(12.0, 960.0)))
+                    .top(px(y.clamp(36.0, 260.0)))
+                    .w(px(176.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(to_gpui_rgba(pal.surface_elev))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_strong))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(row_item(
+                        "ctx-tab-dup",
+                        "Duplicate Tab".to_owned(),
+                        None,
+                        Box::new(move |this, cx| {
+                            let src = this
+                                .engine
+                                .workspace
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == dup_id)
+                                .cloned();
+                            this.dispatch_command("workspace:newTab", json!({}), cx);
+                            if let Some(src_tab) = src
+                                && let Some(new_tab) = this.engine.workspace.active_tab_mut()
+                            {
+                                new_tab.title = format!("{} (copy)", src_tab.title);
+                                new_tab.layout = src_tab.layout;
+                                new_tab.cells = src_tab.cells;
+                                new_tab.active_cell = src_tab.active_cell;
+                                this.flush_storage_async(cx);
+                                this.trigger_visible_cells_live_sync(cx);
+                                cx.notify();
+                            }
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-tab-close",
+                        "Close Tab".to_owned(),
+                        None,
+                        Box::new(move |this, cx| {
+                            this.dispatch_command(
+                                "workspace:closeTab",
+                                json!({ "workspaceId": close_id }),
+                                cx,
+                            );
+                        }),
+                        cx,
+                    ))
+                    .child(row_item(
+                        "ctx-tab-close-others",
+                        "Close Other Tabs".to_owned(),
+                        Some(pal.down),
+                        Box::new(move |this, cx| {
+                            let others: Vec<String> = this
+                                .engine
+                                .workspace
+                                .tabs
+                                .iter()
+                                .filter(|t| t.id != others_id)
+                                .map(|t| t.id.clone())
+                                .collect();
+                            for oid in others {
+                                this.dispatch_command(
+                                    "workspace:closeTab",
+                                    json!({ "workspaceId": oid }),
+                                    cx,
+                                );
+                            }
+                        }),
+                        cx,
+                    ))
+            }
+        };
+
+        Some(
+            div()
+                .id("ctx-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    /// Toggles live market streaming cleanly from either the topbar badge or Tray popover.
+    pub(crate) fn set_live_streaming(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.live_streaming = enabled;
+        if self.live_streaming && !self.offline_mode {
+            self.restart_ws_stream();
+            self.trigger_visible_cells_live_sync(cx);
+        } else {
+            self.ws_stream = None;
+        }
+        cx.notify();
+    }
+
+    /// Fetches real live public exchange candles, 4-venue L2 orderbooks, and aggTrades
+    /// for a specific `(symbol, timeframe)` on GPUI's background executor.
+    pub fn trigger_live_sync_for(
+        &self,
+        sym: galer_types::InstrumentId,
+        tf: Timeframe,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offline_mode {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let sym_bg = sym.clone();
+            let snap = cx
+                .background_executor()
+                .spawn(async move { fetch_live_instrument_snapshot(&sym_bg, tf, 240) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if snap.live {
+                    let src = snap.source_label.clone();
+                    let sym_key = sym.as_str().to_owned();
+                    let prev_fills = this.engine.recent_fills.len();
+                    let fired = this.engine.ingest_live_snapshot(snap);
+                    this.live_synced_series.insert((sym_key, tf.seconds));
+                    if this.engine.active_symbol().as_ref() == Some(&sym) {
+                        this.orchestrator.refresh_initial_greeting(&mut this.engine);
+                    }
+                    let new_fills = this.engine.recent_fills.len().saturating_sub(prev_fills);
+                    let engine_dirty = this.engine.take_storage_dirty();
+                    if new_fills > 0 {
+                        this.status_banner = format!(
+                            "Auto-filled {new_fills} resting/bracket order(s) · {src}"
+                        );
+                        this.flush_storage_async(cx);
+                    } else if !fired.is_empty() {
+                        this.status_banner = format!("Alert triggered ({}) · {src}", fired.len());
+                        this.flush_storage_async(cx);
+                    } else if engine_dirty {
+                        this.flush_storage_async(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Fetches real live public exchange candles, 4-venue L2 orderbooks, and aggTrades
     /// on GPUI's background executor (zero UI blocking, automatic offline fallback).
     pub fn trigger_live_sync(&self, cx: &mut Context<Self>) {
@@ -430,24 +2269,85 @@ impl GalerWorkstationView {
             return;
         };
         let tf = self.engine.active_timeframe();
-        cx.spawn(async move |weak, cx| {
-            let snap = cx
-                .background_executor()
-                .spawn(async move { fetch_live_instrument_snapshot(&sym, tf, 240) })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if snap.live {
-                    let src = snap.source_label.clone();
-                    let fired = this.engine.ingest_live_snapshot(snap);
-                    this.orchestrator.refresh_initial_greeting(&mut this.engine);
-                    if !fired.is_empty() {
-                        this.status_banner = format!("Alert triggered ({}) · {src}", fired.len());
-                    }
-                    cx.notify();
+        self.trigger_live_sync_for(sym, tf, cx);
+    }
+
+    /// Syncs live candles/orderbooks for every visible cell in the active workspace tab
+    /// (deduplicated by `(symbol, timeframe)`), preventing secondary `2x2` panes or switched
+    /// tabs from staying frozen on 2025 mock data.
+    pub fn trigger_visible_cells_live_sync(&self, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::new();
+        if let Some(tab) = self.engine.workspace.active_tab() {
+            for cell in &tab.cells {
+                let key = (cell.symbol.as_str().to_owned(), cell.timeframe.seconds);
+                if seen.insert(key) {
+                    targets.push((cell.symbol.clone(), cell.timeframe));
                 }
-            });
-        })
-        .detach();
+            }
+        }
+        if targets.is_empty()
+            && let Some(sym) = self.engine.active_symbol()
+        {
+            targets.push((sym, self.engine.active_timeframe()));
+        }
+        for (sym, tf) in targets {
+            self.trigger_live_sync_for(sym, tf, cx);
+        }
+    }
+
+    /// Synchronizes cached route plan, WebSocket subscription, live candle fetch, and news
+    /// whenever the active cell, tab, layout, symbol, or timeframe changes.
+    fn on_active_instrument_changed(
+        &mut self,
+        sym_changed: bool,
+        tf_changed: bool,
+        sync_all_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if sym_changed {
+            self.clear_cached_route_plan();
+        }
+        if !self.offline_mode && self.live_streaming {
+            if sym_changed || tf_changed {
+                self.restart_ws_stream();
+            }
+            if sync_all_visible {
+                self.trigger_visible_cells_live_sync(cx);
+            } else if sym_changed || tf_changed {
+                self.trigger_live_sync(cx);
+            }
+            if sym_changed {
+                self.trigger_news_sync(cx);
+            }
+        }
+    }
+
+    /// Focuses `idx` in the active multi-chart tab and refreshes WS/live data if its instrument differs.
+    fn set_active_cell(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let already_active = self
+            .engine
+            .workspace
+            .active_tab()
+            .is_some_and(|t| t.active_cell == idx);
+        if already_active {
+            return;
+        }
+        let prev_sym = self.engine.active_symbol();
+        let prev_tf = self.engine.active_timeframe();
+        if let Some(tab) = self.engine.workspace.active_tab_mut() {
+            tab.active_cell = idx;
+        }
+        let new_sym = self.engine.active_symbol();
+        let new_tf = self.engine.active_timeframe();
+        let sym_changed = new_sym != prev_sym;
+        let tf_changed = new_tf != prev_tf;
+        if sym_changed || tf_changed {
+            self.on_active_instrument_changed(sym_changed, tf_changed, false, cx);
+        }
     }
 
     /// Refreshes real live 24h crypto ticker quotes for Watchlist & Screener in one background batch call.
@@ -502,23 +2402,50 @@ impl GalerWorkstationView {
     }
 
     /// Flushes a `Send` persistence snapshot of engine state to `redb` on GPUI's background
-    /// executor (0.0ms UI-thread blocking, serialized under `storage_lock`).
+    /// executor (0.0ms UI-thread blocking, serialized under `storage_lock`), surfacing any
+    /// lock-contention or write warnings instead of silently dropping writes.
     pub fn flush_storage_async(&mut self, cx: &mut Context<Self>) {
         self.storage_dirty = false;
         self.storage_dirty_since = None;
+        let _ = self.engine.take_storage_dirty();
         let Some(path) = self.db_path.clone() else {
             return;
         };
         let snap = self.engine.persist_snapshot();
         let lock = Arc::clone(&self.storage_lock);
-        cx.background_executor()
-            .spawn(async move {
-                let _guard = lock.lock();
-                if let Ok(storage) = GalerStorage::open(&path) {
-                    let _ = snap.write_to_storage(&storage);
+        cx.spawn(async move |weak, cx| {
+            let write_res: Result<(), (bool, String)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = lock.lock();
+                    match GalerStorage::open(&path) {
+                        Ok(storage) => snap
+                            .write_to_storage(&storage)
+                            .map_err(|e| (GalerStorage::is_lock_contention_error(&e), e.to_string())),
+                        Err(e) => Err((GalerStorage::is_lock_contention_error(&e), e.to_string())),
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match write_res {
+                Ok(()) => {
+                    if this.engine.storage_warning().is_some() {
+                        this.engine.clear_storage_warning();
+                        cx.notify();
+                    }
                 }
-            })
-            .detach();
+                Err((is_lock, msg)) => {
+                    let warn = if is_lock {
+                        format!("Storage lock busy (retry pending): {msg}")
+                    } else {
+                        format!("Storage write warning: {msg}")
+                    };
+                    this.engine.set_storage_warning(warn.clone());
+                    this.status_banner = warn;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Refreshes secondary L2 exchange books (OKX, Bybit, Kraken) off-thread without touching
@@ -546,7 +2473,7 @@ impl GalerWorkstationView {
         .detach();
     }
 
-    /// Starts or restarts the real-time low-latency Binance WebSocket stream for the active instrument & timeframe.
+    /// Starts or restarts the real-time low-latency multi-venue WebSocket stream (Binance + Bybit + OKX + Kraken).
     pub fn restart_ws_stream(&mut self) {
         self.ws_stream = None;
         self.smooth_price = None;
@@ -557,7 +2484,7 @@ impl GalerWorkstationView {
         }
         if let Some(sym) = self.engine.active_symbol() {
             let tf = self.engine.active_timeframe();
-            self.ws_stream = start_live_ws_stream(sym, tf);
+            self.ws_stream = start_multi_venue_ws_stream(sym, tf);
         }
     }
 
@@ -653,11 +2580,16 @@ impl GalerWorkstationView {
     /// Watchlist 24h refresh, live news fetch, and Bar Replay loop inside GPUI's async executor.
     pub fn start_live_ticker(&mut self, cx: &mut Context<Self>) {
         if !self.offline_mode {
+            self.engine
+                .set_feed_status(FeedStatus::Reconnecting, Some("Connecting to live feed…"));
             self.restart_ws_stream();
-            self.trigger_live_sync(cx);
+            self.trigger_visible_cells_live_sync(cx);
             self.trigger_watchlist_live_sync(cx);
             self.trigger_news_sync(cx);
             self.refresh_all_provider_auth_async(cx);
+        } else {
+            self.engine
+                .set_feed_status(FeedStatus::Offline, Some("Offline (Simulated)"));
         }
         cx.spawn(async move |weak, cx| {
             let mut frame_tick = 0_u64;
@@ -676,6 +2608,113 @@ impl GalerWorkstationView {
 
                 let keep_going = weak.update(cx, |this, cx| {
                     let mut dirty = false;
+
+                    // 0a. T3-style GitHub Releases Auto-Updater:
+                    // - Live byte progress polling during installer download
+                    // - Silent background check ~3s after launch + every 30 minutes
+                    if let Some(ref prog) = this.update_download_progress
+                        && let UpdateStatus::Downloading {
+                            ref mut downloaded_bytes,
+                            ref mut total_bytes,
+                            ..
+                        } = this.update_status
+                    {
+                        let dl = prog.0.load(Ordering::Relaxed);
+                        let tot = prog.1.load(Ordering::Relaxed);
+                        let tot_opt = (tot > 0).then_some(tot);
+                        if *downloaded_bytes != dl || *total_bytes != tot_opt {
+                            *downloaded_bytes = dl;
+                            *total_bytes = tot_opt;
+                            dirty = true;
+                        }
+                    }
+                    if !this.offline_mode {
+                        let initial_check_due =
+                            frame_tick == 180 && matches!(this.update_status, UpdateStatus::Idle);
+                        let periodic_check_due = frame_tick.is_multiple_of(3600)
+                            && matches!(
+                                this.update_status,
+                                UpdateStatus::Idle
+                                    | UpdateStatus::UpToDate { .. }
+                                    | UpdateStatus::Error(_)
+                            )
+                            && this.last_update_check_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_secs(1800)
+                            });
+                        if initial_check_due || periodic_check_due {
+                            this.check_for_updates_async(false, cx);
+                        }
+                    }
+
+                    // 0a-stream. Drain live incremental BYOS/ACP `TurnStreamEvent` channel at 60 FPS!
+                    {
+                        let mut stream_events = Vec::new();
+                        let mut stream_closed = false;
+                        if let Some((ref s_tid, s_turn_id, ref rx)) = this.active_stream_rx {
+                            if this.is_turn_cancelled(s_tid, s_turn_id) {
+                                stream_closed = true;
+                            } else {
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(ev) => stream_events.push(ev),
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            stream_closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if stream_closed {
+                            this.active_stream_rx = None;
+                        }
+                        if !stream_events.is_empty() {
+                            for ev in stream_events {
+                                match ev {
+                                    TurnStreamEvent::TextDelta(chunk) => {
+                                        this.streaming_turn_text.push_str(&chunk);
+                                    }
+                                    TurnStreamEvent::ThinkingDelta(chunk) => {
+                                        this.streaming_turn_thinking.push_str(&chunk);
+                                    }
+                                    TurnStreamEvent::ToolStart { name, args, .. } => {
+                                        this.streaming_status = Some(format!("Running {name}…"));
+                                        this.streaming_tools.push((name, None, args));
+                                    }
+                                    TurnStreamEvent::ToolEnd {
+                                        name, summary, ok, ..
+                                    } => {
+                                        if let Some(slot) = this
+                                            .streaming_tools
+                                            .iter_mut()
+                                            .rev()
+                                            .find(|(n, done, _)| n == &name && done.is_none())
+                                        {
+                                            slot.1 = Some(ok);
+                                            slot.2 = summary;
+                                        } else {
+                                            this.streaming_tools.push((name, Some(ok), summary));
+                                        }
+                                    }
+                                    TurnStreamEvent::Usage {
+                                        input_tokens,
+                                        output_tokens,
+                                    } => {
+                                        this.last_stream_usage = Some((input_tokens, output_tokens));
+                                    }
+                                    TurnStreamEvent::Status(s) => {
+                                        this.streaming_status = Some(s);
+                                    }
+                                    TurnStreamEvent::SessionId(_) => {}
+                                }
+                            }
+                            if this.chat_pinned_bottom {
+                                this.chat_autoscroll_frames = 3;
+                            }
+                            dirty = true;
+                        }
+                    }
 
                     // 0. Drive T3 loading shimmer & live "Working for Ns" timer ONLY while working (0% idle CPU).
                     let any_working = this
@@ -768,7 +2807,8 @@ impl GalerWorkstationView {
                         let batch = handle.drain_coalesced();
                         if !batch.is_empty() {
                             if let Some(label) = batch.connected {
-                                this.engine.live_feed_source = label;
+                                this.engine
+                                    .set_feed_status(FeedStatus::Live, Some(&label));
                             }
                             if let Some((inst, bid, bid_q, ask, ask_q, ts)) =
                                 batch.latest_book_ticker
@@ -777,31 +2817,45 @@ impl GalerWorkstationView {
                                     &inst, bid, bid_q, ask, ask_q, ts,
                                 );
                             }
-                            if let Some((_, book)) = batch.latest_depth {
+                            if !batch.latest_depths.is_empty() {
+                                for (_, book) in batch.latest_depths {
+                                    this.engine.ingest_ws_depth(book);
+                                }
+                            } else if let Some((_, book)) = batch.latest_depth {
                                 this.engine.ingest_ws_depth(book);
                             }
+                            let mut ws_mutated_durable = false;
                             for (inst, tf, bar) in batch.closed_klines {
-                                let (alerts, fills) = this.engine.ingest_ws_bar(&inst, tf, bar);
+                                let (alerts, fills) =
+                                    this.engine.ingest_ws_bar_closed(&inst, tf, bar, true);
+                                this.live_synced_series
+                                    .insert((inst.as_str().to_owned(), tf.seconds));
                                 if !fills.is_empty() {
+                                    ws_mutated_durable = true;
                                     this.status_banner = format!(
                                         "Auto-filled {} resting/bracket order(s) @ {:.2}",
                                         fills.len(),
                                         bar.close
                                     );
                                 } else if !alerts.is_empty() {
+                                    ws_mutated_durable = true;
                                     this.status_banner =
                                         format!("Alert triggered ({})", alerts.len());
                                 }
                             }
                             if let Some((inst, tf, bar)) = batch.latest_kline {
                                 let (alerts, fills) = this.engine.ingest_ws_bar(&inst, tf, bar);
+                                this.live_synced_series
+                                    .insert((inst.as_str().to_owned(), tf.seconds));
                                 if !fills.is_empty() {
+                                    ws_mutated_durable = true;
                                     this.status_banner = format!(
                                         "Auto-filled {} resting/bracket order(s) @ {:.2}",
                                         fills.len(),
                                         bar.close
                                     );
                                 } else if !alerts.is_empty() {
+                                    ws_mutated_durable = true;
                                     this.status_banner =
                                         format!("Alert triggered ({})", alerts.len());
                                 }
@@ -825,19 +2879,24 @@ impl GalerWorkstationView {
                                         batch.trade_summary.as_ref(),
                                         record_tape,
                                     );
-                                    if !fills.is_empty()
-                                        && let Some(sum) = batch.trade_summary.as_ref()
-                                    {
-                                        this.status_banner = format!(
-                                            "Auto-filled {} resting/bracket order(s) @ {:.2}",
-                                            fills.len(),
-                                            sum.close
-                                        );
+                                    if !fills.is_empty() {
+                                        ws_mutated_durable = true;
+                                        if let Some(sum) = batch.trade_summary.as_ref() {
+                                            this.status_banner = format!(
+                                                "Auto-filled {} resting/bracket order(s) @ {:.2}",
+                                                fills.len(),
+                                                sum.close
+                                            );
+                                        }
                                     } else if !alerts.is_empty() {
+                                        ws_mutated_durable = true;
                                         this.status_banner =
                                             format!("Alert triggered ({})", alerts.len());
                                     }
                                 }
+                            }
+                            if ws_mutated_durable || this.engine.take_storage_dirty() {
+                                this.flush_storage_async(cx);
                             }
                             dirty = true;
                         }
@@ -878,8 +2937,9 @@ impl GalerWorkstationView {
                         }
                     }
 
-                    // 3. Smooth 60 FPS proportional scroll-wheel zoom easing.
+                    // 3. Smooth 60 FPS cursor-anchored scroll-wheel zoom easing.
                     if let Some(mut sz) = this.smooth_zoom {
+                        let prev_vis = (sz.current_bars.round() as usize).clamp(20, 400);
                         let (next_bars, animating) = advance_exponential_smooth(
                             sz.current_bars,
                             sz.target_bars,
@@ -889,6 +2949,13 @@ impl GalerWorkstationView {
                         );
                         sz.current_bars = next_bars;
                         let next_vis = (next_bars.round() as usize).clamp(20, 400);
+                        let delta_vis = (next_vis as f64) - (prev_vis as f64);
+                        let right_weight = f64::from((1.0 - sz.anchor_x_frac).clamp(0.0, 1.0));
+                        sz.offset_residual += delta_vis * right_weight * 0.5;
+                        let off_shift = sz.offset_residual.trunc() as i32;
+                        if off_shift != 0 {
+                            sz.offset_residual -= f64::from(off_shift);
+                        }
                         let sync_time = this.engine.workspace.layout_sync.time
                             || this.engine.workspace.layout_sync.date_range;
                         let mut changed = false;
@@ -899,12 +2966,26 @@ impl GalerWorkstationView {
                                         cell.visible_bars = next_vis;
                                         changed = true;
                                     }
+                                    if off_shift != 0 && cell.right_offset < 0 {
+                                        cell.right_offset = cell
+                                            .right_offset
+                                            .saturating_add(off_shift)
+                                            .clamp(-5000, 120);
+                                        changed = true;
+                                    }
                                 }
-                            } else if let Some(cell) = tab.cells.get_mut(sz.cell_idx)
-                                && cell.visible_bars != next_vis
-                            {
-                                cell.visible_bars = next_vis;
-                                changed = true;
+                            } else if let Some(cell) = tab.cells.get_mut(sz.cell_idx) {
+                                if cell.visible_bars != next_vis {
+                                    cell.visible_bars = next_vis;
+                                    changed = true;
+                                }
+                                if off_shift != 0 && cell.right_offset < 0 {
+                                    cell.right_offset = cell
+                                        .right_offset
+                                        .saturating_add(off_shift)
+                                        .clamp(-5000, 120);
+                                    changed = true;
+                                }
                             }
                         }
                         if animating {
@@ -925,7 +3006,7 @@ impl GalerWorkstationView {
                         }
                     }
 
-                    // 4. Smooth 60 FPS kinetic chart pan glide after drag release.
+                    // 4. Smooth 60 FPS kinetic chart pan glide after drag release + left-pan history pagination.
                     if let Some(mut pi) = this.pan_inertia {
                         let step = pi.velocity_bars_per_sec * dt_secs;
                         pi.accum_bars += step;
@@ -940,7 +3021,7 @@ impl GalerWorkstationView {
                                     .get(pi.cell_idx)
                                     .map_or(0, |c| c.right_offset)
                                     .saturating_add(whole)
-                                    .clamp(-400, 120);
+                                    .clamp(-5000, 120);
                                 if sync_time {
                                     for cell in &mut tab.cells {
                                         cell.right_offset = new_off;
@@ -948,6 +3029,9 @@ impl GalerWorkstationView {
                                 } else if let Some(cell) = tab.cells.get_mut(pi.cell_idx) {
                                     cell.right_offset = new_off;
                                 }
+                            }
+                            if whole < 0 {
+                                this.maybe_trigger_historical_pagination(pi.cell_idx, cx);
                             }
                             this.storage_dirty = true;
                             this.storage_dirty_since = Some(now);
@@ -963,11 +3047,13 @@ impl GalerWorkstationView {
                         }
                     }
 
-                    // 5. Off-thread debounced `redb` persistence flush (zero UI frame stall).
-                    if this.storage_dirty
-                        && this
-                            .storage_dirty_since
-                            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(600))
+                    // 5. Off-thread debounced `redb` persistence flush (zero UI frame stall)
+                    //    + immediate flush whenever `galer-engine` marks `storage_dirty` (fills/SL-TP/alerts).
+                    if this.engine.take_storage_dirty()
+                        || (this.storage_dirty
+                            && this.storage_dirty_since.is_some_and(|t| {
+                                now.saturating_duration_since(t) >= Duration::from_millis(600)
+                            }))
                     {
                         this.flush_storage_async(cx);
                     }
@@ -998,11 +3084,9 @@ impl GalerWorkstationView {
                                 } else {
                                     // Non-crypto (TradFi/Yahoo) or WS reconnecting -> HTTP snapshot every 8s
                                     if sec.is_multiple_of(8) {
-                                        this.trigger_live_sync(cx);
+                                        this.trigger_visible_cells_live_sync(cx);
                                     }
-                                    let is_live = this.engine.live_feed_source.starts_with("Live")
-                                        || this.engine.live_feed_source.starts_with("WS");
-                                    if !is_live {
+                                    if !this.engine.is_feed_live() {
                                         let _ = this.engine.dispatch("market:tick", json!({}));
                                         dirty = true;
                                     }
@@ -1014,6 +3098,12 @@ impl GalerWorkstationView {
                                 let _ = this.engine.dispatch("market:tick", json!({}));
                                 dirty = true;
                             }
+                        }
+                        if this.engine.workspace.quant_chat_open
+                            && this.quant_panel_view == QuantPanelView::Swarm
+                            && sec.is_multiple_of(15)
+                        {
+                            dirty = true;
                         }
                     }
 
@@ -1036,6 +3126,7 @@ impl GalerWorkstationView {
         focus: Option<InputTarget>,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
         self.show_settings_modal = false;
         self.show_palette_modal = false;
         self.show_tray_popover = false;
@@ -1044,7 +3135,30 @@ impl GalerWorkstationView {
         if self.active_popover.as_ref() == Some(&kind) {
             self.active_popover = None;
             self.focused_input = None;
+            self.drawing_flyout_anchor_y = None;
+            if matches!(kind, PopoverKind::DrawingGroupFlyout(_)) {
+                self.inputs.clear(InputTarget::DrawingFlyoutSearch);
+            }
         } else {
+            if matches!(kind, PopoverKind::DrawingGroupFlyout(_)) {
+                self.inputs.clear(InputTarget::DrawingFlyoutSearch);
+            } else {
+                self.drawing_flyout_anchor_y = None;
+            }
+            if kind == PopoverKind::QuantModelMenu {
+                self.model_picker_cursor = 0;
+                let has_favorites = self
+                    .orchestrator
+                    .providers
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .any(|p| p.models.iter().any(|m| m.enabled && m.favorite));
+                if has_favorites {
+                    self.model_picker_tab = "favorites".to_owned();
+                }
+            } else if kind == PopoverKind::ConnectAgentModal {
+                self.mcp_clients_cache = detect_mcp_clients();
+            }
             self.active_popover = Some(kind);
             self.focused_input = focus;
         }
@@ -1065,8 +3179,9 @@ impl GalerWorkstationView {
         let bh = f32::from(b.size.height).max(1.0);
         let rx = ((mx - bx) / bw).clamp(0.0, 1.0);
         let ry = ((my - by) / bh).clamp(0.0, 1.0);
-        let (paint_data, _) = self.collect_cell_paint_data(cell_idx);
-        let (price, time_ms) = paint_data.price_and_time_at(rx, ry)?;
+        let scale_mode = self.cell_scale_mode(cell_idx);
+        let (paint_data, _, _) = self.collect_cell_paint_data(cell_idx);
+        let (price, time_ms) = paint_data.price_and_time_at_with_scale(rx, ry, scale_mode)?;
         Some((rx, ry, ChartPoint { time_ms, price }, paint_data))
     }
 
@@ -1081,6 +3196,9 @@ impl GalerWorkstationView {
 
         if key == "escape" {
             self.active_popover = None;
+            self.drawing_flyout_anchor_y = None;
+            self.inputs.clear(InputTarget::DrawingFlyoutSearch);
+            self.context_menu = None;
             self.show_settings_modal = false;
             self.show_palette_modal = false;
             self.show_tray_popover = false;
@@ -1088,6 +3206,13 @@ impl GalerWorkstationView {
             self.show_indicators_modal = false;
             self.focused_input = None;
             self.pending_drawing = None;
+            self.pending_brush = None;
+            self.pending_multi_points = None;
+            self.drawing_drag = None;
+            self.trade_overlay_drag = None;
+            self.drag_time_axis = None;
+            self.selected_drawing_id = None;
+            self.hovered_anchor = None;
             self.measure_overlay = None;
             self.capture_rect = None;
             self.capture_dragging = false;
@@ -1098,6 +3223,17 @@ impl GalerWorkstationView {
                 self.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
             }
             cx.notify();
+            return;
+        }
+
+        if (key == "delete" || key == "backspace")
+            && !ctrl
+            && !mods.alt
+            && let Some(sel_id) = self.selected_drawing_id.take()
+        {
+            self.hovered_anchor = None;
+            self.drawing_drag = None;
+            self.dispatch_command("chart:removeDrawing", json!({ "id": sel_id }), cx);
             return;
         }
 
@@ -1195,6 +3331,8 @@ impl GalerWorkstationView {
         payload: Value,
         cx: &mut Context<Self>,
     ) {
+        let prev_sym = self.engine.active_symbol();
+        let prev_tf = self.engine.active_timeframe();
         match self.engine.dispatch(command_id, payload) {
             Ok(val) => {
                 if command_id == "router:plan" {
@@ -1209,6 +3347,7 @@ impl GalerWorkstationView {
                         self.last_route_plan = Some(plan);
                     }
                 } else if command_id == "router:executePaper" {
+                    self.clear_cached_route_plan();
                     if val.get("status").and_then(Value::as_str) == Some("working") {
                         let oid = val
                             .get("order")
@@ -1236,14 +3375,23 @@ impl GalerWorkstationView {
                 } else {
                     self.status_banner = format!("Executed `{command_id}`");
                 }
-                if (command_id == "chart:setSymbol" || command_id == "chart:setTimeframe")
-                    && !self.offline_mode
+                if command_id == "chart:setTool"
+                    && let Some(ref tid) = self.engine.workspace.armed_tool
+                    && let Some(grp) = Self::drawing_group_for_tool(tid)
                 {
-                    self.restart_ws_stream();
-                    self.trigger_live_sync(cx);
-                    if command_id == "chart:setSymbol" {
-                        self.trigger_news_sync(cx);
-                    }
+                    self.remembered_group_tools.insert(grp, tid.clone());
+                }
+                let new_sym = self.engine.active_symbol();
+                let new_tf = self.engine.active_timeframe();
+                let sym_changed = new_sym != prev_sym
+                    || matches!(command_id, "chart:setSymbol" | "tray:openSymbol");
+                let tf_changed = new_tf != prev_tf || command_id == "chart:setTimeframe";
+                let sync_all_visible = matches!(
+                    command_id,
+                    "workspace:open" | "workspace:newTab" | "workspace:closeTab" | "chart:setLayout"
+                );
+                if sym_changed || tf_changed || sync_all_visible {
+                    self.on_active_instrument_changed(sym_changed, tf_changed, sync_all_visible, cx);
                 }
                 if command_id == "chart:addCompare"
                     && !self.offline_mode
@@ -1433,8 +3581,108 @@ impl GalerWorkstationView {
     }
 
     /// Non-blocking async BYOS + TradingAgents prompt dispatch (never blocks 60fps GPUI while
-    /// local CLIs execute, and executes returned `galer-tools` chart/indicator/order actions live).
+    /// local CLIs execute, fetches fresh live candles first on timeframe switches so quant
+    /// analysis never runs on 240 PRNG fake bars, and discards cancelled turns cleanly).
     pub fn send_acp_prompt(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let perm = self
+            .orchestrator
+            .active_thread()
+            .map_or(galer_acp::RuntimePermissionMode::ApprovalRequired, |t| {
+                t.permission_mode
+            });
+        // Defect #12: When the prompt requests a timeframe switch (or the requested symbol+TF
+        // has not yet been live-synced), fetch fresh live exchange candles off-thread BEFORE
+        // running `begin_async_prompt` so quant technicals & TradingAgents never analyze PRNG bars.
+        if !self.offline_mode
+            && perm != galer_acp::RuntimePermissionMode::PlanOnly
+            && !trimmed.starts_with("/cmd ")
+            && !trimmed.starts_with("/swarm")
+            && let Some(req_tf_str) = galer_acp::detect_requested_timeframe(trimmed)
+            && let Ok(target_tf) = Timeframe::parse(req_tf_str)
+            && let Some(sym) = self.engine.active_symbol()
+        {
+            let cur_tf = self.engine.active_timeframe();
+            let needs_live_fetch = target_tf != cur_tf
+                || !self.engine.has_live_series(&sym, target_tf)
+                || !self
+                    .live_synced_series
+                    .contains(&(sym.as_str().to_owned(), target_tf.seconds));
+            if needs_live_fetch {
+                let active_tid = self.orchestrator.active_thread_id.clone();
+                let turn_id = self.allocate_turn_id(&active_tid);
+                if let Some(t) = self.orchestrator.active_thread_mut() {
+                    t.status = galer_acp::ThreadStatus::Working;
+                }
+                self.record_thread_activity(&active_tid);
+                self.working_started_at = Some(Instant::now());
+                self.shimmer_tick = self.shimmer_tick.wrapping_add(1);
+                self.status_banner = format!(
+                    "Syncing live {} {} candles before analysis…",
+                    sym.symbol_part(),
+                    target_tf.label()
+                );
+                self.chat_pinned_bottom = true;
+                self.chat_autoscroll_frames = 4;
+                cx.notify();
+
+                let prompt_owned = trimmed.to_owned();
+                let sym_bg = sym.clone();
+                let tf_label = target_tf.label();
+                cx.spawn(async move |weak, cx| {
+                    let snap = cx
+                        .background_executor()
+                        .spawn(async move { fetch_live_instrument_snapshot(&sym_bg, target_tf, 240) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.is_turn_cancelled(&active_tid, turn_id) {
+                            this.cancelled_turn_ids.remove(&turn_id);
+                            return;
+                        }
+                        if snap.live {
+                            let prev_fills = this.engine.recent_fills.len();
+                            let fired = this.engine.ingest_live_snapshot(snap);
+                            this.live_synced_series
+                                .insert((sym.as_str().to_owned(), target_tf.seconds));
+                            if !fired.is_empty()
+                                || this.engine.recent_fills.len() > prev_fills
+                                || this.engine.take_storage_dirty()
+                            {
+                                this.flush_storage_async(cx);
+                            }
+                        }
+                        if this.engine.active_timeframe() != target_tf {
+                            let _ = this
+                                .engine
+                                .dispatch("chart:setTimeframe", json!({ "timeframe": tf_label }));
+                            if this.live_streaming && !this.offline_mode {
+                                this.restart_ws_stream();
+                            }
+                        }
+                        this.dispatch_prepared_acp_prompt(
+                            &prompt_owned,
+                            Some((active_tid, turn_id)),
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
+        self.dispatch_prepared_acp_prompt(text, None, cx);
+    }
+
+    fn dispatch_prepared_acp_prompt(
+        &mut self,
+        text: &str,
+        preallocated_turn: Option<(String, u64)>,
+        cx: &mut Context<Self>,
+    ) {
         let prev_sym = self.engine.active_symbol();
         let prev_tf = self
             .engine
@@ -1448,17 +3696,26 @@ impl GalerWorkstationView {
             &self.acp_session_id,
             text,
         );
-        let switched_pre = self.engine.active_symbol() != prev_sym
-            || self
-                .engine
-                .workspace
-                .active_cell()
-                .map(|c| c.timeframe.seconds)
-                != prev_tf;
-        if switched_pre && !self.offline_mode {
+        self.sync_thread_activity_timestamps();
+        let active_tid_now = self.orchestrator.active_thread_id.clone();
+        self.record_thread_activity(&active_tid_now);
+
+        let sym_changed_pre = self.engine.active_symbol() != prev_sym;
+        let tf_changed_pre = self
+            .engine
+            .workspace
+            .active_cell()
+            .map(|c| c.timeframe.seconds)
+            != prev_tf;
+        if sym_changed_pre {
+            self.clear_cached_route_plan();
+        }
+        if (sym_changed_pre || tf_changed_pre) && !self.offline_mode && self.live_streaming {
             self.restart_ws_stream();
             self.trigger_live_sync(cx);
-            self.trigger_news_sync(cx);
+            if sym_changed_pre {
+                self.trigger_news_sync(cx);
+            }
         }
         if let Some(first_run) = self.orchestrator.runs.first()
             && text.trim().starts_with("/swarm")
@@ -1470,6 +3727,19 @@ impl GalerWorkstationView {
         self.flush_storage_async(cx);
         match prep {
             AsyncPromptPrep::Immediate(status) => {
+                if let Some((tid, turn_id)) = preallocated_turn
+                    && self.active_turn_by_thread.get(&tid) == Some(&turn_id)
+                {
+                    self.active_turn_by_thread.remove(&tid);
+                }
+                let any_working = self
+                    .orchestrator
+                    .threads
+                    .iter()
+                    .any(|t| t.status == galer_acp::ThreadStatus::Working);
+                if !any_working {
+                    self.working_started_at = None;
+                }
                 self.materialize_pending_snapshots();
                 self.status_banner = status;
                 self.persist_orchestrator();
@@ -1477,41 +3747,177 @@ impl GalerWorkstationView {
                 self.chat_autoscroll_frames = 6;
                 cx.notify();
             }
-            AsyncPromptPrep::Background(job) => {
+            AsyncPromptPrep::Background(mut job) => {
+                let turn_thread_id = job.thread_id.clone();
+                let ui_turn_id = match preallocated_turn {
+                    Some((tid, id)) if tid == turn_thread_id => id,
+                    _ => self.allocate_turn_id(&turn_thread_id),
+                };
+                if let Some(prev_handle) = self
+                    .active_cancel_handles
+                    .insert(turn_thread_id.clone(), job.cancel_handle.clone())
+                {
+                    prev_handle.cancel();
+                }
                 self.working_started_at = Some(std::time::Instant::now());
                 self.shimmer_tick = self.shimmer_tick.wrapping_add(1);
-                self.status_banner = format!("Running {}…", job.provider.label);
                 self.chat_pinned_bottom = true;
                 self.chat_autoscroll_frames = 4;
-                cx.notify();
-                cx.spawn(async move |weak, cx| {
-                    let outcome = cx
-                        .background_executor()
-                        .spawn(async move { AgentOrchestrator::run_background_prompt_job(job) })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        this.working_started_at = None;
-                        let (status, sym_changed) = this
-                            .orchestrator
-                            .finish_async_prompt_with_engine(&mut this.engine, outcome);
-                        this.materialize_pending_snapshots();
-                        this.status_banner = status;
-                        this.flush_storage_async(cx);
-                        this.persist_orchestrator();
-                        if this.chat_pinned_bottom {
-                            this.chat_autoscroll_frames = 6;
-                        }
-                        if sym_changed && !this.offline_mode {
-                            this.restart_ws_stream();
-                            this.trigger_live_sync(cx);
-                            this.trigger_news_sync(cx);
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
+
+                // Defect #12 fallback guard: if `begin_async_prompt` flagged synthetic/unsynced
+                // candles (e.g., via a quiz action or implicit TF switch), fetch live candles
+                // off-thread and refresh `job` BEFORE invoking the BYOS CLI / fallback reply.
+                if job.needs_live_sync
+                    && !self.offline_mode
+                    && let Some(sym) = self.engine.active_symbol()
+                {
+                    let tf = self.engine.active_timeframe();
+                    let cancel_h = job.cancel_handle.clone();
+                    let orch_turn_id = job.turn_id;
+                    self.status_banner = format!(
+                        "Syncing live {} {} candles for {}…",
+                        sym.symbol_part(),
+                        tf.label(),
+                        job.provider.label
+                    );
+                    cx.notify();
+                    let sym_bg = sym.clone();
+                    cx.spawn(async move |weak, cx| {
+                        let snap = cx
+                            .background_executor()
+                            .spawn(async move {
+                                fetch_live_instrument_snapshot(&sym_bg, tf, 240)
+                            })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if cancel_h.is_cancelled()
+                                || this.orchestrator.is_turn_cancelled(orch_turn_id)
+                                || this.is_turn_cancelled(&turn_thread_id, ui_turn_id)
+                            {
+                                this.cancelled_turn_ids.remove(&ui_turn_id);
+                                return;
+                            }
+                            if snap.live {
+                                let prev_fills = this.engine.recent_fills.len();
+                                let fired = this.engine.ingest_live_snapshot(snap);
+                                this.live_synced_series
+                                    .insert((sym.as_str().to_owned(), tf.seconds));
+                                if !fired.is_empty()
+                                    || this.engine.recent_fills.len() > prev_fills
+                                    || this.engine.take_storage_dirty()
+                                {
+                                    this.flush_storage_async(cx);
+                                }
+                                this.orchestrator
+                                    .refresh_job_after_live_sync(&mut this.engine, &mut job);
+                            }
+                            this.spawn_bg_prompt_job(job, ui_turn_id, cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.spawn_bg_prompt_job(job, ui_turn_id, cx);
+                }
             }
         }
+    }
+
+    fn spawn_bg_prompt_job(
+        &mut self,
+        job: BgPromptJob,
+        ui_turn_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let turn_thread_id = job.thread_id.clone();
+        let orch_turn_id = job.turn_id;
+        let cancel_handle = job.cancel_handle.clone();
+        self.clear_streaming_turn_state();
+        let (stream_tx, stream_rx) = std::sync::mpsc::channel();
+        self.active_stream_rx = Some((turn_thread_id.clone(), ui_turn_id, stream_rx));
+        self.streaming_status = Some(format!("Running {}…", job.provider.label));
+        self.status_banner = format!("Running {}…", job.provider.label);
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    AgentOrchestrator::run_background_prompt_job_streaming(job, stream_tx)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                // Defect #4: Silently discard late completions from stopped/superseded turns
+                // so cancelled turns NEVER append text or execute `galer-tools`.
+                let was_cancelled = outcome.is_cancelled()
+                    || cancel_handle.is_cancelled()
+                    || this.orchestrator.is_turn_cancelled(orch_turn_id)
+                    || this.is_turn_cancelled(&turn_thread_id, ui_turn_id);
+                if this
+                    .active_cancel_handles
+                    .get(&turn_thread_id)
+                    .is_some_and(|h| h.turn_id() == orch_turn_id)
+                {
+                    this.active_cancel_handles.remove(&turn_thread_id);
+                }
+                if was_cancelled {
+                    this.cancelled_turn_ids.remove(&ui_turn_id);
+                    this.clear_streaming_turn_state();
+                    return;
+                }
+                if this.active_turn_by_thread.get(&turn_thread_id) == Some(&ui_turn_id) {
+                    this.active_turn_by_thread.remove(&turn_thread_id);
+                }
+                this.clear_streaming_turn_state();
+                let (status, sym_changed) = this
+                    .orchestrator
+                    .finish_async_prompt_with_engine(&mut this.engine, outcome);
+                this.record_thread_activity(&turn_thread_id);
+                this.sync_thread_activity_timestamps();
+                let any_still_working = this
+                    .orchestrator
+                    .threads
+                    .iter()
+                    .any(|t| t.status == galer_acp::ThreadStatus::Working);
+                if !any_still_working {
+                    this.working_started_at = None;
+                }
+                this.materialize_pending_snapshots();
+                this.status_banner = status;
+                this.flush_storage_async(cx);
+                this.persist_orchestrator();
+                if this.chat_pinned_bottom {
+                    this.chat_autoscroll_frames = 6;
+                }
+                if sym_changed {
+                    this.clear_cached_route_plan();
+                    if !this.offline_mode && this.live_streaming {
+                        this.restart_ws_stream();
+                        this.trigger_live_sync(cx);
+                        this.trigger_news_sync(cx);
+                    }
+                }
+                // Auto-drain next queued prompt on the active thread if one was queued while working
+                let next_queued = if this.orchestrator.active_thread_id == turn_thread_id {
+                    this.orchestrator.active_thread_mut().and_then(|t| {
+                        if t.status != galer_acp::ThreadStatus::Working
+                            && !t.queued_prompts.is_empty()
+                        {
+                            Some(t.queued_prompts.remove(0))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(next_prompt) = next_queued {
+                    this.persist_orchestrator();
+                    this.send_acp_prompt(&next_prompt, cx);
+                    return;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Probes one local BYOS provider's real authentication / quota / ACP status off-thread
@@ -1646,7 +4052,10 @@ impl GalerWorkstationView {
         .detach();
     }
 
-    fn collect_cell_paint_data(&mut self, cell_idx: usize) -> (CanvasPaintData, Option<RsiPaintData>) {
+    fn collect_cell_paint_data(
+        &mut self,
+        cell_idx: usize,
+    ) -> (CanvasPaintData, Vec<SubpaneSpec>, BTreeMap<String, DrawingStyle>) {
         let scheme = self.engine.workspace.settings.color_scheme;
         let palette = palette_for(scheme);
         let cell_opt = self
@@ -1747,11 +4156,10 @@ impl GalerWorkstationView {
         }
 
         let mut indicator_lines = Vec::new();
-        let mut osc_lines: Vec<OscillatorLine> = Vec::new();
-        let mut osc_titles: Vec<String> = Vec::new();
-        let mut osc_bounded = true;
+        let mut subpanes: Vec<SubpaneSpec> = Vec::new();
         if let Some(ref s) = series {
             let last_b = s.last();
+            let params_hash = self.indicator_params_hash(&indicators);
             let cache_key = IndicatorCacheKey {
                 symbol: sym.as_str().to_owned(),
                 tf_secs: tf.seconds,
@@ -1763,29 +4171,31 @@ impl GalerWorkstationView {
                 last_close_bits: last_b.map_or(0, |b| b.close.to_bits()),
                 indicators: indicators.clone(),
                 hidden_indicators: hidden_inds.clone(),
+                params_hash,
             };
             let mut cache = self.indicator_cache.borrow_mut();
             let hit = cache.get(&cell_idx).is_some_and(|c| c.key == cache_key);
             if !hit {
                 let mut cached_overlays = Vec::new();
                 let mut cached_oscs = Vec::new();
-                let mut cached_titles = Vec::new();
                 for slug in &indicators {
                     if hidden_inds.iter().any(|h| h == slug) {
                         continue;
                     }
                     let is_bounded_slug =
                         matches!(slug.as_str(), "rsi-14" | "stoch-rsi" | "mfi-14" | "adx-14");
-                    for plot in galer_indicators::evaluate_slug(s, slug) {
+                    let eval_plots = if let Some(custom_p) = self.indicator_params_map.get(slug) {
+                        galer_indicators::evaluate_with_params(s, slug, custom_p)
+                    } else {
+                        galer_indicators::evaluate_slug(s, slug)
+                    };
+                    for plot in eval_plots {
                         if plot.overlay {
                             cached_overlays.push((plot.color_hex, plot.values));
                         } else {
-                            let upper_slug = slug.to_uppercase();
-                            if !cached_titles.iter().any(|t| t == &upper_slug) {
-                                cached_titles.push(upper_slug);
-                            }
                             let is_hist = plot.name.to_lowercase().contains("hist");
                             cached_oscs.push(CachedOscLine {
+                                slug: slug.clone(),
                                 name: plot.name,
                                 color_hex: plot.color_hex,
                                 values: plot.values,
@@ -1801,7 +4211,6 @@ impl GalerWorkstationView {
                         key: cache_key,
                         overlay_lines: cached_overlays,
                         osc_lines: cached_oscs,
-                        osc_titles: cached_titles,
                     },
                 );
             }
@@ -1810,19 +4219,44 @@ impl GalerWorkstationView {
                     let slice = vals.get(start_idx..end_idx).unwrap_or(vals).to_vec();
                     indicator_lines.push((*color_hex, slice));
                 }
+                // Group oscillator lines by indicator slug so RSI, MACD, ATR stack independently!
+                let mut slug_order: Vec<String> = Vec::new();
+                let mut grouped: BTreeMap<String, (bool, Vec<OscillatorLine>)> = BTreeMap::new();
                 for osc in &entry.osc_lines {
-                    if !osc.bounded_0_100 {
-                        osc_bounded = false;
+                    if !slug_order.iter().any(|k| k == &osc.slug) {
+                        slug_order.push(osc.slug.clone());
                     }
-                    let slice = osc.values.get(start_idx..end_idx).unwrap_or(&osc.values).to_vec();
-                    osc_lines.push(OscillatorLine {
+                    let slice = osc
+                        .values
+                        .get(start_idx..end_idx)
+                        .unwrap_or(&osc.values)
+                        .to_vec();
+                    let slot = grouped
+                        .entry(osc.slug.clone())
+                        .or_insert_with(|| (osc.bounded_0_100, Vec::new()));
+                    if !osc.bounded_0_100 {
+                        slot.0 = false;
+                    }
+                    slot.1.push(OscillatorLine {
                         name: osc.name.clone(),
                         color_hex: osc.color_hex,
                         values: slice,
                         histogram: osc.histogram,
                     });
                 }
-                osc_titles = entry.osc_titles.clone();
+                for slug in slug_order {
+                    if let Some((bounded, lines)) = grouped.remove(&slug)
+                        && !lines.is_empty()
+                    {
+                        subpanes.push(SubpaneSpec::from_oscillator(
+                            slug.clone(),
+                            slug.to_uppercase(),
+                            lines,
+                            bounded,
+                            palette,
+                        ));
+                    }
+                }
             }
             drop(cache);
             // Render custom Pine Script v6 `plot(...)` lines from the latest strategy run on matching symbol/TF.
@@ -1831,6 +4265,8 @@ impl GalerWorkstationView {
                 && bt.timeframe == tf
                 && !bt.plots.is_empty()
             {
+                let mut pine_osc_lines = Vec::new();
+                let mut pine_bounded = true;
                 for plot in &bt.plots {
                     let slice = plot
                         .values
@@ -1839,13 +4275,12 @@ impl GalerWorkstationView {
                         .to_vec();
                     if plot.overlay {
                         indicator_lines.push((plot.color_hex, slice));
-                    } else if osc_lines.is_empty() {
-                        osc_bounded = plot.name.to_uppercase().contains("RSI");
-                        if !osc_titles.iter().any(|t| t == &bt.script_title) {
-                            osc_titles.push(bt.script_title.clone());
+                    } else {
+                        if !plot.name.to_uppercase().contains("RSI") {
+                            pine_bounded = false;
                         }
                         let is_hist = plot.name.to_lowercase().contains("hist");
-                        osc_lines.push(OscillatorLine {
+                        pine_osc_lines.push(OscillatorLine {
                             name: plot.name.clone(),
                             color_hex: plot.color_hex,
                             values: slice,
@@ -1853,33 +4288,36 @@ impl GalerWorkstationView {
                         });
                     }
                 }
+                if !pine_osc_lines.is_empty() {
+                    subpanes.push(SubpaneSpec::from_oscillator(
+                        "pine-plot",
+                        bt.script_title.clone(),
+                        pine_osc_lines,
+                        pine_bounded,
+                        palette,
+                    ));
+                }
             }
         }
-        let rsi_subpane = if osc_lines.is_empty() {
-            None
-        } else {
-            Some(RsiPaintData {
-                title: osc_titles.join(" · "),
-                lines: osc_lines,
-                bounded_0_100: osc_bounded,
-                palette,
-            })
-        };
 
         let drawing_objs = self.engine.drawings.for_instrument(&sym);
         let drawing_prices: Vec<(u32, f64)> = drawing_objs
             .iter()
             .filter_map(|d| d.points.first().map(|pt| (d.color_hex, pt.price)))
             .collect();
+        let mut drawing_styles: BTreeMap<String, DrawingStyle> = BTreeMap::new();
         let drawings: Vec<CanvasDrawing> = drawing_objs
             .iter()
-            .map(|d| CanvasDrawing {
-                id: d.id.clone(),
-                kind: d.kind,
-                points: d.points.clone(),
-                color_hex: d.color_hex,
-                label: d.label.clone(),
-                locked: d.locked,
+            .map(|d| {
+                drawing_styles.insert(d.id.clone(), d.style);
+                CanvasDrawing {
+                    id: d.id.clone(),
+                    kind: d.kind,
+                    points: d.points.clone(),
+                    color_hex: d.color_hex,
+                    label: d.label.clone(),
+                    locked: d.locked,
+                }
             })
             .collect();
 
@@ -1954,7 +4392,8 @@ impl GalerWorkstationView {
                 crosshair_norm,
                 snap_mode: self.engine.workspace.snap,
             },
-            rsi_subpane,
+            subpanes,
+            drawing_styles,
         )
     }
 
@@ -2111,11 +4550,12 @@ impl GalerWorkstationView {
         // Subtle separator before workspace tabs
         bar = bar.child(div().w(px(1.0)).h(px(16.0)).bg(to_gpui_rgba(pal.chrome_line)));
 
-        // Workspace tabs cleanly integrated into header bar
+        // Workspace tabs cleanly integrated into header bar (right-click context menu supported)
         for (idx, tab) in tabs.into_iter().enumerate() {
             let is_active = tab.id == active_id;
             let open_id = tab.id.clone();
             let close_id = tab.id.clone();
+            let ctx_id = tab.id.clone();
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("tab-{idx}")))
@@ -2146,6 +4586,18 @@ impl GalerWorkstationView {
                             cx,
                         );
                     }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = Some(ContextMenuState::WorkspaceTab {
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y) + 8.0,
+                                tab_id: ctx_id.clone(),
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .child(tab.title)
                     .child(
                         div()
@@ -2153,6 +4605,7 @@ impl GalerWorkstationView {
                             .flex()
                             .items_center()
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.dispatch_command(
                                     "workspace:closeTab",
                                     json!({ "workspaceId": close_id }),
@@ -2189,25 +4642,17 @@ impl GalerWorkstationView {
         // Right header actions (BYOS ACP indicator replaces Sign in / Sign up!)
         .child({
             let ws_stats = self.ws_stream.as_ref().map(LiveStreamHandle::stats);
-            let is_ws_live = ws_stats.is_some_and(|s| s.connected)
-                || self.engine.live_feed_source.starts_with("WS");
-            let is_exch_live = self.engine.live_feed_source.starts_with("Live");
-            let live_lbl = if !live {
-                "PAUSED".to_owned()
-            } else if is_ws_live {
-                match ws_stats {
-                    Some(st) if st.connected && st.wire_latency_ms > 0 && st.msgs_per_sec > 0 => {
-                        format!("WS · {}ms · {}/s", st.wire_latency_ms, st.msgs_per_sec)
-                    }
-                    Some(st) if st.connected && st.wire_latency_ms > 0 => {
-                        format!("WS · {}ms", st.wire_latency_ms)
-                    }
-                    _ => "WS · LIVE".to_owned(),
-                }
-            } else if is_exch_live {
-                "LIVE · EXCH".to_owned()
-            } else {
-                "LIVE".to_owned()
+            let (badge_tone, live_lbl) = compute_live_badge(
+                live,
+                self.offline_mode,
+                self.engine.feed_status(),
+                ws_stats,
+                &self.engine.live_feed_source,
+            );
+            let badge_col = match badge_tone {
+                LiveBadgeTone::Live => pal.up,
+                LiveBadgeTone::Reconnecting | LiveBadgeTone::Simulated => pal.flare_warm,
+                LiveBadgeTone::Paused => pal.fg_muted,
             };
             div()
                 .id("hdr-live")
@@ -2219,24 +4664,17 @@ impl GalerWorkstationView {
                 .rounded(px(5.0))
                 .text_size(px(11.0))
                 .font_family("Consolas")
-                .text_color(to_gpui_rgba(if live { pal.up } else { pal.fg_muted }))
+                .text_color(to_gpui_rgba(badge_col))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.live_streaming = !this.live_streaming;
-                    if this.live_streaming && !this.offline_mode {
-                        this.restart_ws_stream();
-                        this.trigger_live_sync(cx);
-                    } else {
-                        this.ws_stream = None;
-                    }
-                    cx.notify();
+                    this.set_live_streaming(!this.live_streaming, cx);
                 }))
                 .child(
                     div()
                         .w(px(6.0))
                         .h(px(6.0))
                         .rounded(px(99.0))
-                        .bg(to_gpui_rgba(if live { pal.up } else { pal.fg_muted })),
+                        .bg(to_gpui_rgba(badge_col)),
                 )
                 .child(live_lbl)
         })
@@ -2324,6 +4762,73 @@ impl GalerWorkstationView {
                 }))
                 .child(format!("ACP · {ready_agents} Ready")),
         )
+        // Compact T3-style GitHub Auto-Update pill (shown ONLY when Available/Downloading/ReadyToInstall)
+        .children({
+            let pill_spec: Option<(String, Rgba8, Rgba8)> = match &self.update_status {
+                UpdateStatus::Available(rel)
+                    if self.update_dismissed_version.as_deref()
+                        != Some(rel.latest_version.as_str()) =>
+                {
+                    Some((
+                        format!("↑ v{}", rel.latest_version),
+                        Rgba8::rgba(59, 130, 246, 36),
+                        Rgba8::rgb(125, 185, 255),
+                    ))
+                }
+                UpdateStatus::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    let lbl = match total_bytes {
+                        Some(tot) if *tot > 0 => {
+                            let pct = ((*downloaded_bytes as f64) / (*tot as f64) * 100.0)
+                                .clamp(0.0, 100.0);
+                            format!("↓ {pct:.0}%")
+                        }
+                        _ => format!("↓ {:.1}MB", (*downloaded_bytes as f64) / 1_048_576.0),
+                    };
+                    Some((
+                        lbl,
+                        Rgba8::rgba(59, 130, 246, 36),
+                        Rgba8::rgb(147, 197, 253),
+                    ))
+                }
+                UpdateStatus::ReadyToInstall { latest_version, .. } => Some((
+                    format!("↻ Install v{latest_version}"),
+                    Rgba8::rgba(16, 185, 129, 44),
+                    Rgba8::rgb(52, 211, 153),
+                )),
+                _ => None,
+            };
+            pill_spec.map(|(lbl, bg_c, fg_c)| {
+                div()
+                    .id("hdr-update-pill")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(to_gpui_rgba(bg_c))
+                    .border_1()
+                    .border_color(to_gpui_rgba(fg_c))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .font_family("Consolas")
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(to_gpui_rgba(fg_c))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_popover(PopoverKind::UpdatePopover, None, cx);
+                        }),
+                    )
+                    .child(lbl)
+            })
+        })
         .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
         // Native top-right window controls (Minimize, Maximize, Close)
         .child(
@@ -2932,17 +5437,17 @@ impl GalerWorkstationView {
             );
 
         let catalog = drawing_catalog();
-        let groups: [(&str, &str, IconKind); 7] = [
-            ("Lines", "trendline", IconKind::Trendline),
-            ("Fibonacci", "fib-retracement", IconKind::Fib),
-            ("Patterns", "xabcd", IconKind::Patterns),
-            ("Measurements", "long-position", IconKind::LongShort),
-            ("Shapes", "rect", IconKind::Rect),
-            ("Text", "text", IconKind::Text),
-            ("Icons", "flag", IconKind::Flag),
+        let groups: [&str; 7] = [
+            "Lines",
+            "Fibonacci",
+            "Patterns",
+            "Measurements",
+            "Shapes",
+            "Text",
+            "Icons",
         ];
 
-        for (group_name, default_tid, ik) in groups {
+        for group_name in groups {
             let group_armed_id = armed.as_deref().and_then(|aid| {
                 catalog
                     .iter()
@@ -2950,12 +5455,14 @@ impl GalerWorkstationView {
                     .map(|s| s.id.clone())
             });
             let is_armed = group_armed_id.is_some();
-            let arm_tid = group_armed_id.unwrap_or_else(|| default_tid.to_owned());
+            let arm_tid =
+                group_armed_id.unwrap_or_else(|| self.remembered_tool_for_group(group_name));
             let flyout_open = self.active_popover
                 == Some(PopoverKind::DrawingGroupFlyout(group_name.to_owned()));
             let grp_owned = group_name.to_owned();
+            let grp_owned_parent = group_name.to_owned();
+            let display_ik = drawing_tool_icon(&arm_tid);
 
-            let display_ik = if arm_tid == "brush" { IconKind::Brush } else { ik };
             rail = rail.child(
                 div()
                     .flex()
@@ -2965,7 +5472,8 @@ impl GalerWorkstationView {
                     .pl(px(4.0))
                     .gap(px(1.0))
                     .child(
-                        // Main icon ARMS the tool (never auto-places on rail click!)
+                        // Inactive parent arms its remembered child tool; clicking an already-active
+                        // parent toggles its child tools flyout anchored right beside this row.
                         div()
                             .id(SharedString::from(format!("tool-grp-{group_name}")))
                             .w(px(29.0))
@@ -2984,18 +5492,43 @@ impl GalerWorkstationView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.pending_drawing = None;
-                                    this.dispatch_command(
-                                        "chart:setMode",
-                                        json!({ "mode": null }),
-                                        cx,
-                                    );
-                                    this.dispatch_command(
-                                        "chart:setTool",
-                                        json!({ "type": arm_tid }),
-                                        cx,
-                                    );
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let anchor_y =
+                                        (f32::from(ev.position.y) - 14.0).clamp(78.0, 340.0);
+                                    if is_armed {
+                                        this.drawing_flyout_anchor_y = Some(anchor_y);
+                                        this.open_popover(
+                                            PopoverKind::DrawingGroupFlyout(
+                                                grp_owned_parent.clone(),
+                                            ),
+                                            Some(InputTarget::DrawingFlyoutSearch),
+                                            cx,
+                                        );
+                                    } else {
+                                        if matches!(
+                                            this.active_popover,
+                                            Some(PopoverKind::DrawingGroupFlyout(_))
+                                        ) {
+                                            this.active_popover = None;
+                                            this.drawing_flyout_anchor_y = None;
+                                            this.focused_input = None;
+                                            this.inputs.clear(InputTarget::DrawingFlyoutSearch);
+                                        }
+                                        this.pending_drawing = None;
+                                        this.pending_brush = None;
+                                        this.pending_multi_points = None;
+                                        this.dispatch_command(
+                                            "chart:setMode",
+                                            json!({ "mode": null }),
+                                            cx,
+                                        );
+                                        this.dispatch_command(
+                                            "chart:setTool",
+                                            json!({ "type": arm_tid }),
+                                            cx,
+                                        );
+                                    }
                                 }),
                             )
                             .child(icon(
@@ -3005,7 +5538,7 @@ impl GalerWorkstationView {
                             )),
                     )
                     .child(
-                        // Subtle right-side `›` flyout opener for searchable `— more` tool group
+                        // Right-side `›` flyout opener anchored directly beside this parent row
                         div()
                             .id(SharedString::from(format!("tool-more-{group_name}")))
                             .w(px(10.0))
@@ -3014,16 +5547,26 @@ impl GalerWorkstationView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(9.0))
+                            .text_size(px(9.5))
                             .text_color(to_gpui_rgba(if flyout_open {
                                 pal.fg_bright
+                            } else if is_armed {
+                                pal.fg_soft
                             } else {
-                                pal.border_strong
+                                pal.fg_muted
                             }))
+                            .hover(move |s| {
+                                s.bg(to_gpui_rgba(pal.surface_elev))
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let anchor_y =
+                                        (f32::from(ev.position.y) - 14.0).clamp(78.0, 340.0);
+                                    this.drawing_flyout_anchor_y = Some(anchor_y);
                                     this.open_popover(
                                         PopoverKind::DrawingGroupFlyout(grp_owned.clone()),
                                         Some(InputTarget::DrawingFlyoutSearch),
@@ -3277,23 +5820,31 @@ impl GalerWorkstationView {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (rows, cols) = self
+        let active_layout = self
             .engine
             .workspace
             .active_tab()
-            .map_or((1, 1), |t| t.layout.dimensions());
+            .map_or(GridLayout::Single, |t| t.layout);
+        let (rows, cols) = active_layout.dimensions();
+        let row_col_counts: Vec<usize> = match active_layout {
+            GridLayout::TwoPlusOne => vec![2, 1],
+            GridLayout::OnePlusTwo => vec![1, 2],
+            GridLayout::ThreePlusOne => vec![3, 1],
+            _ => vec![cols; rows],
+        };
         let active_cell_idx = self
             .engine
             .workspace
             .active_tab()
             .map_or(0, |t| t.active_cell);
 
-        let total_cells = rows.saturating_mul(cols);
+        let total_cells = active_layout.cell_count();
         self.cell_bounds
             .borrow_mut()
             .retain(|k, _| *k < total_cells);
 
-        let (_, active_rsi) = self.collect_cell_paint_data(active_cell_idx);
+        let (active_cell_data, active_subpanes, _) = self.collect_cell_paint_data(active_cell_idx);
+        let active_right_margin_frac = active_cell_data.right_margin_frac();
         let cs = self.engine.workspace.chart_settings.clone();
 
         let mut grid_rows = div()
@@ -3307,7 +5858,7 @@ impl GalerWorkstationView {
             .gap(px(2.0));
         let mut cell_cursor = 0_usize;
 
-        for _r in 0..rows {
+        for row_cols in row_col_counts {
             let mut row_div = div()
                 .flex()
                 .flex_1()
@@ -3316,11 +5867,12 @@ impl GalerWorkstationView {
                 .w_full()
                 .overflow_hidden()
                 .gap(px(2.0));
-            for _c in 0..cols {
+            for _c in 0..row_cols {
                 let idx = cell_cursor;
                 cell_cursor = cell_cursor.saturating_add(1);
-                let (cell_data, _) = self.collect_cell_paint_data(idx);
-                let axis = cell_data.compute_axis_summary();
+                let (cell_data, _, drawing_styles) = self.collect_cell_paint_data(idx);
+                let scale_mode = self.cell_scale_mode(idx);
+                let axis = cell_data.compute_axis_summary_with_scale(scale_mode);
                 let measure_badge = cell_data
                     .measure_overlay
                     .as_ref()
@@ -3332,6 +5884,40 @@ impl GalerWorkstationView {
                     .active_tab()
                     .and_then(|t| t.cells.get(idx).cloned())
                     .or_else(|| self.engine.workspace.active_cell().cloned());
+                let cell_has_live = cell_meta.as_ref().is_some_and(|c| {
+                    self.engine.has_live_series(&c.symbol, c.timeframe)
+                        || self
+                            .live_synced_series
+                            .contains(&(c.symbol.as_str().to_owned(), c.timeframe.seconds))
+                });
+                let cell_sym = cell_meta.as_ref().map_or_else(
+                    || {
+                        galer_types::InstrumentId::new("BINANCE:BTCUSDT")
+                            .unwrap_or_else(|_| std::process::abort())
+                    },
+                    |c| c.symbol.clone(),
+                );
+                let mut trade_overlays = self.build_cell_trade_overlays(&cell_sym, axis.last_price);
+                if let Some((d_cell, ref d_sym, is_tp, live_px)) = self.trade_overlay_drag
+                    && d_cell == idx
+                    && d_sym == cell_sym.as_str()
+                {
+                    let target_kind = if is_tp {
+                        TradeOverlayKind::TakeProfit
+                    } else {
+                        TradeOverlayKind::StopLoss
+                    };
+                    for ov in &mut trade_overlays {
+                        if ov.kind == target_kind {
+                            ov.price = live_px;
+                            ov.label = format!(
+                                "{} {}",
+                                if is_tp { "TP" } else { "SL" },
+                                format_price(live_px)
+                            );
+                        }
+                    }
+                }
                 let (sym_short, exch, tf_lbl, inds, hidden_inds, compares) = match cell_meta {
                     Some(c) => (
                         c.symbol.symbol_part().to_owned(),
@@ -3371,6 +5957,31 @@ impl GalerWorkstationView {
                 };
 
                 let focused = idx == active_cell_idx;
+                let (pending_brush_points, pending_brush_color) = self
+                    .pending_brush
+                    .as_ref()
+                    .filter(|(c, _, _)| *c == idx)
+                    .map_or_else(|| (Vec::new(), 0x0038_C0FD), |(_, pts, col)| (pts.clone(), *col));
+                let (pending_multi_kind, pending_multi_points, pending_multi_color) = self
+                    .pending_multi_points
+                    .as_ref()
+                    .filter(|(c, _, _, _)| *c == idx)
+                    .map_or_else(
+                        || (None, Vec::new(), 0x0038_C0FD),
+                        |(_, k, pts, col)| (Some(*k), pts.clone(), *col),
+                    );
+                let paint_opts = ChartPaintOptions {
+                    scale_mode,
+                    selected_drawing_id: self.selected_drawing_id.clone(),
+                    hovered_anchor: self.hovered_anchor.clone(),
+                    pending_brush_points,
+                    pending_brush_color,
+                    pending_multi_kind,
+                    pending_multi_points,
+                    pending_multi_color,
+                    drawing_styles,
+                    trade_overlays,
+                };
                 let bounds_rc = Rc::clone(&self.cell_bounds);
                 let cell_canvas = canvas(
                     move |bounds, _window, _cx| {
@@ -3378,7 +5989,7 @@ impl GalerWorkstationView {
                         bounds
                     },
                     move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
-                        paint_gpui_chart(bounds, &cell_data, window);
+                        paint_gpui_chart_with_options(bounds, &cell_data, &paint_opts, window);
                     },
                 )
                 .size_full();
@@ -3398,9 +6009,7 @@ impl GalerWorkstationView {
                         gpui::MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            if let Some(tab) = this.engine.workspace.active_tab_mut() {
-                                tab.active_cell = idx;
-                            }
+                            this.set_active_cell(idx, cx);
                             if ev.click_count >= 2 {
                                 this.drag_y_scale = None;
                                 this.dispatch_command(
@@ -3509,8 +6118,10 @@ impl GalerWorkstationView {
                     );
                 }
 
-                // Bottom numeric time axis (`22px` tall, TradingView priority-weighted marks)
+                // Bottom numeric time axis (`22px` tall, TradingView priority-weighted marks,
+                // horizontal drag-to-zoom + double-click full chart view reset)
                 let mut time_axis = div()
+                    .id(SharedString::from(format!("time-axis-{idx}")))
                     .relative()
                     .flex_shrink_0()
                     .h(px(22.0))
@@ -3518,7 +6129,30 @@ impl GalerWorkstationView {
                     .bg(to_gpui_rgba(pal.bg))
                     .border_t_1()
                     .border_color(to_gpui_rgba(pal.border_faint))
-                    .font_family("Consolas");
+                    .font_family("Consolas")
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_active_cell(idx, cx);
+                            if ev.click_count >= 2 {
+                                this.drag_time_axis = None;
+                                this.cell_scale_modes.insert(idx, PriceScaleMode::Linear);
+                                if let Some(tab) = this.engine.workspace.active_tab_mut()
+                                    && let Some(c) = tab.cells.get_mut(idx)
+                                {
+                                    c.right_offset = 0;
+                                    c.visible_bars = 120;
+                                    c.y_scale_zoom = 1.0;
+                                }
+                                this.status_banner = "Reset chart time & price view".to_owned();
+                                cx.notify();
+                            } else {
+                                this.drag_time_axis = Some((f32::from(ev.position.x), idx));
+                            }
+                        }),
+                    );
                 for t in &axis.time_ticks {
                     time_axis = time_axis.child(
                         div()
@@ -3576,6 +6210,24 @@ impl GalerWorkstationView {
                     .gap(px(2.0));
 
                 if cs.show_symbol_name {
+                    let ws_stats_hdr = self.ws_stream.as_ref().map(LiveStreamHandle::stats);
+                    let cell_feed_status = if cell_has_live && !self.offline_mode {
+                        FeedStatus::Live
+                    } else {
+                        self.engine.feed_status()
+                    };
+                    let (dot_tone, _) = compute_live_badge(
+                        self.live_streaming,
+                        self.offline_mode,
+                        cell_feed_status,
+                        if focused { ws_stats_hdr } else { None },
+                        &self.engine.live_feed_source,
+                    );
+                    let dot_col = match dot_tone {
+                        LiveBadgeTone::Live => pal.up,
+                        LiveBadgeTone::Reconnecting | LiveBadgeTone::Simulated => pal.flare_warm,
+                        LiveBadgeTone::Paused => pal.fg_muted,
+                    };
                     statusline = statusline.child(
                         div()
                             .flex()
@@ -3613,7 +6265,7 @@ impl GalerWorkstationView {
                                     .w(px(7.0))
                                     .h(px(7.0))
                                     .rounded(px(99.0))
-                                    .bg(to_gpui_rgba(pal.up)),
+                                    .bg(to_gpui_rgba(dot_col)),
                             ),
                     );
                 }
@@ -3654,6 +6306,7 @@ impl GalerWorkstationView {
 
                     for (i_idx, slug) in inds.iter().enumerate() {
                         let is_hidden = hidden_inds.iter().any(|h| h == slug);
+                        let slug_cfg = slug.clone();
                         let slug_vis = slug.clone();
                         let slug_rm = slug.clone();
                         ind_row = ind_row.child(
@@ -3678,6 +6331,23 @@ impl GalerWorkstationView {
                                             pal.quant_text
                                         }))
                                         .child(slug.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hud-ind-cfg-{idx}-{i_idx}")))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_indicator_params_editor(&slug_cfg, cx);
+                                            }),
+                                        )
+                                        .child(icon(
+                                            IconKind::Settings,
+                                            10.0,
+                                            to_gpui_rgba(pal.fg_muted),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -3848,9 +6518,7 @@ impl GalerWorkstationView {
                         pal.bg
                     }))
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                        if let Some(tab) = this.engine.workspace.active_tab_mut() {
-                            tab.active_cell = idx;
-                        }
+                        this.set_active_cell(idx, cx);
                         let dy = match ev.delta {
                             ScrollDelta::Pixels(p) => f32::from(p.y),
                             ScrollDelta::Lines(p) => p.y * 16.0,
@@ -3858,6 +6526,16 @@ impl GalerWorkstationView {
                         if dy.abs() < 0.01 {
                             return;
                         }
+                        let anchor_x_frac = this
+                            .cell_bounds
+                            .borrow()
+                            .get(&idx)
+                            .map(|b| {
+                                let bx = f32::from(b.origin.x);
+                                let bw = f32::from(b.size.width).max(1.0);
+                                ((f32::from(ev.position.x) - bx) / bw).clamp(0.0, 1.0)
+                            })
+                            .unwrap_or(0.5);
                         let cur_vis = this
                             .engine
                             .workspace
@@ -3868,7 +6546,7 @@ impl GalerWorkstationView {
                             .smooth_zoom
                             .filter(|z| z.cell_idx == idx)
                             .map_or(cur_vis, |z| z.target_bars);
-                        // Proportional smooth zoom (~11% per notch, gentle micro-steps for trackpads)
+                        // Proportional smooth cursor-anchored zoom (~11% per notch)
                         let notches = (f64::from(dy) / 24.0).clamp(-3.0, 3.0);
                         let factor = 0.89_f64.powf(notches);
                         let next_target = (base_target * factor).clamp(20.0, 400.0);
@@ -3878,6 +6556,8 @@ impl GalerWorkstationView {
                             cell_idx: idx,
                             current_bars: cur_after,
                             target_bars: next_target,
+                            anchor_x_frac,
+                            offset_residual: 0.0,
                         });
                         let cmd_delta = if first_delta != 0 {
                             first_delta
@@ -3888,27 +6568,64 @@ impl GalerWorkstationView {
                         };
                         this.dispatch_command("chart:zoom", json!({ "delta": cmd_delta }), cx);
                     }))
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
-                        this.pending_drawing = None;
-                        this.measure_overlay = None;
-                        this.capture_rect = None;
-                        this.capture_dragging = false;
-                        if this.engine.workspace.armed_tool.is_some() {
-                            this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
-                        }
-                        if this.engine.workspace.drawing_mode.is_some() {
-                            this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
-                        }
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let had_active_tool = this.pending_drawing.is_some()
+                                || this.pending_brush.is_some()
+                                || this.pending_multi_points.is_some()
+                                || this.measure_overlay.is_some()
+                                || this.capture_rect.is_some()
+                                || this.engine.workspace.armed_tool.is_some()
+                                || this.engine.workspace.drawing_mode.is_some();
+                            if had_active_tool {
+                                this.pending_drawing = None;
+                                this.pending_brush = None;
+                                this.pending_multi_points = None;
+                                this.measure_overlay = None;
+                                this.capture_rect = None;
+                                this.capture_dragging = false;
+                                if this.engine.workspace.armed_tool.is_some() {
+                                    this.dispatch_command(
+                                        "chart:setTool",
+                                        json!({ "type": null }),
+                                        cx,
+                                    );
+                                }
+                                if this.engine.workspace.drawing_mode.is_some() {
+                                    this.dispatch_command(
+                                        "chart:setMode",
+                                        json!({ "mode": null }),
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            this.set_active_cell(idx, cx);
+                            let mx = f32::from(ev.position.x);
+                            let my = f32::from(ev.position.y);
+                            if let Some((_, _, pt, _)) = this.canvas_point_at(idx, mx, my) {
+                                this.context_menu = Some(ContextMenuState::ChartCanvas {
+                                    x: mx,
+                                    y: my,
+                                    cell_idx: idx,
+                                    price: pt.price,
+                                    time_ms: pt.time_ms,
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         this.focused_input = None;
-                        if let Some(tab) = this.engine.workspace.active_tab_mut() {
-                            tab.active_cell = idx;
-                        }
+                        this.context_menu = None;
+                        this.set_active_cell(idx, cx);
                         let mx = f32::from(ev.position.x);
                         let my = f32::from(ev.position.y);
                         let mode = this.engine.workspace.drawing_mode;
+                        let scale_mode = this.cell_scale_mode(idx);
 
                         if mode == Some(DrawingMode::Capture) {
                             if let Some((rx, ry, _, _)) = this.canvas_point_at(idx, mx, my) {
@@ -3951,8 +6668,12 @@ impl GalerWorkstationView {
 
                         if mode == Some(DrawingMode::Eraser) {
                             if let Some((rx, ry, _, paint_data)) = this.canvas_point_at(idx, mx, my)
-                                && let Some(hit_id) = hit_test_drawing(&paint_data, rx, ry)
+                                && let Some(hit_id) =
+                                    hit_test_drawing_with_scale(&paint_data, rx, ry, scale_mode)
                             {
+                                if this.selected_drawing_id.as_deref() == Some(hit_id.as_str()) {
+                                    this.selected_drawing_id = None;
+                                }
                                 this.dispatch_command(
                                     "chart:removeDrawing",
                                     json!({ "id": hit_id }),
@@ -3964,9 +6685,17 @@ impl GalerWorkstationView {
 
                         if let Some(armed) = this.engine.workspace.armed_tool.clone() {
                             if let Some((_, _, pt, _)) = this.canvas_point_at(idx, mx, my) {
+                                if armed == "brush" {
+                                    this.pending_brush = Some((idx, vec![pt], 0x0038_C0FD));
+                                    this.status_banner =
+                                        "Brush: drag to sketch, release to finish".to_owned();
+                                    cx.notify();
+                                    return;
+                                }
                                 let kind = DrawingKind::from_tool_id(&armed)
                                     .unwrap_or(DrawingKind::Trendline);
-                                if kind.required_points() <= 1 {
+                                let req = kind.required_points();
+                                if req <= 1 {
                                     this.dispatch_command(
                                         "chart:addDrawing",
                                         json!({
@@ -3975,36 +6704,166 @@ impl GalerWorkstationView {
                                         }),
                                         cx,
                                     );
-                                } else if let Some(pending) = this.pending_drawing.take()
-                                    && pending.cell_idx == idx
-                                {
-                                    this.dispatch_command(
-                                        "chart:addDrawing",
-                                        json!({
-                                            "type": armed,
-                                            "points": [
-                                                { "time_ms": pending.anchor.time_ms, "price": pending.anchor.price },
-                                                { "time_ms": pt.time_ms, "price": pt.price }
-                                            ]
-                                        }),
-                                        cx,
-                                    );
+                                } else if req == 2 {
+                                    if let Some(pending) = this.pending_drawing.take()
+                                        && pending.cell_idx == idx
+                                    {
+                                        this.dispatch_command(
+                                            "chart:addDrawing",
+                                            json!({
+                                                "type": armed,
+                                                "points": [
+                                                    { "time_ms": pending.anchor.time_ms, "price": pending.anchor.price },
+                                                    { "time_ms": pt.time_ms, "price": pt.price }
+                                                ]
+                                            }),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.pending_drawing = Some(PendingDrawing {
+                                            cell_idx: idx,
+                                            kind,
+                                            anchor: pt,
+                                            cursor: pt,
+                                            color_hex: 0x0038_C0FD,
+                                        });
+                                        this.status_banner = format!(
+                                            "{}: click second anchor point (Esc to cancel)",
+                                            kind.label()
+                                        );
+                                        cx.notify();
+                                    }
                                 } else {
-                                    this.pending_drawing = Some(PendingDrawing {
-                                        cell_idx: idx,
-                                        kind,
-                                        anchor: pt,
-                                        cursor: pt,
-                                        color_hex: 0x0038_C0FD,
-                                    });
-                                    this.status_banner = format!(
-                                        "{}: click second anchor point (Esc to cancel)",
-                                        kind.label()
-                                    );
-                                    cx.notify();
+                                    // Multi-point (3..5 anchor) drawing accumulation
+                                    let mut pts = match this.pending_multi_points.take() {
+                                        Some((c_idx, p_kind, prev_pts, _))
+                                            if c_idx == idx && p_kind == kind =>
+                                        {
+                                            prev_pts
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    pts.push(pt);
+                                    if pts.len() >= req {
+                                        let pts_json: Vec<Value> = pts
+                                            .iter()
+                                            .map(|p| {
+                                                json!({
+                                                    "time_ms": p.time_ms,
+                                                    "price": p.price
+                                                })
+                                            })
+                                            .collect();
+                                        this.dispatch_command(
+                                            "chart:addDrawing",
+                                            json!({
+                                                "type": armed,
+                                                "points": pts_json
+                                            }),
+                                            cx,
+                                        );
+                                    } else {
+                                        let placed = pts.len();
+                                        this.pending_multi_points =
+                                            Some((idx, kind, pts, 0x0038_C0FD));
+                                        this.status_banner = format!(
+                                            "{}: anchor {placed}/{req} placed — click next point (Esc to cancel)",
+                                            kind.label()
+                                        );
+                                        cx.notify();
+                                    }
                                 }
                             }
                         } else {
+                            // Pointer mode: 1) Draggable SL/TP trade overlay lines -> 2) Drawing anchor resize -> 3) Drawing select/move -> 4) Chart pan
+                            if let Some((rx, ry, pt, paint_data)) = this.canvas_point_at(idx, mx, my)
+                            {
+                                if let Some(bounds) = this.cell_bounds.borrow().get(&idx).copied()
+                                    && let Some(sym_now) = this.engine.active_symbol()
+                                {
+                                    let last_px = paint_data
+                                        .bars
+                                        .last()
+                                        .map_or(0.0, |b| b.close);
+                                    let ovs = this.build_cell_trade_overlays(&sym_now, last_px);
+                                    if let Some(hit_ov_id) = hit_test_trade_overlay_line(
+                                        ev.position,
+                                        bounds,
+                                        &paint_data,
+                                        &ovs,
+                                        scale_mode,
+                                        8.0,
+                                    ) {
+                                        let sym_k = sym_now.as_str().to_owned();
+                                        if hit_ov_id.starts_with("sl-") {
+                                            this.trade_overlay_drag =
+                                                Some((idx, sym_k, false, pt.price));
+                                            this.status_banner = format!(
+                                                "Dragging Stop Loss ({})…",
+                                                format_price(pt.price)
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if hit_ov_id.starts_with("tp-") {
+                                            this.trade_overlay_drag =
+                                                Some((idx, sym_k, true, pt.price));
+                                            this.status_banner = format!(
+                                                "Dragging Take Profit ({})…",
+                                                format_price(pt.price)
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                if let Some(anchor_hit) = hit_test_anchor_for_selection(
+                                    &paint_data,
+                                    this.selected_drawing_id.as_deref(),
+                                    rx,
+                                    ry,
+                                    scale_mode,
+                                ) {
+                                    this.selected_drawing_id = Some(anchor_hit.drawing_id.clone());
+                                    if let Some(d) = this.engine.drawings.get(&anchor_hit.drawing_id)
+                                    {
+                                        this.inputs.set(
+                                            InputTarget::DrawingLabelEdit,
+                                            d.label.clone().unwrap_or_default(),
+                                        );
+                                    }
+                                    this.drawing_drag = Some(DrawingDragMode::ResizeAnchor {
+                                        drawing_id: anchor_hit.drawing_id,
+                                        cell_idx: idx,
+                                        anchor_index: anchor_hit.anchor_index,
+                                    });
+                                    cx.notify();
+                                    return;
+                                }
+
+                                if let Some(hit_id) =
+                                    hit_test_drawing_with_scale(&paint_data, rx, ry, scale_mode)
+                                {
+                                    this.selected_drawing_id = Some(hit_id.clone());
+                                    if let Some(d) = this.engine.drawings.get(&hit_id) {
+                                        this.inputs.set(
+                                            InputTarget::DrawingLabelEdit,
+                                            d.label.clone().unwrap_or_default(),
+                                        );
+                                    }
+                                    this.drawing_drag = Some(DrawingDragMode::Move {
+                                        drawing_id: hit_id,
+                                        cell_idx: idx,
+                                        last_time_ms: pt.time_ms,
+                                        last_price: pt.price,
+                                    });
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                            this.selected_drawing_id = None;
+                            this.hovered_anchor = None;
                             this.pan_inertia = None;
                             this.drag_pan = Some(DragPanState {
                                 last_x: mx,
@@ -4046,61 +6905,32 @@ impl GalerWorkstationView {
             .bg(to_gpui_rgba(pal.bg))
             .child(grid_rows);
 
-        if let Some(rsi_data) = active_rsi {
-            let sub_title = rsi_data.title.clone();
-            let sub_readout: String = rsi_data
-                .lines
-                .iter()
-                .take(3)
-                .filter_map(|l| {
-                    l.values
-                        .iter()
-                        .rev()
-                        .flatten()
-                        .next()
-                        .map(|v| format!("{} {:.2}", l.name, v))
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let rsi_canvas = canvas(
+        if !active_subpanes.is_empty() {
+            let pane_count = active_subpanes.len().min(3);
+            let total_h = (pane_count as f32) * 78.0;
+            let paint_specs: Vec<SubpaneSpec> =
+                active_subpanes.into_iter().take(pane_count).collect();
+            let stacked_canvas = canvas(
                 move |bounds, _window, _cx| bounds,
                 move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
-                    paint_rsi_subpane(bounds, &rsi_data, window);
+                    paint_stacked_subpanes(
+                        bounds,
+                        &paint_specs,
+                        active_right_margin_frac,
+                        window,
+                    );
                 },
             )
             .size_full();
-            container = container.child(
-                div()
-                    .relative()
-                    .flex_shrink_0()
-                    .h(px(84.0))
-                    .border_t_1()
-                    .border_color(to_gpui_rgba(pal.chrome_line))
-                    .bg(to_gpui_rgba(pal.bg))
-                    .child(rsi_canvas)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(4.0))
-                            .left(px(10.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .font_family("Consolas")
-                            .text_size(px(10.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgba(pal.fg_soft))
-                                    .child(sub_title),
-                            )
-                            .child(
-                                div()
-                                    .text_color(to_gpui_rgba(pal.quant_text))
-                                    .child(sub_readout),
-                            ),
-                    ),
-            );
+            let sub_wrap = div()
+                .relative()
+                .flex_shrink_0()
+                .h(px(total_h))
+                .border_t_1()
+                .border_color(to_gpui_rgba(pal.chrome_line))
+                .bg(to_gpui_rgba(pal.bg))
+                .child(stacked_canvas);
+            container = container.child(sub_wrap);
         }
 
         // Quiet T3-style dismissible toast pill when a live price triggers an alert rule
@@ -4159,6 +6989,18 @@ impl GalerWorkstationView {
                     .left(relative(0.5))
                     .ml(px(-190.0))
                     .child(self.render_capture_exit_pill(pal, cx)),
+            );
+        }
+
+        // Floating Drawing Style Toolbar when a vector drawing is selected on the canvas
+        if let Some(drw_bar) = self.render_floating_drawing_toolbar(pal, cx) {
+            container = container.child(
+                div()
+                    .absolute()
+                    .top(px(10.0))
+                    .left(relative(0.5))
+                    .ml(px(-240.0))
+                    .child(drw_bar),
             );
         }
 
@@ -4226,6 +7068,7 @@ impl Render for GalerWorkstationView {
             None
         };
         let overlays = self.render_overlays(pal, cx);
+        let context_menu_overlay = self.render_context_menu_overlay(pal, cx);
 
         // Center column (`#quant-panel`): Chart Topbar + (Left Drawing Rail | Chart Stage) + Optional Bottom Drawer + Bottom Range Bar
         let mut center_col = div()
@@ -4298,6 +7141,35 @@ impl Render for GalerWorkstationView {
                 this.handle_global_keydown(ev, cx);
             }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some((_, sym_k, is_tp, final_px)) = this.trade_overlay_drag.take() {
+                    let payload = if is_tp {
+                        json!({ "symbol": sym_k, "takeProfit": final_px })
+                    } else {
+                        json!({ "symbol": sym_k, "stopLoss": final_px })
+                    };
+                    this.dispatch_command("router:modifyPositionSlTp", payload, cx);
+                }
+                if this.drawing_drag.take().is_some() {
+                    this.flush_storage_async(cx);
+                    cx.notify();
+                }
+                if let Some((_, pts, col)) = this.pending_brush.take()
+                    && pts.len() >= 2
+                {
+                    let pts_json: Vec<Value> = pts
+                        .iter()
+                        .map(|p| json!({ "time_ms": p.time_ms, "price": p.price }))
+                        .collect();
+                    this.dispatch_command(
+                        "chart:addDrawing",
+                        json!({
+                            "type": "brush",
+                            "points": pts_json,
+                            "color": col
+                        }),
+                        cx,
+                    );
+                }
                 if let Some(dp) = this.drag_pan.take()
                     && dp.last_at.elapsed() < Duration::from_millis(90)
                     && dp.velocity_bars_per_sec.abs() >= 3.0
@@ -4309,6 +7181,7 @@ impl Render for GalerWorkstationView {
                     });
                 }
                 this.drag_y_scale = None;
+                this.drag_time_axis = None;
                 if this.capture_dragging {
                     this.capture_dragging = false;
                     if let Some(rect) = this.capture_rect.take() {
@@ -4317,9 +7190,10 @@ impl Render for GalerWorkstationView {
                             .active_symbol()
                             .map_or_else(|| "BTCUSDT".to_owned(), |s| s.symbol_part().to_owned());
                         let tf = this.engine.active_timeframe().label();
-                        let (paint_data, _) = this.collect_cell_paint_data(rect.cell_idx);
-                        let p0 = paint_data.price_and_time_at(rect.x0, rect.y0);
-                        let p1 = paint_data.price_and_time_at(rect.x1, rect.y1);
+                        let sm = this.cell_scale_mode(rect.cell_idx);
+                        let (paint_data, _, _) = this.collect_cell_paint_data(rect.cell_idx);
+                        let p0 = paint_data.price_and_time_at_with_scale(rect.x0, rect.y0, sm);
+                        let p1 = paint_data.price_and_time_at_with_scale(rect.x1, rect.y1, sm);
                         let summary = if let (Some((pr0, _)), Some((pr1, _))) = (p0, p1) {
                             let lo = pr0.min(pr1);
                             let hi = pr0.max(pr1);
@@ -4343,6 +7217,19 @@ impl Render for GalerWorkstationView {
                 let mx = f32::from(ev.position.x);
                 let my = f32::from(ev.position.y);
 
+                // Horizontal time-axis drag zooming
+                if let Some((last_x, t_cell)) = this.drag_time_axis {
+                    let dx = mx - last_x;
+                    if dx.abs() >= 4.0 {
+                        this.drag_time_axis = Some((mx, t_cell));
+                        let delta = (-dx * 0.45).round() as i64;
+                        if delta != 0 {
+                            this.set_active_cell(t_cell, cx);
+                            this.dispatch_command("chart:zoom", json!({ "delta": delta }), cx);
+                        }
+                    }
+                }
+
                 // Vertical price-axis drag scaling
                 if let Some((last_y, y_cell)) = this.drag_y_scale {
                     let dy = my - last_y;
@@ -4356,6 +7243,86 @@ impl Render for GalerWorkstationView {
                         let next_zoom = (cur_zoom * (1.0 - f64::from(dy) * 0.008)).clamp(0.35, 3.5);
                         this.dispatch_command("chart:setYZoom", json!({ "zoom": next_zoom }), cx);
                     }
+                }
+
+                // Active SL/TP trade overlay vertical drag
+                if let Some((t_cell, ref sym_k, is_tp, _)) = this.trade_overlay_drag.clone()
+                    && let Some((_, _, pt, _)) = this.canvas_point_at(t_cell, mx, my)
+                    && pt.price.is_finite()
+                    && pt.price > 0.0
+                {
+                    this.trade_overlay_drag = Some((t_cell, sym_k.clone(), is_tp, pt.price));
+                    this.status_banner = format!(
+                        "{}: {}",
+                        if is_tp { "Take Profit" } else { "Stop Loss" },
+                        format_price(pt.price)
+                    );
+                    cx.notify();
+                    return;
+                }
+
+                // Active drawing move or anchor resize drag
+                if let Some(drag) = this.drawing_drag.clone() {
+                    match drag {
+                        DrawingDragMode::Move {
+                            drawing_id,
+                            cell_idx,
+                            last_time_ms,
+                            last_price,
+                        } => {
+                            if let Some((_, _, pt, _)) = this.canvas_point_at(cell_idx, mx, my) {
+                                let dt = pt.time_ms.saturating_sub(last_time_ms);
+                                let dp = pt.price - last_price;
+                                if dt != 0 || dp.abs() > 1e-9 {
+                                    let _ = this.engine.drawings.move_by_delta(&drawing_id, dt, dp);
+                                    this.drawing_drag = Some(DrawingDragMode::Move {
+                                        drawing_id,
+                                        cell_idx,
+                                        last_time_ms: pt.time_ms,
+                                        last_price: pt.price,
+                                    });
+                                    this.storage_dirty = true;
+                                    this.storage_dirty_since = Some(Instant::now());
+                                    cx.notify();
+                                }
+                            }
+                            return;
+                        }
+                        DrawingDragMode::ResizeAnchor {
+                            drawing_id,
+                            cell_idx,
+                            anchor_index,
+                        } => {
+                            if let Some((_, _, pt, _)) = this.canvas_point_at(cell_idx, mx, my) {
+                                let _ = this.engine.drawings.resize_anchor(
+                                    &drawing_id,
+                                    anchor_index,
+                                    pt,
+                                );
+                                this.storage_dirty = true;
+                                this.storage_dirty_since = Some(Instant::now());
+                                cx.notify();
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // Active freehand brush drag
+                if let Some((b_cell, _, _)) = this.pending_brush
+                    && let Some((_, _, pt, _)) = this.canvas_point_at(b_cell, mx, my)
+                {
+                    if let Some((_, ref mut pts, _)) = this.pending_brush {
+                        let should_push = pts.last().is_none_or(|prev| {
+                            let dp = (pt.price - prev.price).abs() / prev.price.abs().max(1.0);
+                            pt.time_ms != prev.time_ms || dp > 0.0005
+                        });
+                        if should_push && pts.len() < 400 {
+                            pts.push(pt);
+                            cx.notify();
+                        }
+                    }
+                    return;
                 }
 
                 // Interactive 1:1 pixel-proportional left-drag chart panning + kinetic velocity capture
@@ -4389,14 +7356,15 @@ impl Render for GalerWorkstationView {
                     dp.last_at = now_mv;
                     this.drag_pan = Some(dp);
                     if bar_delta != 0 {
-                        if let Some(tab) = this.engine.workspace.active_tab_mut() {
-                            tab.active_cell = dp.cell_idx;
-                        }
+                        this.set_active_cell(dp.cell_idx, cx);
                         this.dispatch_command(
                             "chart:pan",
                             json!({ "delta": -bar_delta }),
                             cx,
                         );
+                        if bar_delta > 0 {
+                            this.maybe_trigger_historical_pagination(dp.cell_idx, cx);
+                        }
                     }
                 }
 
@@ -4430,6 +7398,7 @@ impl Render for GalerWorkstationView {
                 }
 
                 if let Some((h_cell, rx, ry)) = hit {
+                    let sm = this.cell_scale_mode(h_cell);
                     if this.capture_dragging
                         && let Some(ref mut rect) = this.capture_rect
                         && rect.cell_idx == h_cell
@@ -4443,8 +7412,8 @@ impl Render for GalerWorkstationView {
                         .as_ref()
                         .is_some_and(|p| p.cell_idx == h_cell)
                     {
-                        let (pd, _) = this.collect_cell_paint_data(h_cell);
-                        if let Some((price, time_ms)) = pd.price_and_time_at(rx, ry)
+                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
+                        if let Some((price, time_ms)) = pd.price_and_time_at_with_scale(rx, ry, sm)
                             && let Some(ref mut pending) = this.pending_drawing
                         {
                             pending.cursor = ChartPoint { time_ms, price };
@@ -4456,11 +7425,26 @@ impl Render for GalerWorkstationView {
                         .as_ref()
                         .is_some_and(|m| m.cell_idx == h_cell && !m.locked)
                     {
-                        let (pd, _) = this.collect_cell_paint_data(h_cell);
-                        if let Some((price, time_ms)) = pd.price_and_time_at(rx, ry)
+                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
+                        if let Some((price, time_ms)) = pd.price_and_time_at_with_scale(rx, ry, sm)
                             && let Some(ref mut m) = this.measure_overlay
                         {
                             m.cursor = ChartPoint { time_ms, price };
+                            need_notify = true;
+                        }
+                    }
+                    if this.selected_drawing_id.is_some() {
+                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
+                        let next_anchor = hit_test_anchor_for_selection(
+                            &pd,
+                            this.selected_drawing_id.as_deref(),
+                            rx,
+                            ry,
+                            sm,
+                        )
+                        .map(|h| (h.drawing_id, h.anchor_index));
+                        if this.hovered_anchor != next_anchor {
+                            this.hovered_anchor = next_anchor;
                             need_notify = true;
                         }
                     }
@@ -4476,6 +7460,9 @@ impl Render for GalerWorkstationView {
         for overlay in overlays {
             root = root.child(overlay);
         }
+        if let Some(ctx_ov) = context_menu_overlay {
+            root = root.child(ctx_ov);
+        }
 
         let _ = ViewMode::Chart;
         root
@@ -4483,8 +7470,14 @@ impl Render for GalerWorkstationView {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::advance_exponential_smooth;
+    use super::{
+        LiveBadgeTone, advance_exponential_smooth, compute_live_badge, route_plan_matches_ticket,
+    };
+    use galer_engine::FeedStatus;
+    use galer_router::RoutePlan;
+    use galer_types::{ExecutionMode, InstrumentId, Side};
 
     #[test]
     fn exponential_smoothing_moves_immediately_and_snaps_exact_without_drift() {
@@ -4506,5 +7499,83 @@ mod tests {
         }
         assert!(settled, "expected convergence within 40 frames (640ms)");
         assert!((cur - target).abs() < 1e-12, "must snap exact to target");
+    }
+
+    #[test]
+    fn route_plan_validation_rejects_stale_side_qty_or_symbol() {
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let eth = InstrumentId::new("BINANCE:ETHUSDT").unwrap();
+        let plan = RoutePlan {
+            plan_id: "plan-1".to_owned(),
+            instrument: btc.clone(),
+            side: Side::Buy,
+            requested_qty: 0.5,
+            filled_qty: 0.5,
+            vwap_price: 95_000.0,
+            net_vwap_price: 95_010.0,
+            total_notional: 47_500.0,
+            total_fees: 5.0,
+            estimated_slippage_bps: 1.2,
+            reference_mid: 95_000.0,
+            legs: Vec::new(),
+            mode: ExecutionMode::Paper,
+        };
+        assert!(route_plan_matches_ticket(&plan, &btc, Side::Buy, 0.5));
+        assert!(!route_plan_matches_ticket(&plan, &btc, Side::Sell, 0.5));
+        assert!(!route_plan_matches_ticket(&plan, &btc, Side::Buy, 1.0));
+        assert!(!route_plan_matches_ticket(&plan, &eth, Side::Buy, 0.5));
+    }
+
+    #[test]
+    fn live_badge_never_shows_green_live_for_simulated_or_offline() {
+        let (tone_sim, lbl_sim) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Simulated,
+            None,
+            "Simulated (Offline)",
+        );
+        assert_eq!(tone_sim, LiveBadgeTone::Simulated);
+        assert_eq!(lbl_sim, "SIMULATED");
+
+        let (tone_reconn, lbl_reconn) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Reconnecting,
+            None,
+            "Reconnecting",
+        );
+        assert_eq!(tone_reconn, LiveBadgeTone::Reconnecting);
+        assert_eq!(lbl_reconn, "RECONNECTING");
+
+        let (tone_off, lbl_off) = compute_live_badge(
+            true,
+            true,
+            FeedStatus::Live,
+            None,
+            "Live · Binance",
+        );
+        assert_eq!(tone_off, LiveBadgeTone::Simulated);
+        assert_eq!(lbl_off, "SIM · OFFLINE");
+
+        let (tone_paused, lbl_paused) = compute_live_badge(
+            false,
+            false,
+            FeedStatus::Live,
+            None,
+            "Live · Binance",
+        );
+        assert_eq!(tone_paused, LiveBadgeTone::Paused);
+        assert_eq!(lbl_paused, "PAUSED");
+
+        let (tone_exch, lbl_exch) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            None,
+            "Live · Yahoo",
+        );
+        assert_eq!(tone_exch, LiveBadgeTone::Live);
+        assert_eq!(lbl_exch, "LIVE · EXCH");
     }
 }

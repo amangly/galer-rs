@@ -1,7 +1,15 @@
 pub mod stream;
+pub mod updater;
 pub use stream::{
-    CoalescedStreamBatch, LiveStreamEvent, LiveStreamHandle, LiveStreamStats, TradeBatchSummary,
-    start_live_ws_stream,
+    CoalescedStreamBatch, LiveStreamEvent, LiveStreamHandle, LiveStreamStats, LocalBookState,
+    StreamVenue, TradeBatchSummary, parse_bybit_stream_message, parse_kraken_v2_stream_message,
+    parse_okx_stream_message, start_live_ws_stream, start_multi_venue_ws_stream,
+    start_venue_ws_stream,
+};
+pub use updater::{
+    AvailableRelease, DEFAULT_RELEASE_REPO, Sha256Hasher, UpdateStatus, check_github_release,
+    default_updates_dir, download_and_verify_update, is_version_newer, launch_windows_installer,
+    parse_github_release_json, parse_sha256sums, sha256_file_hex, sha256_hex,
 };
 
 use galer_liquidity::{LiquidityAggregator, PriceLevel, VenueBook};
@@ -168,13 +176,19 @@ pub fn generate_deterministic_series(
     Ok(series)
 }
 
-/// Seeds realistic multi-venue L2 orderbooks across 4 global liquidity venues for an instrument.
+/// Seeds realistic multi-venue L2 orderbooks across 4 global crypto liquidity venues.
+/// TradFi instruments (stocks, ETFs, FX, commodities) are skipped so fake crypto L2 depth
+/// is never injected onto equity/FX/commodity symbols.
 pub fn seed_multi_venue_liquidity(
     aggregator: &mut LiquidityAggregator,
     instrument: &InstrumentId,
     mid_price: f64,
     timestamp_ms: i64,
 ) -> GalerResult<()> {
+    if !is_crypto_instrument(instrument) {
+        return Ok(());
+    }
+    let (_, quote) = crypto_base_quote(instrument);
     let venues = [
         ("binance", 2.0_f64, 11_u32, -0.00012_f64, 1.35_f64),
         ("coinbase", 4.5_f64, 18_u32, 0.00008_f64, 0.95_f64),
@@ -191,19 +205,24 @@ pub fn seed_multi_venue_liquidity(
             let step = f64::from(level) * 0.00025;
             let bid_px = v_mid * (1.0 - step);
             let ask_px = v_mid * (1.0 + step);
-            let qty = (0.45 + f64::from(level) * 0.35) * depth_mult * (50_000.0 / mid_price.max(1.0)).clamp(0.1, 500.0);
+            let qty = (0.45 + f64::from(level) * 0.35)
+                * depth_mult
+                * (50_000.0 / mid_price.max(1.0)).clamp(0.1, 500.0);
             bids.push(PriceLevel::new(bid_px, qty)?);
             asks.push(PriceLevel::new(ask_px, qty * 0.96)?);
         }
-        aggregator.upsert_book(VenueBook::new(
-            venue,
-            instrument.clone(),
-            bids,
-            asks,
-            fee_bps,
-            latency_ms,
-            timestamp_ms,
-        )?);
+        aggregator.upsert_book(
+            VenueBook::new(
+                venue,
+                instrument.clone(),
+                bids,
+                asks,
+                fee_bps,
+                latency_ms,
+                timestamp_ms,
+            )?
+            .with_quote_currency(quote.clone()),
+        );
     }
     Ok(())
 }
@@ -291,7 +310,9 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
-pub(crate) fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
+/// Returns `true` when `instrument` is a cryptocurrency pair (as opposed to TradFi equities,
+/// ETFs, FX, or commodities).
+pub fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
     let exchange = instrument.exchange_part().unwrap_or("");
     let symbol = instrument.symbol_part();
 
@@ -334,7 +355,9 @@ pub(crate) fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
     symbol.ends_with("USDT") || symbol.ends_with("USD") || symbol.ends_with("USDC")
 }
 
-fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
+/// Extracts `(base, quote)` for a crypto instrument while strictly preserving fiat `"USD"`,
+/// `"USDT"`, and `"USDC"` as distinct quote currencies.
+pub(crate) fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
     let raw_sym = if is_asset_class_tag(instrument.symbol_part()) {
         instrument.exchange_part().unwrap_or("BTCUSDT")
     } else {
@@ -354,14 +377,14 @@ fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
         && !base.is_empty()
     {
         (base.to_owned(), "USDC".to_owned())
-    } else if let Some(base) = cleaned.strip_suffix("USD")
-        && !base.is_empty()
-    {
-        (base.to_owned(), "USDT".to_owned())
     } else if let Some(base) = cleaned.strip_suffix("BUSD")
         && !base.is_empty()
     {
         (base.to_owned(), "USDT".to_owned())
+    } else if let Some(base) = cleaned.strip_suffix("USD")
+        && !base.is_empty()
+    {
+        (base.to_owned(), "USD".to_owned())
     } else if cleaned.is_empty() {
         ("BTC".to_owned(), "USDT".to_owned())
     } else {
@@ -376,22 +399,48 @@ fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
     (base, quote)
 }
 
+/// Returns the canonical quote currency for a crypto instrument (`"USDT"`, `"USDC"`, or `"USD"`).
+pub fn instrument_quote_currency(instrument: &InstrumentId) -> String {
+    crypto_base_quote(instrument).1
+}
+
+/// Maps a crypto instrument to a Binance spot symbol (Binance global lists `USDT`/`USDC`,
+/// so fiat `USD` symbols fall back to `USDT` only for kline/24h ticker proxy endpoints, NEVER
+/// for mixing fiat `USD` and `USDT` L2 order books).
 pub(crate) fn normalize_binance_symbol(instrument: &InstrumentId) -> String {
     let (base, quote) = crypto_base_quote(instrument);
-    format!("{base}{quote}")
+    let binance_quote = if quote == "USD" { "USDT" } else { quote.as_str() };
+    format!("{base}{binance_quote}")
 }
 
-fn normalize_okx_inst_id(instrument: &InstrumentId) -> String {
+pub(crate) fn normalize_okx_inst_id(instrument: &InstrumentId) -> String {
     let (base, quote) = crypto_base_quote(instrument);
-    format!("{base}-{quote}")
+    let okx_quote = if quote == "USD" { "USDT" } else { quote.as_str() };
+    format!("{base}-{okx_quote}")
 }
 
+/// Maps a crypto instrument to Kraken's exact pair preserving the quote currency (`XBTUSDT` for
+/// USDT-quoted instruments, `XBTUSDC` for USDC, and `XBTUSD` strictly for fiat USD instruments).
 fn normalize_kraken_pair(instrument: &InstrumentId) -> String {
-    let (base, _) = crypto_base_quote(instrument);
-    match base.as_str() {
-        "BTC" | "XBT" => "XBTUSD".to_owned(),
-        "DOGE" | "XDG" => "XDGUSD".to_owned(),
-        other => format!("{other}USD"),
+    let (base, quote) = crypto_base_quote(instrument);
+    let kraken_base = match base.as_str() {
+        "BTC" | "XBT" => "XBT",
+        "DOGE" | "XDG" => "XDG",
+        other => other,
+    };
+    format!("{kraken_base}{quote}")
+}
+
+fn kraken_result_quote_currency(pair_key: &str) -> Option<&'static str> {
+    let upper = pair_key.trim().to_ascii_uppercase();
+    if upper.ends_with("USDT") {
+        Some("USDT")
+    } else if upper.ends_with("USDC") {
+        Some("USDC")
+    } else if upper.ends_with("ZUSD") || upper.ends_with("USD") {
+        Some("USD")
+    } else {
+        None
     }
 }
 
@@ -425,8 +474,153 @@ fn normalize_yahoo_symbol(instrument: &InstrumentId) -> String {
     }
 }
 
+fn is_native_crypto_timeframe(timeframe: Timeframe) -> bool {
+    matches!(
+        timeframe.seconds,
+        60 | 180
+            | 300
+            | 900
+            | 1_800
+            | 3_600
+            | 7_200
+            | 14_400
+            | 21_600
+            | 43_200
+            | 86_400
+            | 604_800
+            | 2_592_000
+    )
+}
+
+fn is_native_yahoo_timeframe(timeframe: Timeframe) -> bool {
+    matches!(
+        timeframe.seconds,
+        60 | 300 | 900 | 1_800 | 3_600 | 86_400 | 604_800 | 2_592_000
+    )
+}
+
+/// Selects the largest exact divisor base interval (`1W`, `1D`, `1h`, `15m`, `5m`, `1m`) required
+/// to fetch and accurately resample `target` OHLCV bars. Native exchange intervals return
+/// `(target, 1)` so zero unnecessary resampling occurs.
+pub fn select_base_timeframe(target: Timeframe) -> (Timeframe, u32) {
+    if is_native_crypto_timeframe(target) {
+        return (target, 1);
+    }
+    const DIVISORS: [Timeframe; 6] = [
+        Timeframe::W1,
+        Timeframe::D1,
+        Timeframe::H1,
+        Timeframe::M15,
+        Timeframe::M5,
+        Timeframe::M1,
+    ];
+    for base in DIVISORS {
+        if target.seconds > base.seconds && target.seconds.is_multiple_of(base.seconds) {
+            return (base, target.seconds / base.seconds);
+        }
+    }
+    (Timeframe::M1, 1)
+}
+
+fn select_yahoo_base_timeframe(target: Timeframe) -> (Timeframe, u32) {
+    if is_native_yahoo_timeframe(target) {
+        return (target, 1);
+    }
+    const DIVISORS: [Timeframe; 6] = [
+        Timeframe::W1,
+        Timeframe::D1,
+        Timeframe::H1,
+        Timeframe::M15,
+        Timeframe::M5,
+        Timeframe::M1,
+    ];
+    for base in DIVISORS {
+        if target.seconds > base.seconds && target.seconds.is_multiple_of(base.seconds) {
+            return (base, target.seconds / base.seconds);
+        }
+    }
+    (Timeframe::M1, 1)
+}
+
+/// Resamples a finer OHLCV [`BarSeries`] into exact UTC-aligned candles for `target_timeframe`
+/// (`open` = first open, `high` = max high, `low` = min low, `close` = last close, `volume` = sum).
+pub fn resample_bar_series(
+    series: &BarSeries,
+    target_timeframe: Timeframe,
+) -> GalerResult<BarSeries> {
+    if series.timeframe == target_timeframe {
+        return Ok(series.clone());
+    }
+    if series.is_empty() || target_timeframe.seconds <= series.timeframe.seconds {
+        return BarSeries::from_bars(
+            series.instrument.clone(),
+            target_timeframe,
+            series.iter().collect(),
+        );
+    }
+
+    let bucket_ms = i64::from(target_timeframe.seconds)
+        .saturating_mul(1_000)
+        .max(1_000);
+    let mut resampled: Vec<Bar> = Vec::new();
+    let mut current: Option<(i64, f64, f64, f64, f64, f64)> = None;
+
+    for bar in series.iter() {
+        let bucket_start = bar.time_ms - bar.time_ms.rem_euclid(bucket_ms);
+        match current {
+            Some((cur_ts, open, high, low, _close, vol)) if cur_ts == bucket_start => {
+                current = Some((
+                    cur_ts,
+                    open,
+                    high.max(bar.high),
+                    low.min(bar.low),
+                    bar.close,
+                    vol + bar.volume,
+                ));
+            }
+            Some((cur_ts, open, high, low, close, vol)) => {
+                resampled.push(Bar::new(cur_ts, open, high, low, close, vol)?);
+                current = Some((
+                    bucket_start,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
+                ));
+            }
+            None => {
+                current = Some((
+                    bucket_start,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
+                ));
+            }
+        }
+    }
+    if let Some((cur_ts, open, high, low, close, vol)) = current {
+        resampled.push(Bar::new(cur_ts, open, high, low, close, vol)?);
+    }
+
+    BarSeries::from_bars(series.instrument.clone(), target_timeframe, resampled)
+}
+
+fn trim_series_tail(series: BarSeries, max_bars: usize) -> GalerResult<BarSeries> {
+    let keep = max_bars.max(1);
+    if series.len() <= keep {
+        return Ok(series);
+    }
+    let skip = series.len().saturating_sub(keep);
+    let trimmed: Vec<Bar> = series.iter().skip(skip).collect();
+    BarSeries::from_bars(series.instrument.clone(), series.timeframe, trimmed)
+}
+
 pub(crate) fn binance_interval(timeframe: Timeframe) -> &'static str {
-    match timeframe.seconds {
+    let (base, _) = select_base_timeframe(timeframe);
+    match base.seconds {
         0..=60 => "1m",
         180 => "3m",
         300 => "5m",
@@ -440,12 +634,13 @@ pub(crate) fn binance_interval(timeframe: Timeframe) -> &'static str {
         86_400 => "1d",
         604_800 => "1w",
         2_592_000 => "1M",
-        _ => "15m",
+        _ => "1m",
     }
 }
 
 fn okx_interval(timeframe: Timeframe) -> &'static str {
-    match timeframe.seconds {
+    let (base, _) = select_base_timeframe(timeframe);
+    match base.seconds {
         0..=60 => "1m",
         180 => "3m",
         300 => "5m",
@@ -459,12 +654,13 @@ fn okx_interval(timeframe: Timeframe) -> &'static str {
         86_400 => "1D",
         604_800 => "1W",
         2_592_000 => "1M",
-        _ => "15m",
+        _ => "1m",
     }
 }
 
 fn bybit_interval(timeframe: Timeframe) -> &'static str {
-    match timeframe.seconds {
+    let (base, _) = select_base_timeframe(timeframe);
+    match base.seconds {
         0..=60 => "1",
         180 => "3",
         300 => "5",
@@ -478,18 +674,18 @@ fn bybit_interval(timeframe: Timeframe) -> &'static str {
         86_400 => "D",
         604_800 => "W",
         2_592_000 => "M",
-        _ => "15",
+        _ => "1",
     }
 }
 
-fn yahoo_interval_and_range(timeframe: Timeframe) -> (&'static str, &'static str) {
-    match timeframe.seconds {
-        0..=60 => ("1m", "5d"),
-        61..=300 => ("5m", "1mo"),
-        301..=900 => ("15m", "1mo"),
-        901..=1_800 => ("30m", "1mo"),
-        1_801..=14_400 => ("1h", "3mo"),
-        14_401..=86_400 => ("1d", "1y"),
+fn yahoo_interval_and_range(base_tf: Timeframe, factor: u32) -> (&'static str, &'static str) {
+    match base_tf.seconds {
+        0..=60 => ("1m", if factor > 1 { "7d" } else { "5d" }),
+        61..=300 => ("5m", if factor > 1 { "60d" } else { "1mo" }),
+        301..=900 => ("15m", if factor > 1 { "60d" } else { "1mo" }),
+        901..=1_800 => ("30m", "60d"),
+        1_801..=3_600 => ("1h", if factor > 1 { "6mo" } else { "3mo" }),
+        3_601..=86_400 => ("1d", if factor > 1 { "2y" } else { "1y" }),
         86_401..=604_800 => ("1wk", "5y"),
         _ => ("1mo", "10y"),
     }
@@ -705,13 +901,28 @@ fn fetch_binance_klines_with_agent(
     limit: usize,
 ) -> GalerResult<BarSeries> {
     let symbol = normalize_binance_symbol(instrument);
-    let interval = binance_interval(timeframe);
-    let clamped = limit.clamp(10, 1_000);
+    let (base_tf, factor) = select_base_timeframe(timeframe);
+    let interval = binance_interval(base_tf);
+    let target_limit = limit.clamp(10, 1_000);
+    let fetch_limit = if factor > 1 {
+        target_limit
+            .saturating_mul(factor as usize)
+            .saturating_add(factor as usize)
+            .clamp(10, 1_000)
+    } else {
+        target_limit
+    };
     let url = format!(
-        "https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={clamped}"
+        "https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={fetch_limit}"
     );
     let payload = get_json_with_agent(agent, &url, "binance klines")?;
-    parse_binance_klines_json(instrument, timeframe, &payload)
+    let base_series = parse_binance_klines_json(instrument, base_tf, &payload)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        Ok(base_series)
+    }
 }
 
 fn fetch_okx_klines_with_agent(
@@ -721,13 +932,28 @@ fn fetch_okx_klines_with_agent(
     limit: usize,
 ) -> GalerResult<BarSeries> {
     let inst_id = normalize_okx_inst_id(instrument);
-    let bar = okx_interval(timeframe);
-    let clamped = limit.clamp(10, 300);
+    let (base_tf, factor) = select_base_timeframe(timeframe);
+    let bar = okx_interval(base_tf);
+    let target_limit = limit.clamp(10, 300);
+    let fetch_limit = if factor > 1 {
+        target_limit
+            .saturating_mul(factor as usize)
+            .saturating_add(factor as usize)
+            .clamp(10, 300)
+    } else {
+        target_limit
+    };
     let url = format!(
-        "https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={clamped}"
+        "https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={fetch_limit}"
     );
     let payload = get_json_with_agent(agent, &url, "okx candles")?;
-    parse_okx_candles_json(instrument, timeframe, &payload)
+    let base_series = parse_okx_candles_json(instrument, base_tf, &payload)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        Ok(base_series)
+    }
 }
 
 fn fetch_bybit_klines_with_agent(
@@ -737,13 +963,28 @@ fn fetch_bybit_klines_with_agent(
     limit: usize,
 ) -> GalerResult<BarSeries> {
     let symbol = normalize_binance_symbol(instrument);
-    let interval = bybit_interval(timeframe);
-    let clamped = limit.clamp(10, 1_000);
+    let (base_tf, factor) = select_base_timeframe(timeframe);
+    let interval = bybit_interval(base_tf);
+    let target_limit = limit.clamp(10, 1_000);
+    let fetch_limit = if factor > 1 {
+        target_limit
+            .saturating_mul(factor as usize)
+            .saturating_add(factor as usize)
+            .clamp(10, 1_000)
+    } else {
+        target_limit
+    };
     let url = format!(
-        "https://api.bybit.com/v5/market/kline?category=spot&symbol={symbol}&interval={interval}&limit={clamped}"
+        "https://api.bybit.com/v5/market/kline?category=spot&symbol={symbol}&interval={interval}&limit={fetch_limit}"
     );
     let payload = get_json_with_agent(agent, &url, "bybit klines")?;
-    parse_bybit_klines_json(instrument, timeframe, &payload)
+    let base_series = parse_bybit_klines_json(instrument, base_tf, &payload)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        Ok(base_series)
+    }
 }
 
 fn fetch_yahoo_klines_with_agent(
@@ -753,12 +994,28 @@ fn fetch_yahoo_klines_with_agent(
     limit: usize,
 ) -> GalerResult<BarSeries> {
     let yf_sym = normalize_yahoo_symbol(instrument);
-    let (yf_iv, yf_range) = yahoo_interval_and_range(timeframe);
+    let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
+    let (yf_iv, yf_range) = yahoo_interval_and_range(base_tf, factor);
     let url = format!(
         "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&range={yf_range}"
     );
     let payload = get_json_with_agent(agent, &url, "yahoo finance chart")?;
-    parse_yahoo_chart_json(instrument, timeframe, &payload, limit.clamp(10, 1_000))
+    let target_limit = limit.clamp(10, 1_000);
+    let parse_limit = if factor > 1 {
+        target_limit
+            .saturating_mul(factor as usize)
+            .saturating_add(factor as usize)
+            .clamp(10, 5_000)
+    } else {
+        target_limit
+    };
+    let base_series = parse_yahoo_chart_json(instrument, base_tf, &payload, parse_limit)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        Ok(base_series)
+    }
 }
 
 fn fetch_live_klines_with_source(
@@ -811,6 +1068,460 @@ pub fn fetch_live_klines(
     fetch_live_klines_with_source(instrument, timeframe, limit).map(|(series, _)| series)
 }
 
+fn filter_and_resample_older_bars(
+    base_series: &BarSeries,
+    target_timeframe: Timeframe,
+    before_ms: i64,
+    limit: usize,
+) -> GalerResult<Vec<Bar>> {
+    let resampled = if base_series.timeframe != target_timeframe {
+        resample_bar_series(base_series, target_timeframe)?
+    } else {
+        base_series.clone()
+    };
+    let mut older: Vec<Bar> = resampled
+        .iter()
+        .filter(|b| b.time_ms < before_ms)
+        .collect();
+    older.sort_by_key(|b| b.time_ms);
+    let keep = limit.clamp(1, 1_000);
+    if older.len() > keep {
+        let skip = older.len().saturating_sub(keep);
+        older.drain(0..skip);
+    }
+    Ok(older)
+}
+
+/// Fetches historical OHLCV candles strictly older than `before_ms` for seamless chart left-pan
+/// pagination past the initial 240-bar window. Supports custom timeframe resampling (`22m`, `3h`, `2D`).
+pub fn fetch_older_candles(
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    before_ms: i64,
+    limit: usize,
+) -> GalerResult<Vec<Bar>> {
+    if before_ms <= 0 {
+        return Err(GalerError::InvalidInput(
+            "before_ms must be a positive epoch millisecond timestamp".to_owned(),
+        ));
+    }
+    let agent = http_agent(5);
+    let target_limit = limit.clamp(10, 500);
+    let end_ms = before_ms.saturating_sub(1);
+
+    if is_crypto_instrument(instrument) {
+        let (base_tf, factor) = select_base_timeframe(timeframe);
+        let fetch_limit = if factor > 1 {
+            target_limit
+                .saturating_mul(factor as usize)
+                .saturating_add(factor as usize)
+                .clamp(10, 1_000)
+        } else {
+            target_limit
+        };
+        let binance_sym = normalize_binance_symbol(instrument);
+        let binance_iv = binance_interval(base_tf);
+        let binance_url = format!(
+            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={end_ms}&limit={fetch_limit}"
+        );
+        let binance_err = match get_json_with_agent(&agent, &binance_url, "binance older klines")
+            .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
+            .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => return Ok(bars),
+            Ok(_) => GalerError::Network("binance returned zero older bars".to_owned()),
+            Err(e) => e,
+        };
+
+        let okx_inst = normalize_okx_inst_id(instrument);
+        let okx_iv = okx_interval(base_tf);
+        let okx_limit = fetch_limit.min(300);
+        let okx_url = format!(
+            "https://www.okx.com/api/v5/market/history-candles?instId={okx_inst}&bar={okx_iv}&after={before_ms}&limit={okx_limit}"
+        );
+        let okx_err = match get_json_with_agent(&agent, &okx_url, "okx older candles")
+            .and_then(|v| parse_okx_candles_json(instrument, base_tf, &v))
+            .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => return Ok(bars),
+            Ok(_) => GalerError::Network("okx returned zero older bars".to_owned()),
+            Err(e) => e,
+        };
+
+        let bybit_iv = bybit_interval(base_tf);
+        let bybit_url = format!(
+            "https://api.bybit.com/v5/market/kline?category=spot&symbol={binance_sym}&interval={bybit_iv}&end={end_ms}&limit={fetch_limit}"
+        );
+        match get_json_with_agent(&agent, &bybit_url, "bybit older klines")
+            .and_then(|v| parse_bybit_klines_json(instrument, base_tf, &v))
+            .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => Ok(bars),
+            Ok(_) => Err(GalerError::Network(format!(
+                "no older bars available before {before_ms} for {instrument}"
+            ))),
+            Err(bybit_err) => Err(GalerError::Network(format!(
+                "older klines failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err})"
+            ))),
+        }
+    } else {
+        let yf_sym = normalize_yahoo_symbol(instrument);
+        let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
+        let (yf_iv, _) = yahoo_interval_and_range(base_tf, factor);
+        let period2 = (end_ms / 1_000).max(60);
+        // Span covers target bars with 2.5x weekend/holiday margin, bounded to Yahoo retention windows
+        let desired_span_secs = i64::from(timeframe.seconds)
+            .saturating_mul(target_limit as i64)
+            .saturating_mul(5)
+            / 2;
+        let max_span_secs: i64 = match base_tf.seconds {
+            0..=60 => 6 * 86_400,
+            61..=1_800 => 55 * 86_400,
+            1_801..=3_600 => 700 * 86_400,
+            _ => 3_650 * 86_400,
+        };
+        let span_secs = desired_span_secs.clamp(i64::from(timeframe.seconds).max(3_600), max_span_secs);
+        let period1 = period2.saturating_sub(span_secs).max(0);
+        let url = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&period1={period1}&period2={period2}"
+        );
+        let payload = get_json_with_agent(&agent, &url, "yahoo finance older chart")?;
+        let parse_limit = target_limit
+            .saturating_mul(factor.max(1) as usize)
+            .saturating_add(factor.max(1) as usize)
+            .clamp(10, 5_000);
+        let base_series = parse_yahoo_chart_json(instrument, base_tf, &payload, parse_limit)?;
+        filter_and_resample_older_bars(&base_series, timeframe, before_ms, target_limit)
+    }
+}
+
+/// Live crypto perpetual futures telemetry (funding rate, Open Interest, long/short ratio).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CryptoDerivativesSnapshot {
+    pub symbol: String,
+    pub funding_rate: f64,
+    pub annualized_funding_pct: f64,
+    pub next_funding_time_ms: Option<i64>,
+    pub mark_price: f64,
+    pub index_price: f64,
+    pub open_interest: f64,
+    pub open_interest_usd: f64,
+    pub long_short_ratio: f64,
+    pub long_account_pct: f64,
+    pub short_account_pct: f64,
+    pub source: String,
+    pub live: bool,
+    pub fetched_at_ms: i64,
+}
+
+/// Live Crypto Fear & Greed Index snapshot (`0..=100`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FearAndGreedSnapshot {
+    pub value: u8,
+    pub classification: String,
+    pub previous_value: Option<u8>,
+    pub timestamp_ms: i64,
+    pub source: String,
+    pub live: bool,
+}
+
+type DerivativesCache = Mutex<BTreeMap<String, (Instant, CryptoDerivativesSnapshot)>>;
+static DERIVATIVES_CACHE: OnceLock<DerivativesCache> = OnceLock::new();
+const DERIVATIVES_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type FearGreedCache = Mutex<Option<(Instant, FearAndGreedSnapshot)>>;
+static FEAR_GREED_CACHE: OnceLock<FearGreedCache> = OnceLock::new();
+const FEAR_GREED_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn parse_binance_derivatives_json(
+    symbol: &str,
+    premium: Option<&Value>,
+    oi: Option<&Value>,
+    ls_ratio: Option<&Value>,
+    fetched_at_ms: i64,
+) -> Option<CryptoDerivativesSnapshot> {
+    let prem = premium?;
+    let funding_rate = prem.get("lastFundingRate").and_then(json_f64)?;
+    let mark_price = prem.get("markPrice").and_then(json_f64).unwrap_or(0.0);
+    let index_price = prem.get("indexPrice").and_then(json_f64).unwrap_or(mark_price);
+    let next_funding_time_ms = prem.get("nextFundingTime").and_then(json_i64);
+    let open_interest = oi
+        .and_then(|v| v.get("openInterest"))
+        .and_then(json_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let open_interest_usd = open_interest * mark_price.max(0.0);
+
+    let ls_row = ls_ratio
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last());
+    let long_short_ratio = ls_row
+        .and_then(|r| r.get("longShortRatio"))
+        .and_then(json_f64)
+        .unwrap_or(1.0);
+    let long_account_pct = ls_row
+        .and_then(|r| r.get("longAccount"))
+        .and_then(json_f64)
+        .map_or(50.0, |v| (v * 100.0).clamp(0.0, 100.0));
+    let short_account_pct = ls_row
+        .and_then(|r| r.get("shortAccount"))
+        .and_then(json_f64)
+        .map_or((100.0 - long_account_pct).clamp(0.0, 100.0), |v| {
+            (v * 100.0).clamp(0.0, 100.0)
+        });
+
+    // Perpetual funding settles 3x/day (every 8h) -> 1095 settlements/year.
+    let annualized_funding_pct = funding_rate * 3.0 * 365.0 * 100.0;
+    Some(CryptoDerivativesSnapshot {
+        symbol: symbol.to_owned(),
+        funding_rate,
+        annualized_funding_pct,
+        next_funding_time_ms,
+        mark_price,
+        index_price,
+        open_interest,
+        open_interest_usd,
+        long_short_ratio,
+        long_account_pct,
+        short_account_pct,
+        source: "Binance Futures".to_owned(),
+        live: true,
+        fetched_at_ms,
+    })
+}
+
+fn parse_okx_derivatives_json(
+    symbol: &str,
+    funding_payload: &Value,
+    oi_payload: Option<&Value>,
+    fetched_at_ms: i64,
+) -> Option<CryptoDerivativesSnapshot> {
+    let row = funding_payload
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())?;
+    let funding_rate = row.get("fundingRate").and_then(json_f64)?;
+    let next_funding_time_ms = row.get("nextFundingTime").and_then(json_i64);
+    let oi_row = oi_payload
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first());
+    let open_interest = oi_row
+        .and_then(|r| r.get("oiCcy").or_else(|| r.get("oi")))
+        .and_then(json_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let annualized_funding_pct = funding_rate * 3.0 * 365.0 * 100.0;
+    Some(CryptoDerivativesSnapshot {
+        symbol: symbol.to_owned(),
+        funding_rate,
+        annualized_funding_pct,
+        next_funding_time_ms,
+        mark_price: 0.0,
+        index_price: 0.0,
+        open_interest,
+        open_interest_usd: 0.0,
+        long_short_ratio: 1.0,
+        long_account_pct: 50.0,
+        short_account_pct: 50.0,
+        source: "OKX Perpetual Swap".to_owned(),
+        live: true,
+        fetched_at_ms,
+    })
+}
+
+fn parse_fear_and_greed_json(payload: &Value) -> GalerResult<FearAndGreedSnapshot> {
+    let rows = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| GalerError::Network("fear & greed payload missing data array".to_owned()))?;
+    let latest = rows
+        .first()
+        .ok_or_else(|| GalerError::Network("fear & greed empty data".to_owned()))?;
+    let raw_val = latest
+        .get("value")
+        .and_then(json_i64)
+        .ok_or_else(|| GalerError::Network("fear & greed missing numeric value".to_owned()))?;
+    let value = u8::try_from(raw_val.clamp(0, 100)).unwrap_or(50);
+    let classification = latest
+        .get("value_classification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Neutral")
+        .to_owned();
+    let timestamp_ms = latest
+        .get("timestamp")
+        .and_then(json_i64)
+        .map_or_else(now_ms, |sec| sec.saturating_mul(1_000));
+    let previous_value = rows
+        .get(1)
+        .and_then(|r| r.get("value"))
+        .and_then(json_i64)
+        .map(|v| u8::try_from(v.clamp(0, 100)).unwrap_or(50));
+    Ok(FearAndGreedSnapshot {
+        value,
+        classification,
+        previous_value,
+        timestamp_ms,
+        source: "Alternative.me".to_owned(),
+        live: true,
+    })
+}
+
+/// Fetches live perpetual futures funding rate, Open Interest, and long/short ratio with a 60s
+/// in-memory cache and honest offline fallback (`live: false`).
+pub fn fetch_crypto_derivatives(symbol: &str) -> CryptoDerivativesSnapshot {
+    let ts = now_ms();
+    let Ok(inst) = InstrumentId::new(symbol) else {
+        return CryptoDerivativesSnapshot {
+            symbol: symbol.trim().to_ascii_uppercase(),
+            funding_rate: 0.0,
+            annualized_funding_pct: 0.0,
+            next_funding_time_ms: None,
+            mark_price: 0.0,
+            index_price: 0.0,
+            open_interest: 0.0,
+            open_interest_usd: 0.0,
+            long_short_ratio: 1.0,
+            long_account_pct: 50.0,
+            short_account_pct: 50.0,
+            source: "Offline Fallback".to_owned(),
+            live: false,
+            fetched_at_ms: ts,
+        };
+    };
+    let (base, _) = crypto_base_quote(&inst);
+    let perp_sym = format!("{base}USDT");
+
+    let cache = DERIVATIVES_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_at, snap)) = guard.get(&perp_sym)
+        && cached_at.elapsed() < DERIVATIVES_CACHE_TTL
+    {
+        return snap.clone();
+    }
+
+    let mut result: Option<CryptoDerivativesSnapshot> = None;
+
+    if is_crypto_instrument(&inst) {
+        let mut prem_val: Option<Value> = None;
+        let mut oi_val: Option<Value> = None;
+        let mut ls_val: Option<Value> = None;
+        std::thread::scope(|scope| {
+            let h_prem = scope.spawn(|| {
+                let agent = http_agent(3);
+                let url = format!(
+                    "https://fapi.binance.com/fapi/v1/premiumIndex?symbol={perp_sym}"
+                );
+                get_json_with_agent(&agent, &url, "binance fapi premiumIndex").ok()
+            });
+            let h_oi = scope.spawn(|| {
+                let agent = http_agent(3);
+                let url = format!(
+                    "https://fapi.binance.com/fapi/v1/openInterest?symbol={perp_sym}"
+                );
+                get_json_with_agent(&agent, &url, "binance fapi openInterest").ok()
+            });
+            let h_ls = scope.spawn(|| {
+                let agent = http_agent(3);
+                let url = format!(
+                    "https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol={perp_sym}&period=1h&limit=1"
+                );
+                get_json_with_agent(&agent, &url, "binance fapi longShortRatio").ok()
+            });
+            if let Ok(v) = h_prem.join() {
+                prem_val = v;
+            }
+            if let Ok(v) = h_oi.join() {
+                oi_val = v;
+            }
+            if let Ok(v) = h_ls.join() {
+                ls_val = v;
+            }
+        });
+        result = parse_binance_derivatives_json(
+            &perp_sym,
+            prem_val.as_ref(),
+            oi_val.as_ref(),
+            ls_val.as_ref(),
+            ts,
+        );
+
+        if result.is_none() {
+            let agent = http_agent(3);
+            let okx_swap = format!("{base}-USDT-SWAP");
+            let funding_url = format!(
+                "https://www.okx.com/api/v5/public/funding-rate?instId={okx_swap}"
+            );
+            let oi_url = format!(
+                "https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={okx_swap}"
+            );
+            if let Ok(f_val) = get_json_with_agent(&agent, &funding_url, "okx funding-rate") {
+                let o_val = get_json_with_agent(&agent, &oi_url, "okx open-interest").ok();
+                result = parse_okx_derivatives_json(&perp_sym, &f_val, o_val.as_ref(), ts);
+            }
+        }
+    }
+
+    let snap = result.unwrap_or(CryptoDerivativesSnapshot {
+        symbol: perp_sym.clone(),
+        funding_rate: 0.0,
+        annualized_funding_pct: 0.0,
+        next_funding_time_ms: None,
+        mark_price: 0.0,
+        index_price: 0.0,
+        open_interest: 0.0,
+        open_interest_usd: 0.0,
+        long_short_ratio: 1.0,
+        long_account_pct: 50.0,
+        short_account_pct: 50.0,
+        source: "Offline Fallback".to_owned(),
+        live: false,
+        fetched_at_ms: ts,
+    });
+
+    if snap.live
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(perp_sym, (Instant::now(), snap.clone()));
+    }
+    snap
+}
+
+/// Fetches the live Crypto Fear & Greed Index (`0..=100`) with a 5-minute TTL cache and honest
+/// offline fallback (`live: false`).
+pub fn fetch_fear_and_greed() -> FearAndGreedSnapshot {
+    let cache = FEAR_GREED_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_at, snap)) = guard.as_ref()
+        && cached_at.elapsed() < FEAR_GREED_CACHE_TTL
+    {
+        return snap.clone();
+    }
+
+    let agent = http_agent(4);
+    let url = "https://api.alternative.me/fng/?limit=2";
+    if let Ok(payload) = get_json_with_agent(&agent, url, "alternative.me fear and greed")
+        && let Ok(snap) = parse_fear_and_greed_json(&payload)
+    {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), snap.clone()));
+        }
+        return snap;
+    }
+
+    FearAndGreedSnapshot {
+        value: 50,
+        classification: "Neutral (Offline)".to_owned(),
+        previous_value: None,
+        timestamp_ms: now_ms(),
+        source: "Offline Fallback".to_owned(),
+        live: false,
+    }
+}
+
 pub(crate) fn parse_price_levels_array(rows: &[Value]) -> Vec<PriceLevel> {
     let mut levels = Vec::with_capacity(rows.len());
     for row_val in rows {
@@ -852,7 +1563,9 @@ fn parse_binance_book_json(
     if bids.is_empty() || asks.is_empty() {
         return Err(GalerError::Network("binance depth returned empty book".to_owned()));
     }
-    VenueBook::new(
+    let (_, raw_quote) = crypto_base_quote(instrument);
+    let book_quote = if raw_quote == "USDC" { "USDC" } else { "USDT" };
+    Ok(VenueBook::new(
         VenueId::new("binance")?,
         instrument.clone(),
         bids,
@@ -860,7 +1573,8 @@ fn parse_binance_book_json(
         2.0,
         latency_ms,
         timestamp_ms,
-    )
+    )?
+    .with_quote_currency(book_quote))
 }
 
 fn parse_okx_book_json(
@@ -893,7 +1607,9 @@ fn parse_okx_book_json(
         return Err(GalerError::Network("okx book returned empty levels".to_owned()));
     }
     let ts = entry.get("ts").and_then(json_i64).unwrap_or(fallback_ts_ms);
-    VenueBook::new(
+    let (_, raw_quote) = crypto_base_quote(instrument);
+    let book_quote = if raw_quote == "USDC" { "USDC" } else { "USDT" };
+    Ok(VenueBook::new(
         VenueId::new("okx")?,
         instrument.clone(),
         bids,
@@ -901,7 +1617,8 @@ fn parse_okx_book_json(
         2.5,
         latency_ms,
         ts,
-    )
+    )?
+    .with_quote_currency(book_quote))
 }
 
 fn parse_bybit_book_json(
@@ -940,7 +1657,9 @@ fn parse_bybit_book_json(
         .and_then(json_i64)
         .or_else(|| payload.get("time").and_then(json_i64))
         .unwrap_or(fallback_ts_ms);
-    VenueBook::new(
+    let (_, raw_quote) = crypto_base_quote(instrument);
+    let book_quote = if raw_quote == "USDC" { "USDC" } else { "USDT" };
+    Ok(VenueBook::new(
         VenueId::new("bybit")?,
         instrument.clone(),
         bids,
@@ -948,7 +1667,8 @@ fn parse_bybit_book_json(
         2.0,
         latency_ms,
         ts,
-    )
+    )?
+    .with_quote_currency(book_quote))
 }
 
 fn parse_kraken_book_json(
@@ -964,11 +1684,18 @@ fn parse_kraken_book_json(
             "kraken depth returned errors: {errors:?}"
         )));
     }
-    let book_obj = payload
+    let (pair_key, book_obj) = payload
         .get("result")
         .and_then(Value::as_object)
-        .and_then(|map| map.values().next())
+        .and_then(|map| map.iter().next())
         .ok_or_else(|| GalerError::Network("kraken depth missing result book".to_owned()))?;
+    let (_, expected_quote) = crypto_base_quote(instrument);
+    let returned_quote = kraken_result_quote_currency(pair_key).unwrap_or(expected_quote.as_str());
+    if !returned_quote.eq_ignore_ascii_case(&expected_quote) {
+        return Err(GalerError::Network(format!(
+            "kraken depth quote mismatch for {instrument}: expected {expected_quote}, got {pair_key} ({returned_quote})"
+        )));
+    }
     let bids_raw = book_obj
         .get("bids")
         .and_then(Value::as_array)
@@ -990,7 +1717,7 @@ fn parse_kraken_book_json(
         .filter_map(|row| row.as_array().and_then(|a| a.get(2)).and_then(json_i64))
         .max()
         .map_or(fallback_ts_ms, |sec| sec.saturating_mul(1_000));
-    VenueBook::new(
+    Ok(VenueBook::new(
         VenueId::new("kraken")?,
         instrument.clone(),
         bids,
@@ -998,10 +1725,12 @@ fn parse_kraken_book_json(
         3.5,
         latency_ms,
         max_level_ts_ms,
-    )
+    )?
+    .with_quote_currency(returned_quote))
 }
 
-/// Fetches real live multi-venue L2 order books in parallel across Binance, OKX, Bybit, and Kraken.
+/// Fetches real live multi-venue L2 order books in parallel while keeping fiat `USD`, `USDT`,
+/// and `USDC` quote currencies strictly separated so USD and USDT books never cross under one instrument.
 pub fn fetch_live_multi_venue_books(
     instrument: &InstrumentId,
     levels: usize,
@@ -1012,40 +1741,48 @@ pub fn fetch_live_multi_venue_books(
         )));
     }
     let lvl = levels.clamp(5, 100);
+    let (_, quote) = crypto_base_quote(instrument);
+    let include_stablecoin_venues = quote == "USDT" || quote == "USDC";
     let binance_sym = normalize_binance_symbol(instrument);
     let okx_inst = normalize_okx_inst_id(instrument);
     let kraken_pair = normalize_kraken_pair(instrument);
 
     let mut books = Vec::with_capacity(4);
     std::thread::scope(|scope| {
-        let h_binance = scope.spawn(|| {
-            let started = Instant::now();
-            let agent = http_agent(4);
-            let url = format!(
-                "https://api.binance.com/api/v3/depth?symbol={binance_sym}&limit={lvl}"
-            );
-            let payload = get_json_with_agent(&agent, &url, "binance depth")?;
-            parse_binance_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+        let h_binance = include_stablecoin_venues.then(|| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                let agent = http_agent(4);
+                let url = format!(
+                    "https://api.binance.com/api/v3/depth?symbol={binance_sym}&limit={lvl}"
+                );
+                let payload = get_json_with_agent(&agent, &url, "binance depth")?;
+                parse_binance_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+            })
         });
-        let h_okx = scope.spawn(|| {
-            let started = Instant::now();
-            let agent = http_agent(4);
-            let url = format!(
-                "https://www.okx.com/api/v5/market/books?instId={okx_inst}&sz={lvl}"
-            );
-            let payload = get_json_with_agent(&agent, &url, "okx books")?;
-            parse_okx_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+        let h_okx = include_stablecoin_venues.then(|| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                let agent = http_agent(4);
+                let url = format!(
+                    "https://www.okx.com/api/v5/market/books?instId={okx_inst}&sz={lvl}"
+                );
+                let payload = get_json_with_agent(&agent, &url, "okx books")?;
+                parse_okx_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+            })
         });
-        let h_bybit = scope.spawn(|| {
-            let started = Instant::now();
-            let agent = http_agent(4);
-            let url = format!(
-                "https://api.bybit.com/v5/market/orderbook?category=spot&symbol={binance_sym}&limit={lvl}"
-            );
-            let payload = get_json_with_agent(&agent, &url, "bybit orderbook")?;
-            parse_bybit_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+        let h_bybit = include_stablecoin_venues.then(|| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                let agent = http_agent(4);
+                let url = format!(
+                    "https://api.bybit.com/v5/market/orderbook?category=spot&symbol={binance_sym}&limit={lvl}"
+                );
+                let payload = get_json_with_agent(&agent, &url, "bybit orderbook")?;
+                parse_bybit_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+            })
         });
-        let h_kraken = scope.spawn(|| {
+        let h_kraken = Some(scope.spawn(|| {
             let started = Instant::now();
             let agent = http_agent(4);
             let url = format!(
@@ -1053,9 +1790,9 @@ pub fn fetch_live_multi_venue_books(
             );
             let payload = get_json_with_agent(&agent, &url, "kraken depth")?;
             parse_kraken_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
-        });
+        }));
 
-        for handle in [h_binance, h_okx, h_bybit, h_kraken] {
+        for handle in [h_binance, h_okx, h_bybit, h_kraken].into_iter().flatten() {
             if let Ok(Ok(book)) = handle.join() {
                 books.push(book);
             }
@@ -1070,8 +1807,8 @@ pub fn fetch_live_multi_venue_books(
     Ok(books)
 }
 
-/// Fetches real live secondary-venue L2 books (OKX, Bybit, Kraken) without re-fetching Binance
-/// when Binance is already streaming in real time at 100ms over WebSocket.
+/// Fetches real live secondary-venue L2 books (OKX, Bybit, Kraken) matching the instrument's
+/// exact quote currency without re-fetching Binance when Binance is streaming over WebSocket.
 pub fn fetch_live_secondary_venue_books(
     instrument: &InstrumentId,
     levels: usize,
@@ -1080,31 +1817,37 @@ pub fn fetch_live_secondary_venue_books(
         return Vec::new();
     }
     let lvl = levels.clamp(5, 50);
+    let (_, quote) = crypto_base_quote(instrument);
+    let include_stablecoin_venues = quote == "USDT" || quote == "USDC";
     let binance_sym = normalize_binance_symbol(instrument);
     let okx_inst = normalize_okx_inst_id(instrument);
     let kraken_pair = normalize_kraken_pair(instrument);
 
     let mut books = Vec::with_capacity(3);
     std::thread::scope(|scope| {
-        let h_okx = scope.spawn(|| {
-            let started = Instant::now();
-            let agent = http_agent(3);
-            let url = format!(
-                "https://www.okx.com/api/v5/market/books?instId={okx_inst}&sz={lvl}"
-            );
-            let payload = get_json_with_agent(&agent, &url, "okx books")?;
-            parse_okx_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+        let h_okx = include_stablecoin_venues.then(|| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                let agent = http_agent(3);
+                let url = format!(
+                    "https://www.okx.com/api/v5/market/books?instId={okx_inst}&sz={lvl}"
+                );
+                let payload = get_json_with_agent(&agent, &url, "okx books")?;
+                parse_okx_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+            })
         });
-        let h_bybit = scope.spawn(|| {
-            let started = Instant::now();
-            let agent = http_agent(3);
-            let url = format!(
-                "https://api.bybit.com/v5/market/orderbook?category=spot&symbol={binance_sym}&limit={lvl}"
-            );
-            let payload = get_json_with_agent(&agent, &url, "bybit orderbook")?;
-            parse_bybit_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+        let h_bybit = include_stablecoin_venues.then(|| {
+            scope.spawn(|| {
+                let started = Instant::now();
+                let agent = http_agent(3);
+                let url = format!(
+                    "https://api.bybit.com/v5/market/orderbook?category=spot&symbol={binance_sym}&limit={lvl}"
+                );
+                let payload = get_json_with_agent(&agent, &url, "bybit orderbook")?;
+                parse_bybit_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
+            })
         });
-        let h_kraken = scope.spawn(|| {
+        let h_kraken = Some(scope.spawn(|| {
             let started = Instant::now();
             let agent = http_agent(3);
             let url = format!(
@@ -1112,9 +1855,9 @@ pub fn fetch_live_secondary_venue_books(
             );
             let payload = get_json_with_agent(&agent, &url, "kraken depth")?;
             parse_kraken_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
-        });
+        }));
 
-        for handle in [h_okx, h_bybit, h_kraken] {
+        for handle in [h_okx, h_bybit, h_kraken].into_iter().flatten() {
             if let Ok(Ok(book)) = handle.join() {
                 books.push(book);
             }
@@ -3528,9 +4271,13 @@ mod tests {
         assert_eq!(normalize_okx_inst_id(&btc_cb), "BTC-USDT");
         assert_eq!(normalize_okx_inst_id(&sol_binance), "SOL-USDT");
 
-        assert_eq!(normalize_kraken_pair(&btc_binance), "XBTUSD");
-        assert_eq!(normalize_kraken_pair(&eth_binance), "ETHUSD");
-        assert_eq!(normalize_kraken_pair(&sol_binance), "SOLUSD");
+        assert_eq!(normalize_kraken_pair(&btc_binance), "XBTUSDT");
+        assert_eq!(normalize_kraken_pair(&eth_binance), "ETHUSDT");
+        assert_eq!(normalize_kraken_pair(&sol_binance), "SOLUSDT");
+        assert_eq!(normalize_kraken_pair(&btc_cb), "XBTUSD");
+        assert_eq!(normalize_kraken_pair(&btc_dash), "XBTUSD");
+        let btc_usdc = InstrumentId::new("BINANCE:BTCUSDC").unwrap();
+        assert_eq!(normalize_kraken_pair(&btc_usdc), "XBTUSDC");
 
         assert_eq!(normalize_yahoo_symbol(&nvda), "NVDA");
         assert_eq!(normalize_yahoo_symbol(&spy), "SPY");
@@ -3648,7 +4395,7 @@ mod tests {
         let kraken_depth = json!({
             "error": [],
             "result": {
-                "XXBTZUSD": {
+                "XBTUSDT": {
                     "bids": [["94988.5", "0.70", 1_700_000_000_i64]],
                     "asks": [["94994.5", "0.65", 1_700_000_000_i64]]
                 }
@@ -4119,5 +4866,251 @@ mod tests {
         );
         handle.stop();
         drop(handle);
+    }
+
+    #[test]
+    fn select_base_timeframe_picks_largest_exact_divisor_for_custom_intervals() {
+        let tf_22m = Timeframe::parse("22m").unwrap();
+        assert_eq!(select_base_timeframe(tf_22m), (Timeframe::M1, 22));
+        assert_eq!(binance_interval(tf_22m), "1m");
+        assert_eq!(okx_interval(tf_22m), "1m");
+        assert_eq!(bybit_interval(tf_22m), "1");
+
+        let tf_3h = Timeframe::parse("3h").unwrap();
+        assert_eq!(select_base_timeframe(tf_3h), (Timeframe::H1, 3));
+        assert_eq!(binance_interval(tf_3h), "1h");
+        assert_eq!(okx_interval(tf_3h), "1H");
+        assert_eq!(bybit_interval(tf_3h), "60");
+
+        let tf_2d = Timeframe::parse("2D").unwrap();
+        assert_eq!(select_base_timeframe(tf_2d), (Timeframe::D1, 2));
+        assert_eq!(binance_interval(tf_2d), "1d");
+        assert_eq!(okx_interval(tf_2d), "1D");
+        assert_eq!(bybit_interval(tf_2d), "D");
+
+        let tf_45m = Timeframe::parse("45m").unwrap();
+        assert_eq!(select_base_timeframe(tf_45m), (Timeframe::M15, 3));
+        assert_eq!(binance_interval(tf_45m), "15m");
+
+        let tf_10m = Timeframe::parse("10m").unwrap();
+        assert_eq!(select_base_timeframe(tf_10m), (Timeframe::M5, 2));
+        assert_eq!(binance_interval(tf_10m), "5m");
+
+        // Native intervals stay 1:1 with zero resampling
+        assert_eq!(select_base_timeframe(Timeframe::M15), (Timeframe::M15, 1));
+        assert_eq!(select_base_timeframe(Timeframe::H4), (Timeframe::H4, 1));
+    }
+
+    #[test]
+    fn resamples_22m_3h_and_2d_ohlcv_candles_accurately() {
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+
+        // 1. 22m from 44 one-minute bars aligned to a 22m UTC boundary -> exact 2 resampled 22m bars
+        let tf_22m = Timeframe::parse("22m").unwrap();
+        let step_22m_ms = i64::from(tf_22m.seconds) * 1_000;
+        let origin_22m = (1_700_000_000_000_i64 / step_22m_ms) * step_22m_ms;
+        let mut s_1m = BarSeries::new(btc.clone(), Timeframe::M1);
+        for i in 0..44_i64 {
+            let t = origin_22m + i * 60_000;
+            let o = 95_000.0 + (i as f64);
+            let h = o + if i == 10 { 250.0 } else { 5.0 };
+            let l = o - if i == 5 { 180.0 } else { 3.0 };
+            let c = o + 1.0;
+            s_1m.push(Bar::new(t, o, h, l, c, 2.5).unwrap()).unwrap();
+        }
+        let s_22m = resample_bar_series(&s_1m, tf_22m).unwrap();
+        assert_eq!(s_22m.timeframe, tf_22m);
+        assert_eq!(s_22m.len(), 2);
+        let b0 = s_22m.get(0).unwrap();
+        assert_eq!(b0.time_ms, origin_22m);
+        assert!((b0.open - 95_000.0).abs() < 1e-6);
+        assert!((b0.high - (95_010.0 + 250.0)).abs() < 1e-6);
+        assert!((b0.low - (95_005.0 - 180.0)).abs() < 1e-6);
+        assert!((b0.close - (95_021.0 + 1.0)).abs() < 1e-6);
+        assert!((b0.volume - (22.0 * 2.5)).abs() < 1e-6);
+        let b1 = s_22m.get(1).unwrap();
+        assert_eq!(b1.time_ms, origin_22m + step_22m_ms);
+        assert!((b1.open - 95_022.0).abs() < 1e-6);
+        assert!((b1.close - (95_043.0 + 1.0)).abs() < 1e-6);
+        assert!((b1.volume - (22.0 * 2.5)).abs() < 1e-6);
+
+        // 2. 3h from 6 one-hour bars -> exact 2 resampled 3h bars
+        let tf_3h = Timeframe::parse("3h").unwrap();
+        let step_3h_ms = i64::from(tf_3h.seconds) * 1_000;
+        let origin_3h = (1_700_000_000_000_i64 / step_3h_ms) * step_3h_ms;
+        let mut s_1h = BarSeries::new(btc.clone(), Timeframe::H1);
+        for i in 0..6_i64 {
+            let t = origin_3h + i * 3_600_000;
+            let o = 100.0 + (i as f64) * 10.0;
+            let h = o + 15.0;
+            let l = o - 4.0;
+            let c = o + 8.0;
+            s_1h.push(Bar::new(t, o, h, l, c, 100.0 + (i as f64) * 10.0).unwrap())
+                .unwrap();
+        }
+        let s_3h = resample_bar_series(&s_1h, tf_3h).unwrap();
+        assert_eq!(s_3h.timeframe, tf_3h);
+        assert_eq!(s_3h.len(), 2);
+        let h0 = s_3h.get(0).unwrap();
+        assert_eq!(h0.time_ms, origin_3h);
+        assert!((h0.open - 100.0).abs() < 1e-6);
+        assert!((h0.high - 135.0).abs() < 1e-6);
+        assert!((h0.low - 96.0).abs() < 1e-6);
+        assert!((h0.close - 128.0).abs() < 1e-6);
+        assert!((h0.volume - (100.0 + 110.0 + 120.0)).abs() < 1e-6);
+        let h1 = s_3h.get(1).unwrap();
+        assert_eq!(h1.time_ms, origin_3h + step_3h_ms);
+        assert!((h1.open - 130.0).abs() < 1e-6);
+        assert!((h1.close - 158.0).abs() < 1e-6);
+        assert!((h1.volume - (130.0 + 140.0 + 150.0)).abs() < 1e-6);
+
+        // 3. 2D from 4 daily bars -> exact 2 resampled 2D bars
+        let tf_2d = Timeframe::parse("2D").unwrap();
+        let step_2d_ms = i64::from(tf_2d.seconds) * 1_000;
+        let origin_2d = (1_700_000_000_000_i64 / step_2d_ms) * step_2d_ms;
+        let mut s_1d = BarSeries::new(btc, Timeframe::D1);
+        for i in 0..4_i64 {
+            let t = origin_2d + i * 86_400_000;
+            let o = 500.0 + (i as f64) * 20.0;
+            s_1d.push(Bar::new(t, o, o + 30.0, o - 12.0, o + 15.0, 1_000.0).unwrap())
+                .unwrap();
+        }
+        let s_2d = resample_bar_series(&s_1d, tf_2d).unwrap();
+        assert_eq!(s_2d.timeframe, tf_2d);
+        assert_eq!(s_2d.len(), 2);
+        let d0 = s_2d.get(0).unwrap();
+        assert_eq!(d0.time_ms, origin_2d);
+        assert!((d0.open - 500.0).abs() < 1e-6);
+        assert!((d0.high - 550.0).abs() < 1e-6);
+        assert!((d0.low - 488.0).abs() < 1e-6);
+        assert!((d0.close - 535.0).abs() < 1e-6);
+        assert!((d0.volume - 2_000.0).abs() < 1e-6);
+        let d1 = s_2d.get(1).unwrap();
+        assert_eq!(d1.time_ms, origin_2d + step_2d_ms);
+        assert!((d1.open - 540.0).abs() < 1e-6);
+        assert!((d1.close - 575.0).abs() < 1e-6);
+        assert!((d1.volume - 2_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kraken_quote_separation_rejects_fiat_usd_into_usdt_and_accepts_matching_quotes() {
+        let btc_usdt = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let btc_usd = InstrumentId::new("KRAKEN:BTCUSD").unwrap();
+
+        let kraken_fiat_usd = json!({
+            "error": [],
+            "result": {
+                "XXBTZUSD": {
+                    "bids": [["94900.0", "1.0", 1_700_000_000_i64]],
+                    "asks": [["94905.0", "1.0", 1_700_000_000_i64]]
+                }
+            }
+        });
+        let kraken_usdt = json!({
+            "error": [],
+            "result": {
+                "XBTUSDT": {
+                    "bids": [["95000.0", "1.0", 1_700_000_000_i64]],
+                    "asks": [["95005.0", "1.0", 1_700_000_000_i64]]
+                }
+            }
+        });
+
+        // Fiat XXBTZUSD must NEVER be accepted for BTCUSDT
+        assert!(parse_kraken_book_json(&btc_usdt, &kraken_fiat_usd, 20, 1_700_000_000_000).is_err());
+        // XBTUSDT must be accepted for BTCUSDT with quote_currency = "USDT"
+        let ok_usdt = parse_kraken_book_json(&btc_usdt, &kraken_usdt, 20, 1_700_000_000_000).unwrap();
+        assert_eq!(ok_usdt.quote_currency.as_deref(), Some("USDT"));
+
+        // Fiat XXBTZUSD is accepted for KRAKEN:BTCUSD with quote_currency = "USD"
+        let ok_usd = parse_kraken_book_json(&btc_usd, &kraken_fiat_usd, 20, 1_700_000_000_000).unwrap();
+        assert_eq!(ok_usd.quote_currency.as_deref(), Some("USD"));
+        // XBTUSDT is rejected for fiat KRAKEN:BTCUSD
+        assert!(parse_kraken_book_json(&btc_usd, &kraken_usdt, 20, 1_700_000_000_000).is_err());
+    }
+
+    #[test]
+    fn seed_multi_venue_liquidity_never_injects_crypto_books_onto_tradfi() {
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let mut agg = LiquidityAggregator::new();
+
+        seed_multi_venue_liquidity(&mut agg, &nvda, 142.8, 1_700_000_000_000).unwrap();
+        assert!(
+            agg.books_for(&nvda).is_empty(),
+            "TradFi equities must NOT receive fake crypto L2 order books"
+        );
+
+        seed_multi_venue_liquidity(&mut agg, &btc, 95_000.0, 1_700_000_000_000).unwrap();
+        assert_eq!(agg.books_for(&btc).len(), 4);
+    }
+
+    #[test]
+    fn older_candles_pagination_filters_and_resamples_cleanly() {
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let tf_3h = Timeframe::parse("3h").unwrap();
+        let step_3h_ms = i64::from(tf_3h.seconds) * 1_000;
+        let origin = (1_700_000_000_000_i64 / step_3h_ms) * step_3h_ms;
+
+        let mut base_1h = BarSeries::new(btc, Timeframe::H1);
+        for i in 0..9_i64 {
+            let t = origin + i * 3_600_000;
+            base_1h
+                .push(Bar::new(t, 100.0 + (i as f64), 105.0 + (i as f64), 95.0, 102.0 + (i as f64), 10.0).unwrap())
+                .unwrap();
+        }
+        // Only bars strictly older than origin + 2 * step_3h_ms (first 2 resampled 3h buckets)
+        let older = filter_and_resample_older_bars(&base_1h, tf_3h, origin + 2 * step_3h_ms, 50).unwrap();
+        assert_eq!(older.len(), 2);
+        assert_eq!(older.first().unwrap().time_ms, origin);
+        assert_eq!(older.get(1).unwrap().time_ms, origin + step_3h_ms);
+        assert!((older.first().unwrap().volume - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_crypto_derivatives_and_fear_and_greed_fixtures() {
+        let prem = json!({
+            "symbol": "BTCUSDT",
+            "markPrice": "95100.50",
+            "indexPrice": "95090.00",
+            "lastFundingRate": "0.00010000",
+            "nextFundingTime": 1_700_006_400_000_i64
+        });
+        let oi = json!({
+            "symbol": "BTCUSDT",
+            "openInterest": "82500.25"
+        });
+        let ls = json!([
+            { "longShortRatio": "1.65", "longAccount": "0.6226", "shortAccount": "0.3774" }
+        ]);
+        let deriv = parse_binance_derivatives_json(
+            "BTCUSDT",
+            Some(&prem),
+            Some(&oi),
+            Some(&ls),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert!(deriv.live);
+        assert_eq!(deriv.source, "Binance Futures");
+        assert!((deriv.funding_rate - 0.0001).abs() < 1e-9);
+        assert!((deriv.annualized_funding_pct - 10.95).abs() < 1e-6);
+        assert!((deriv.open_interest - 82_500.25).abs() < 1e-6);
+        assert!((deriv.long_short_ratio - 1.65).abs() < 1e-6);
+        assert!((deriv.long_account_pct - 62.26).abs() < 1e-4);
+
+        let fng_json = json!({
+            "name": "Fear and Greed Index",
+            "data": [
+                { "value": "72", "value_classification": "Greed", "timestamp": "1700000000" },
+                { "value": "66", "value_classification": "Greed", "timestamp": "1699913600" }
+            ]
+        });
+        let fng = parse_fear_and_greed_json(&fng_json).unwrap();
+        assert!(fng.live);
+        assert_eq!(fng.value, 72);
+        assert_eq!(fng.classification, "Greed");
+        assert_eq!(fng.previous_value, Some(66));
+        assert_eq!(fng.timestamp_ms, 1_700_000_000_000);
     }
 }

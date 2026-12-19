@@ -355,6 +355,24 @@ label = "Close an open paper position at market NBBO"
 status = "implemented"
 
 [[commands]]
+id = "router:modifyPositionSlTp"
+category = "router"
+label = "Modify or clear stop-loss and take-profit on an open paper position"
+status = "implemented"
+
+[[commands]]
+id = "router:partialClose"
+category = "router"
+label = "Partially close an open paper position by quantity or percentage"
+status = "implemented"
+
+[[commands]]
+id = "router:reversePosition"
+category = "router"
+label = "Atomically reverse an open paper position to the opposite side"
+status = "implemented"
+
+[[commands]]
 id = "trading:open"
 category = "router"
 label = "Open order ticket or positions dock"
@@ -452,6 +470,36 @@ label = "Update Watchlist view options (display, grouping, sorting, add/remove s
 status = "implemented"
 
 [[commands]]
+id = "watchlists:create"
+category = "workspace"
+label = "Create and select a new named watchlist"
+status = "implemented"
+
+[[commands]]
+id = "watchlists:rename"
+category = "workspace"
+label = "Rename an existing watchlist by ID"
+status = "implemented"
+
+[[commands]]
+id = "watchlists:delete"
+category = "workspace"
+label = "Delete a watchlist while preserving at least one list"
+status = "implemented"
+
+[[commands]]
+id = "watchlists:select"
+category = "workspace"
+label = "Switch active watchlist by ID"
+status = "implemented"
+
+[[commands]]
+id = "watchlists:setFlag"
+category = "workspace"
+label = "Set or clear a color flag tag on a watchlist symbol"
+status = "implemented"
+
+[[commands]]
 id = "layout:setSync"
 category = "workspace"
 label = "Toggle multi-chart layout sync flags (symbol, interval, crosshair, time, style)"
@@ -461,6 +509,18 @@ status = "implemented"
 id = "journal:add"
 category = "quant"
 label = "Add a trade journal entry with symbol, tag, and note"
+status = "implemented"
+
+[[commands]]
+id = "journal:edit"
+category = "quant"
+label = "Edit an existing trade journal entry note, tag, or trade link"
+status = "implemented"
+
+[[commands]]
+id = "journal:delete"
+category = "quant"
+label = "Delete a trade journal entry by ID"
 status = "implemented"
 
 [[commands]]

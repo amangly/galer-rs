@@ -8,7 +8,9 @@ use galer_types::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use pine::run_pine_script;
+pub use pine::{
+    PineInput, PineInputValue, parse_pine_inputs, run_pine_script, run_pine_script_with_inputs,
+};
 
 /// Parameters for a deterministic bar-by-bar strategy backtest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,18 +38,46 @@ impl Default for BacktestConfig {
 
 /// Institutional performance & risk-adjusted backtest KPIs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct BacktestMetrics {
     pub win_rate_pct: f64,
     pub sharpe_ratio: f64,
     pub sortino_ratio: f64,
+    pub gross_profit: f64,
+    pub gross_loss: f64,
+    pub profit_factor: Option<f64>,
+    pub avg_trade_pnl: f64,
     pub avg_win: f64,
     pub avg_loss: f64,
+    pub largest_win: f64,
+    pub largest_loss: f64,
+    pub total_trades: u32,
     pub expectancy: f64,
     pub max_consecutive_wins: u32,
     pub max_consecutive_losses: u32,
     pub buy_and_hold_pct: f64,
+    pub buy_and_hold_return: f64,
     pub net_profit_pct: f64,
     pub total_fees: f64,
+}
+
+/// Rich untruncated per-trade record for the tabbed Strategy Tester Trades view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradeRecord {
+    pub trade_no: u32,
+    pub direction: TradeDirection,
+    pub status: TradeStatus,
+    pub opened_at_timestamp: i64,
+    pub closed_at_timestamp: Option<i64>,
+    pub entry_price: f64,
+    pub exit_price: Option<f64>,
+    pub position_size: f64,
+    pub pnl: f64,
+    pub pnl_pct: f64,
+    pub cumulative_pnl: f64,
+    pub mae: Option<f64>,
+    pub mfe: Option<f64>,
+    pub duration_bars: u32,
 }
 
 /// Complete backtest output matching `quant:backtest` & `quant:backtestTrades`.
@@ -59,11 +89,17 @@ pub struct BacktestResult {
     pub bars: usize,
     pub summary: BacktestSummary,
     pub equity: Vec<f64>,
+    #[serde(default)]
+    pub buy_and_hold_equity: Vec<f64>,
     pub trades: Vec<BacktestTrade>,
+    #[serde(default)]
+    pub trade_records: Vec<TradeRecord>,
     #[serde(default)]
     pub script_title: String,
     #[serde(default)]
     pub metrics: BacktestMetrics,
+    #[serde(default)]
+    pub inputs: Vec<PineInput>,
     #[serde(default)]
     pub plots: Vec<IndicatorPlot>,
     #[serde(default)]
@@ -80,6 +116,7 @@ pub(crate) struct BacktestFinalizeParams<'a> {
     pub raw_equity: &'a [f64],
     pub trades: Vec<BacktestTrade>,
     pub script_title: String,
+    pub inputs: Vec<PineInput>,
     pub plots: Vec<IndicatorPlot>,
     pub logs: Vec<String>,
 }
@@ -94,15 +131,47 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
     let mut max_consecutive_wins = 0_u32;
     let mut max_consecutive_losses = 0_u32;
 
-    for t in &params.trades {
+    let mut largest_win = 0.0_f64;
+    let mut largest_loss = 0.0_f64;
+    let mut cumulative_pnl = 0.0_f64;
+    let mut trade_records = Vec::with_capacity(params.trades.len());
+
+    for (idx, t) in params.trades.iter().enumerate() {
+        cumulative_pnl += t.delta;
+        let notional = (t.entry_price * t.position_size).abs();
+        let pnl_pct = if notional > 1e-9 {
+            (t.delta / notional) * 100.0
+        } else {
+            0.0
+        };
+        trade_records.push(TradeRecord {
+            trade_no: (idx + 1) as u32,
+            direction: t.direction,
+            status: t.status,
+            opened_at_timestamp: t.opened_at_timestamp,
+            closed_at_timestamp: t.closed_at_timestamp,
+            entry_price: t.entry_price,
+            exit_price: t.exit_price,
+            position_size: t.position_size,
+            pnl: t.delta,
+            pnl_pct,
+            cumulative_pnl,
+            mae: t.mae,
+            mfe: t.mfe,
+            duration_bars: t.duration_bars,
+        });
+
         if t.delta >= 0.0 {
             gross_profit += t.delta;
+            largest_win = largest_win.max(t.delta);
             wins = wins.saturating_add(1);
             cur_wins = cur_wins.saturating_add(1);
             cur_losses = 0;
             max_consecutive_wins = max_consecutive_wins.max(cur_wins);
         } else {
-            gross_loss += t.delta.abs();
+            let loss_abs = t.delta.abs();
+            gross_loss += loss_abs;
+            largest_loss = largest_loss.max(loss_abs);
             losses = losses.saturating_add(1);
             cur_losses = cur_losses.saturating_add(1);
             cur_wins = 0;
@@ -140,12 +209,8 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
     } else {
         0.0
     };
-    let buy_and_hold_pct = match (params.bars.first(), params.bars.last()) {
-        (Some(first), Some(last)) if first.close > 0.0 => {
-            ((last.close - first.close) / first.close) * 100.0
-        }
-        _ => 0.0,
-    };
+    let (buy_and_hold_pct, raw_bh_equity) = compute_buy_and_hold(params.bars, params.initial_capital);
+    let buy_and_hold_return = params.initial_capital * (buy_and_hold_pct / 100.0);
     let net_profit_pct = if params.initial_capital > 0.0 {
         (net_profit / params.initial_capital) * 100.0
     } else {
@@ -159,17 +224,26 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
         win_rate_pct,
         sharpe_ratio,
         sortino_ratio,
+        gross_profit,
+        gross_loss,
+        profit_factor,
+        avg_trade_pnl: expectancy,
         avg_win,
         avg_loss,
+        largest_win,
+        largest_loss,
+        total_trades,
         expectancy,
         max_consecutive_wins,
         max_consecutive_losses,
         buy_and_hold_pct,
+        buy_and_hold_return,
         net_profit_pct,
         total_fees: params.total_fees,
     };
 
     let equity = downsample_equity(params.raw_equity, 500);
+    let buy_and_hold_equity = downsample_equity(&raw_bh_equity, 500);
 
     BacktestResult {
         run_token: params.run_token,
@@ -188,12 +262,43 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
             initial_capital: params.initial_capital,
         },
         equity,
+        buy_and_hold_equity,
         trades: params.trades,
+        trade_records,
         script_title: params.script_title,
         metrics,
+        inputs: params.inputs,
         plots: params.plots,
         logs: params.logs,
     }
+}
+
+/// Computes Buy-and-Hold percentage return and bar-by-bar benchmark equity curve starting from `initial_capital`.
+pub fn compute_buy_and_hold(bars: &[Bar], initial_capital: f64) -> (f64, Vec<f64>) {
+    let Some(first) = bars.first() else {
+        return (0.0, Vec::new());
+    };
+    let anchor_price = if first.open.is_finite() && first.open > 0.0 {
+        first.open
+    } else if first.close.is_finite() && first.close > 0.0 {
+        first.close
+    } else {
+        return (0.0, vec![initial_capital; bars.len()]);
+    };
+    let mut curve = Vec::with_capacity(bars.len());
+    for bar in bars {
+        let eq = if bar.close.is_finite() && bar.close > 0.0 {
+            initial_capital * (bar.close / anchor_price)
+        } else {
+            initial_capital
+        };
+        curve.push(eq);
+    }
+    let bh_pct = bars
+        .last()
+        .filter(|last| last.close.is_finite() && last.close > 0.0)
+        .map_or(0.0, |last| ((last.close - anchor_price) / anchor_price) * 100.0);
+    (bh_pct, curve)
 }
 
 fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
@@ -298,8 +403,57 @@ pub fn run_ema_crossover(
     }
 
     let mut pos: Option<OpenPos> = None;
+    let mut pending_signal: Option<TradeDirection> = None;
 
     for (idx, bar) in bars.iter().enumerate() {
+        // 1. Fill pending order queued at previous bar close using current bar's open (zero lookahead bias).
+        if let Some(dir) = pending_signal.take() {
+            let fill_px = bar.open;
+            let should_close = pos.is_some_and(|p| p.direction != dir);
+            if should_close
+                && let Some(open) = pos.take()
+            {
+                let gross = match open.direction {
+                    TradeDirection::Long => (fill_px - open.entry_price) * open.size,
+                    TradeDirection::Short => (open.entry_price - fill_px) * open.size,
+                };
+                let fees = (open.entry_price + fill_px) * open.size * (config.fee_bps / 10_000.0);
+                total_fees += fees;
+                let net = gross - fees;
+                cash += net;
+                trades.push(BacktestTrade {
+                    opened_at_timestamp: open.opened_at,
+                    closed_at_timestamp: Some(bar.time_ms),
+                    entry_price: open.entry_price,
+                    exit_price: Some(fill_px),
+                    delta: net,
+                    direction: open.direction,
+                    status: TradeStatus::Closed,
+                    mae: Some(open.mae),
+                    mfe: Some(open.mfe),
+                    position_size: open.size,
+                    duration_bars: idx.saturating_sub(open.entry_bar) as u32,
+                });
+            }
+            if pos.is_none() && (dir == TradeDirection::Long || config.allow_short) && fill_px > 0.0
+            {
+                let notional = (cash * config.position_fraction).max(0.0);
+                let size = notional / fill_px;
+                if size > 0.0 {
+                    pos = Some(OpenPos {
+                        direction: dir,
+                        entry_price: fill_px,
+                        entry_bar: idx,
+                        opened_at: bar.time_ms,
+                        size,
+                        mae: 0.0,
+                        mfe: 0.0,
+                    });
+                }
+            }
+        }
+
+        // 2. Track intrabar MAE/MFE across high/low of current bar.
         if let Some(open) = pos.as_mut() {
             let favorable = match open.direction {
                 TradeDirection::Long => (bar.high - open.entry_price) * open.size,
@@ -313,8 +467,9 @@ pub fn run_ema_crossover(
             open.mae = open.mae.min(adverse);
         }
 
+        // 3. Evaluate crossover signal on bar close -> queued to fill at next bar open.
         let prev_idx = idx.saturating_sub(1);
-        let signal = if idx > 0 {
+        pending_signal = if idx > 0 {
             match (
                 fast.get(prev_idx).and_then(|v| *v),
                 slow.get(prev_idx).and_then(|v| *v),
@@ -335,51 +490,6 @@ pub fn run_ema_crossover(
         } else {
             None
         };
-
-        if let Some(dir) = signal {
-            let should_close = pos.is_some_and(|p| p.direction != dir);
-            if should_close
-                && let Some(open) = pos.take()
-            {
-                let gross = match open.direction {
-                    TradeDirection::Long => (bar.close - open.entry_price) * open.size,
-                    TradeDirection::Short => (open.entry_price - bar.close) * open.size,
-                };
-                let fees = (open.entry_price + bar.close) * open.size * (config.fee_bps / 10_000.0);
-                total_fees += fees;
-                let net = gross - fees;
-                cash += net;
-                trades.push(BacktestTrade {
-                    opened_at_timestamp: open.opened_at,
-                    closed_at_timestamp: Some(bar.time_ms),
-                    entry_price: open.entry_price,
-                    exit_price: Some(bar.close),
-                    delta: net,
-                    direction: open.direction,
-                    status: TradeStatus::Closed,
-                    mae: Some(open.mae),
-                    mfe: Some(open.mfe),
-                    position_size: open.size,
-                    duration_bars: idx.saturating_sub(open.entry_bar) as u32,
-                });
-            }
-            if pos.is_none() && (dir == TradeDirection::Long || config.allow_short) && bar.close > 0.0
-            {
-                let notional = (cash * config.position_fraction).max(0.0);
-                let size = notional / bar.close;
-                if size > 0.0 {
-                    pos = Some(OpenPos {
-                        direction: dir,
-                        entry_price: bar.close,
-                        entry_bar: idx,
-                        opened_at: bar.time_ms,
-                        size,
-                        mae: 0.0,
-                        mfe: 0.0,
-                    });
-                }
-            }
-        }
 
         let unrealized = pos.map_or(0.0, |open| match open.direction {
             TradeDirection::Long => (bar.close - open.entry_price) * open.size,
@@ -439,6 +549,7 @@ pub fn run_ema_crossover(
         raw_equity: &raw_equity,
         trades,
         script_title: format!("EMA Crossover ({}/{})", config.fast_period, config.slow_period),
+        inputs: Vec::new(),
         plots,
         logs: Vec::new(),
     }))
@@ -701,5 +812,302 @@ alertcondition(chg > 0, title="Up Bar")
 
         // Empty script returns typed error
         assert!(run_pine_script(&s, "   \n  ", &BacktestConfig::default(), "empty").is_err());
+    }
+
+    #[test]
+    fn pine_var_persistence_and_conditional_if_else_assignments() {
+        let mut s = BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::M15);
+        // Alternating bullish (close > open) and bearish (close < open) bars
+        let pattern: [(f64, f64); 6] = [
+            (100.0, 105.0), // bar 0: bull
+            (105.0, 102.0), // bar 1: bear
+            (102.0, 108.0), // bar 2: bull
+            (108.0, 112.0), // bar 3: bull
+            (112.0, 107.0), // bar 4: bear
+            (107.0, 115.0), // bar 5: bull
+        ];
+        for (i, (o, c)) in pattern.into_iter().enumerate() {
+            let h = o.max(c) + 1.0;
+            let l = o.min(c) - 1.0;
+            s.push(Bar::new((i as i64) * 900_000, o, h, l, c, 100.0).unwrap())
+                .unwrap();
+        }
+
+        let script = r#"
+//@version=6
+indicator("Var & Conditional If/Else", overlay=false)
+var int bullCount = 0
+var int streak = 0
+var float neverTouched = 7.0
+int tag = 0
+if close > open
+    bullCount := bullCount + 1
+    streak += 1
+    tag := 1
+else if close < open
+    streak := 0
+    tag := -1
+else
+    tag := 0
+
+if false
+    neverTouched := 999.0
+
+chosen = if close > open
+    10.0
+else
+    -10.0
+
+plot(bullCount, title="BullCount")
+plot(streak, title="Streak")
+plot(tag, title="Tag")
+plot(neverTouched, title="NeverTouched")
+plot(chosen, title="Chosen")
+plot(bullCount[1], title="PrevBullCount")
+"#;
+
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "var-if").unwrap();
+        assert_eq!(res.plots.len(), 6);
+        let bull_counts: Vec<Option<f64>> = res.plots.first().unwrap().values.clone();
+        let streaks: Vec<Option<f64>> = res.plots.get(1).unwrap().values.clone();
+        let tags: Vec<Option<f64>> = res.plots.get(2).unwrap().values.clone();
+        let untouched: Vec<Option<f64>> = res.plots.get(3).unwrap().values.clone();
+        let chosen: Vec<Option<f64>> = res.plots.get(4).unwrap().values.clone();
+        let prev_bull: Vec<Option<f64>> = res.plots.get(5).unwrap().values.clone();
+
+        assert_eq!(
+            bull_counts,
+            vec![Some(1.0), Some(1.0), Some(2.0), Some(3.0), Some(3.0), Some(4.0)]
+        );
+        assert_eq!(
+            streaks,
+            vec![Some(1.0), Some(0.0), Some(1.0), Some(2.0), Some(0.0), Some(1.0)]
+        );
+        assert_eq!(
+            tags,
+            vec![Some(1.0), Some(-1.0), Some(1.0), Some(1.0), Some(-1.0), Some(1.0)]
+        );
+        assert_eq!(untouched, vec![Some(7.0); 6]);
+        assert_eq!(
+            chosen,
+            vec![Some(10.0), Some(-10.0), Some(10.0), Some(10.0), Some(-10.0), Some(10.0)]
+        );
+        assert_eq!(
+            prev_bull,
+            vec![None, Some(1.0), Some(1.0), Some(2.0), Some(3.0), Some(3.0)]
+        );
+    }
+
+    #[test]
+    fn pine_multiline_for_loop_and_user_defined_functions() {
+        let mut s = BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::M15);
+        for i in 0..10_i64 {
+            let base = 100.0 + (i as f64) * 10.0;
+            s.push(Bar::new(i * 900_000, base, base + 2.0, base - 2.0, base, 50.0).unwrap())
+                .unwrap();
+        }
+
+        let script = r#"
+//@version=6
+indicator(
+    "Multiline For & Functions",
+    overlay=false
+)
+avgPair(a, b) => (a + b) / 2.0
+rollingSum3(src) =>
+    acc = 0.0
+    for i = 0 to 2
+        acc := acc + nz(src[i], 0.0)
+    acc
+
+m = avgPair(
+    close,
+    open
+)
+sum3 = rollingSum3(close)
+condVal = close > 120.0
+    ? sum3
+    : m
+plot(sum3, title="Sum3")
+plot(condVal, title="CondVal")
+"#;
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "for-fn").unwrap();
+        assert_eq!(res.script_title, "Multiline For & Functions");
+        assert_eq!(res.plots.len(), 2);
+        let sum3 = &res.plots.first().unwrap().values;
+        // bar 0: 100, bar 1: 110+100=210, bar 2: 120+110+100=330, bar 3: 130+120+110=360
+        assert_eq!(sum3.first().copied(), Some(Some(100.0)));
+        assert_eq!(sum3.get(1).copied(), Some(Some(210.0)));
+        assert_eq!(sum3.get(2).copied(), Some(Some(330.0)));
+        assert_eq!(sum3.get(3).copied(), Some(Some(360.0)));
+
+        let cond_val = &res.plots.get(1).unwrap().values;
+        // bar 2 close == 120 (not > 120) -> m == 120; bar 3 close == 130 (> 120) -> sum3 == 360
+        assert_eq!(cond_val.get(2).copied(), Some(Some(120.0)));
+        assert_eq!(cond_val.get(3).copied(), Some(Some(360.0)));
+    }
+
+    #[test]
+    fn strategy_fills_at_next_bar_open_and_computes_buy_and_hold_curve() {
+        let mut s = BarSeries::new(InstrumentId::new("NASDAQ:NVDA").unwrap(), Timeframe::H1);
+        // Distinct open vs close on every bar so signal-bar close lookahead vs next-bar open is unambiguous.
+        let ohlc = [
+            (100.0, 102.0, 99.0, 101.0),  // bar 0
+            (102.0, 105.0, 101.0, 104.0), // bar 1: entry signal fires on bar_index == 1 (close=104)
+            (107.0, 112.0, 106.0, 111.0), // bar 2: entry MUST fill at open=107.0 (NOT bar 1 close 104.0!)
+            (113.0, 116.0, 112.0, 115.0), // bar 3: close signal fires on bar_index == 3 (close=115)
+            (118.0, 121.0, 117.0, 120.0), // bar 4: exit MUST fill at open=118.0 (NOT bar 3 close 115.0!)
+            (120.0, 125.0, 119.0, 124.0), // bar 5
+        ];
+        for (i, (o, h, l, c)) in ohlc.into_iter().enumerate() {
+            s.push(Bar::new((i as i64) * 3_600_000, o, h, l, c, 200.0).unwrap())
+                .unwrap();
+        }
+
+        let script = r#"
+//@version=6
+strategy("Next Bar Open Proof", overlay=true, initial_capital=100000, fee_bps=0.0)
+if bar_index == 1
+    strategy.entry("Long", strategy.long)
+if bar_index == 3
+    strategy.close("Long")
+"#;
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "next-open").unwrap();
+        assert_eq!(res.trades.len(), 1);
+        let trade = res.trades.first().unwrap();
+        assert_eq!(trade.status, TradeStatus::Closed);
+        assert_eq!(trade.opened_at_timestamp, 2 * 3_600_000);
+        assert!((trade.entry_price - 107.0).abs() < 1e-9, "expected next-bar open 107.0, got {}", trade.entry_price);
+        assert_eq!(trade.closed_at_timestamp, Some(4 * 3_600_000));
+        assert!((trade.exit_price.unwrap() - 118.0).abs() < 1e-9, "expected next-bar open 118.0, got {:?}", trade.exit_price);
+        assert_eq!(trade.duration_bars, 2);
+
+        // Buy-and-Hold curve starts at bar 0 open (100.0) -> bar 5 close (124.0) => +24.0%
+        assert_eq!(res.buy_and_hold_equity.len(), res.equity.len());
+        assert!((res.metrics.buy_and_hold_pct - 24.0).abs() < 1e-6);
+        assert!((res.metrics.buy_and_hold_return - 24_000.0).abs() < 1e-4);
+        assert!((res.buy_and_hold_equity.last().copied().unwrap() - 124_000.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pine_user_fn_independent_ta_state_descending_for_and_na_fn() {
+        let s = sample_series(60);
+        let script = r#"
+//@version=6
+indicator("Fn Independent TA + Descending For", overlay=false)
+smooth(src, n) => ta.ema(src, n)
+eFast = smooth(close, 5)
+eSlow = smooth(close, 15)
+isMissing = na(eSlow) ? 1.0 : 0.0
+descSum = 0.0
+for k = 3 to 1 by -1
+    descSum += k
+plot(eFast, title="Fast")
+plot(eSlow, title="Slow")
+plot(isMissing, title="Missing")
+plot(descSum, title="DescSum")
+"#;
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "fn-ta").unwrap();
+        assert_eq!(res.plots.len(), 4);
+        let fast = &res.plots.first().unwrap().values;
+        let slow = &res.plots.get(1).unwrap().values;
+        let missing = &res.plots.get(2).unwrap().values;
+        let desc_sum = &res.plots.get(3).unwrap().values;
+
+        // Fast(5) warms up at bar 4, Slow(15) warms up at bar 14 (proving independent per-call-site state!)
+        assert!(fast.get(4).unwrap().is_some());
+        assert!(slow.get(4).unwrap().is_none());
+        assert!(slow.get(14).unwrap().is_some());
+        assert_eq!(missing.get(4).copied(), Some(Some(1.0)));
+        assert_eq!(missing.get(14).copied(), Some(Some(0.0)));
+        assert_eq!(desc_sum.last().copied(), Some(Some(6.0)));
+    }
+
+    #[test]
+    fn pine_switch_math_log_inputs_metadata_and_rich_strategy_metrics() {
+        let s = sample_series(220);
+        let script = r#"
+//@version=6
+strategy("Switch & Rich Report", overlay=true, fee_bps=2.0)
+mode = input.string("fast", title="Speed Mode")
+fastLen = input.int(7, title="Fast Length", minval=2, maxval=50, step=1)
+mult = input.float(1.5, title="ATR Mult", minval=0.5, maxval=5.0, step=0.1)
+useFilter = input.bool(true, title="Use Filter")
+
+effLen = switch mode
+    "fast" => fastLen
+    "slow" => 21
+    => 14
+
+ma = ta.ema(close, effLen)
+slowMa = ta.ema(close, 26)
+a = ta.atr(14)
+logRet = math.log(close / math.max(close[1], 1.0))
+
+regime = switch
+    close > ma and ma > slowMa => 1.0
+    close < ma and ma < slowMa => -1.0
+    => 0.0
+
+if ta.crossover(ma, slowMa) and (not useFilter or a > 0)
+    strategy.entry("Long", strategy.long)
+if ta.crossunder(ma, slowMa)
+    strategy.entry("Short", strategy.short)
+
+plot(regime, title="Regime")
+plot(math.round(math.sqrt(math.max(a, 0.0)) + math.abs(logRet)), title="VolMetric")
+"#;
+
+        let parsed_inputs = parse_pine_inputs(script).unwrap();
+        assert_eq!(parsed_inputs.len(), 4);
+        assert_eq!(parsed_inputs.first().unwrap().var_name, "mode");
+        assert_eq!(
+            parsed_inputs.first().unwrap().default_value,
+            PineInputValue::String("fast".to_owned())
+        );
+        assert_eq!(parsed_inputs.get(1).unwrap().min_val, Some(2.0));
+        assert_eq!(parsed_inputs.get(1).unwrap().max_val, Some(50.0));
+        assert_eq!(parsed_inputs.get(2).unwrap().step, Some(0.1));
+        assert_eq!(
+            parsed_inputs.get(3).unwrap().default_value,
+            PineInputValue::Bool(true)
+        );
+
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "sw-1").unwrap();
+        assert_eq!(res.inputs.len(), 4);
+        assert_eq!(res.metrics.total_trades, res.summary.total_trades);
+        assert_eq!(res.trade_records.len(), res.trades.len());
+        assert!(res.trade_records.len() > 2);
+        assert_eq!(res.trade_records.first().unwrap().trade_no, 1);
+        assert_eq!(
+            res.trade_records.last().unwrap().trade_no,
+            res.trade_records.len() as u32
+        );
+        assert!((res.metrics.gross_profit - res.summary.gross_profit).abs() < 1e-6);
+        assert!((res.metrics.gross_loss - res.summary.gross_loss).abs() < 1e-6);
+        assert_eq!(res.metrics.profit_factor, res.summary.profit_factor);
+        assert!((res.metrics.avg_trade_pnl - res.metrics.expectancy).abs() < 1e-6);
+        assert!(res.metrics.largest_win >= 0.0);
+        assert!(res.metrics.largest_loss >= 0.0);
+        assert!(
+            (res.trade_records.last().unwrap().cumulative_pnl - res.summary.net_profit).abs()
+                < 1e-6
+        );
+
+        // Overriding `mode = "slow"` changes effective EMA length via `switch` -> alters trades/PnL
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("mode".to_owned(), PineInputValue::String("slow".to_owned()));
+        let slow_res = run_pine_script_with_inputs(
+            &s,
+            script,
+            &overrides,
+            &BacktestConfig::default(),
+            "sw-slow",
+        )
+        .unwrap();
+        assert!(
+            slow_res.summary.total_trades != res.summary.total_trades
+                || (slow_res.summary.net_profit - res.summary.net_profit).abs() > 1.0
+        );
     }
 }

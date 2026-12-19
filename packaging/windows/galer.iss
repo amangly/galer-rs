@@ -2,7 +2,7 @@
 ; Per-user installation (%LOCALAPPDATA%\Programs\GALER) with no UAC prompt required.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #define AppName "GALER"

@@ -222,6 +222,75 @@ pub struct ExtendedReturnsRisk {
     pub notes: Vec<String>,
 }
 
+/// Total seconds in a 24/7 crypto year (365 calendar days).
+pub const CRYPTO_SECONDS_PER_YEAR: f64 = 365.0 * 86_400.0;
+/// Standard US equity trading days per year.
+pub const EQUITY_TRADING_DAYS_PER_YEAR: f64 = 252.0;
+/// Regular US equity cash session seconds per trading day (6.5 hours: 09:30–16:00).
+pub const EQUITY_SESSION_SECONDS_PER_DAY: f64 = 6.5 * 3_600.0;
+
+/// Computes exact annualization periods-per-year (`PPY`) for a candle interval (`timeframe_seconds`).
+///
+/// - 24/7 crypto assets (`is_crypto == true`): `365 * 86_400 / timeframe_seconds`
+///   (e.g. `1d -> 365`, `1h -> 8_760`, `15m -> 35_040`, `5m -> 105_120`, `1m -> 525_600`).
+/// - Equities / regular-session assets (`is_crypto == false`):
+///   - Intraday (`< 1d`): `252 * 23_400 / timeframe_seconds`
+///     (e.g. `1h -> 1_638`, `15m -> 6_552`, `5m -> 19_656`, `1m -> 98_280`).
+///   - Daily (`1d`): `252`.
+///   - Multi-day (`2d..6d`): `252 * (86_400 / timeframe_seconds)`.
+///   - Weekly+ (`>= 7d`): `365 * 86_400 / timeframe_seconds` (e.g. `1w -> ~52.14`).
+pub fn periods_per_year_for_timeframe(timeframe_seconds: u32, is_crypto: bool) -> f64 {
+    let tf_s = f64::from(timeframe_seconds.max(1));
+    if is_crypto {
+        (CRYPTO_SECONDS_PER_YEAR / tf_s).clamp(1.0, CRYPTO_SECONDS_PER_YEAR)
+    } else if timeframe_seconds < 86_400 {
+        ((EQUITY_TRADING_DAYS_PER_YEAR * EQUITY_SESSION_SECONDS_PER_DAY) / tf_s)
+            .clamp(EQUITY_TRADING_DAYS_PER_YEAR, CRYPTO_SECONDS_PER_YEAR)
+    } else if timeframe_seconds < 604_800 {
+        (EQUITY_TRADING_DAYS_PER_YEAR * (86_400.0 / tf_s))
+            .clamp(1.0, EQUITY_TRADING_DAYS_PER_YEAR)
+    } else {
+        (CRYPTO_SECONDS_PER_YEAR / tf_s).clamp(1.0, EQUITY_TRADING_DAYS_PER_YEAR)
+    }
+}
+
+/// Infers the median positive candle spacing in seconds directly from bar timestamps.
+pub fn infer_bar_interval_seconds(bars: &[Bar]) -> Option<u32> {
+    let mut deltas: Vec<i64> = Vec::new();
+    let mut prev_ms: Option<i64> = None;
+    for b in bars {
+        if !b.close.is_finite() || b.close <= 0.0 {
+            continue;
+        }
+        if let Some(prev) = prev_ms {
+            let diff_ms = b.time_ms.saturating_sub(prev);
+            if diff_ms >= 1_000 {
+                deltas.push(diff_ms / 1_000);
+            }
+        }
+        prev_ms = Some(b.time_ms);
+    }
+    if deltas.is_empty() {
+        return None;
+    }
+    deltas.sort_unstable();
+    let mid = deltas.len() / 2;
+    let median_s = deltas.get(mid).copied()?;
+    u32::try_from(median_s.clamp(1, i64::from(u32::MAX))).ok()
+}
+
+/// Timeframe-aware wrapper around [`compute_extended_returns_risk`] that automatically scales
+/// volatility, Sharpe, and Sortino annualization by `timeframe_seconds` and market schedule.
+pub fn compute_extended_returns_risk_for_timeframe(
+    bars: &[Bar],
+    timeframe_seconds: u32,
+    is_crypto: bool,
+    risk_free_annual_pct: f64,
+) -> ExtendedReturnsRisk {
+    let ppy = periods_per_year_for_timeframe(timeframe_seconds, is_crypto);
+    compute_extended_returns_risk(bars, ppy, risk_free_annual_pct)
+}
+
 /// Computes extended returns & risk metrics directly from live [`Bar`] closes.
 ///
 /// Matches `TradingAgents` conventions:
@@ -241,7 +310,8 @@ pub fn compute_extended_returns_risk(
     let ppy = if periods_per_year.is_finite() && periods_per_year > 0.0 {
         periods_per_year
     } else {
-        252.0
+        infer_bar_interval_seconds(bars)
+            .map_or(252.0, |secs| periods_per_year_for_timeframe(secs, false))
     };
     let rf_annual = if risk_free_annual_pct.is_finite() {
         risk_free_annual_pct
@@ -382,9 +452,10 @@ pub fn compute_extended_returns_risk(
         (Some(f), Some(t)) if t > f => ((t - f) as f64) / 86_400_000.0,
         _ => 0.0,
     };
+    let min_bars_for_flat_cagr = (ANNUALIZED_MIN_DAYS * (ppy / 365.0)).max(ANNUALIZED_MIN_DAYS);
     let annualized_frac = if span_days >= ANNUALIZED_MIN_DAYS && (1.0 + total) > 0.0 {
         Some((1.0 + total).powf(365.0 / span_days) - 1.0)
-    } else if span_days <= 0.0 && (n as f64) >= ANNUALIZED_MIN_DAYS && (1.0 + total) > 0.0 {
+    } else if span_days <= 0.0 && (n as f64) >= min_bars_for_flat_cagr && (1.0 + total) > 0.0 {
         Some((1.0 + total).powf(ppy / (n as f64)) - 1.0)
     } else {
         notes.push(format!(
@@ -515,7 +586,8 @@ pub fn compute_beta_alpha(
     let ppy = if periods_per_year.is_finite() && periods_per_year > 0.0 {
         periods_per_year
     } else {
-        252.0
+        infer_bar_interval_seconds(asset_bars)
+            .map_or(252.0, |secs| periods_per_year_for_timeframe(secs, false))
     };
     let rf_annual = if risk_free_annual_pct.is_finite() {
         risk_free_annual_pct
@@ -4201,5 +4273,78 @@ mod tests {
 
         dcf_in.terminal_growth_pct = 10.5;
         assert!(compute_dcf_valuation(&dcf_in).is_err());
+    }
+
+    #[test]
+    fn intraday_annualization_scales_15m_vs_1d_for_crypto_and_equities() {
+        // 1. Exact PPY scaling for 24/7 crypto vs regular-session equities
+        assert!((periods_per_year_for_timeframe(86_400, true) - 365.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(3_600, true) - 8_760.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(900, true) - 35_040.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(60, true) - 525_600.0).abs() < 1e-9);
+
+        assert!((periods_per_year_for_timeframe(86_400, false) - 252.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(3_600, false) - 1_638.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(900, false) - 6_552.0).abs() < 1e-9);
+        assert!((periods_per_year_for_timeframe(60, false) - 98_280.0).abs() < 1e-9);
+
+        // 2. Same per-bar return distribution on 15m vs 1d bars
+        let mut closes = vec![100.0_f64];
+        for i in 0..80 {
+            let r = if i % 3 == 0 { -0.002 } else { 0.003 };
+            closes.push(closes.last().unwrap() * (1.0 + r));
+        }
+        let make_bars_with_step = |step_ms: i64| -> Vec<Bar> {
+            closes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| Bar {
+                    time_ms: 1_700_000_000_000 + (i as i64) * step_ms,
+                    open: c,
+                    high: c * 1.001,
+                    low: c * 0.999,
+                    close: c,
+                    volume: 100.0,
+                })
+                .collect()
+        };
+        let bars_15m = make_bars_with_step(900_000);
+        let bars_1d = make_bars_with_step(86_400_000);
+
+        assert_eq!(infer_bar_interval_seconds(&bars_15m), Some(900));
+        assert_eq!(infer_bar_interval_seconds(&bars_1d), Some(86_400));
+
+        // Crypto 15m vs 1d: sqrt(35_040 / 365) = sqrt(96) ~= 9.797959
+        let c15 = compute_extended_returns_risk_for_timeframe(&bars_15m, 900, true, 0.0);
+        let c1d = compute_extended_returns_risk_for_timeframe(&bars_1d, 86_400, true, 0.0);
+        assert!((c15.periods_per_year - 35_040.0).abs() < 1e-6);
+        assert!((c1d.periods_per_year - 365.0).abs() < 1e-6);
+        let crypto_vol_ratio = c15.volatility_pct.unwrap() / c1d.volatility_pct.unwrap();
+        let expected_crypto_ratio = 96.0_f64.sqrt();
+        assert!(
+            (crypto_vol_ratio - expected_crypto_ratio).abs() < 0.02,
+            "expected crypto 15m/1d vol ratio ~{expected_crypto_ratio:.4}, got {crypto_vol_ratio:.4}"
+        );
+        let crypto_sharpe_ratio = c15.sharpe.unwrap() / c1d.sharpe.unwrap();
+        assert!(
+            (crypto_sharpe_ratio - expected_crypto_ratio).abs() < 0.02,
+            "expected crypto 15m/1d sharpe ratio ~{expected_crypto_ratio:.4}, got {crypto_sharpe_ratio:.4}"
+        );
+
+        // Equity 15m vs 1d: sqrt(6_552 / 252) = sqrt(26) ~= 5.099020
+        let e15 = compute_extended_returns_risk_for_timeframe(&bars_15m, 900, false, 0.0);
+        let e1d = compute_extended_returns_risk_for_timeframe(&bars_1d, 86_400, false, 0.0);
+        assert!((e15.periods_per_year - 6_552.0).abs() < 1e-6);
+        assert!((e1d.periods_per_year - 252.0).abs() < 1e-6);
+        let eq_vol_ratio = e15.volatility_pct.unwrap() / e1d.volatility_pct.unwrap();
+        let expected_eq_ratio = 26.0_f64.sqrt();
+        assert!(
+            (eq_vol_ratio - expected_eq_ratio).abs() < 0.02,
+            "expected equity 15m/1d vol ratio ~{expected_eq_ratio:.4}, got {eq_vol_ratio:.4}"
+        );
+
+        // Auto-infer mode (periods_per_year <= 0.0) scales by timestamp spacing instead of hardcoding 252
+        let auto_15 = compute_extended_returns_risk(&bars_15m, 0.0, 0.0);
+        assert!((auto_15.periods_per_year - 6_552.0).abs() < 1e-6);
     }
 }

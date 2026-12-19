@@ -12,13 +12,17 @@
 use crate::state::{
     CanvasDrawing, CaptureRect, CompareOverlay, MeasureOverlay, PendingDrawing,
 };
-use galer_drawings::{ChartPoint, DrawingKind};
+use galer_drawings::{ChartPoint, DrawingKind, DrawingStyle, LineStyle, position_levels};
 use galer_liquidity::ConsolidatedDepth;
 use galer_series::BarSeries;
 use galer_theme::{Rgba8, ThemePalette};
 use galer_types::{Bar, PriceStyle, SnapMode, Timeframe};
 use galer_workspace::ChartSettings;
-use gpui::{Bounds, PathBuilder, Pixels, Window, fill, point, px, rgba};
+use gpui::{
+    Bounds, Hsla, PathBuilder, Pixels, Point, SharedString, TextRun, Window, fill, font, point, px,
+    rgba,
+};
+use std::collections::BTreeMap;
 
 /// Shared fractional vertical layout constants so GPUI's price axis, horizontal gridlines,
 /// live price pill, and crosshair price badge align to the single pixel at every window height.
@@ -27,26 +31,26 @@ pub const PLOT_PRICE_FRAC: f32 = 0.775;
 pub const PLOT_VOL_FRAC: f32 = 0.16;
 pub const PLOT_RIGHT_MARGIN_FRAC: f32 = 0.09;
 
-const FIB_RETRACEMENT_LEVELS: &[(f64, u32)] = &[
-    (0.0, 0x787B86),
-    (0.236, 0xF23645),
-    (0.382, 0xFF9800),
-    (0.5, 0x4CAF50),
-    (0.618, 0x089981),
-    (0.786, 0x2962FF),
-    (1.0, 0x787B86),
+const FIB_RETRACEMENT_LEVELS: &[(f64, &str, u32)] = &[
+    (0.0, "0%", 0x787B86),
+    (0.236, "23.6%", 0xF23645),
+    (0.382, "38.2%", 0xFF9800),
+    (0.5, "50%", 0x4CAF50),
+    (0.618, "61.8%", 0x089981),
+    (0.786, "78.6%", 0x2962FF),
+    (1.0, "100%", 0x787B86),
 ];
 
-const FIB_EXTENSION_LEVELS: &[(f64, u32)] = &[
-    (0.0, 0x787B86),
-    (0.236, 0xF23645),
-    (0.382, 0xFF9800),
-    (0.5, 0x4CAF50),
-    (0.618, 0x089981),
-    (0.786, 0x2962FF),
-    (1.0, 0x787B86),
-    (1.272, 0x9C27B0),
-    (1.618, 0xE91E63),
+const FIB_EXTENSION_LEVELS: &[(f64, &str, u32)] = &[
+    (0.0, "0%", 0x787B86),
+    (0.236, "23.6%", 0xF23645),
+    (0.382, "38.2%", 0xFF9800),
+    (0.5, "50%", 0x4CAF50),
+    (0.618, "61.8%", 0x089981),
+    (0.786, "78.6%", 0x2962FF),
+    (1.0, "100%", 0x787B86),
+    (1.272, "127.2%", 0x9C27B0),
+    (1.618, "161.8%", 0xE91E63),
 ];
 
 pub fn to_gpui_rgba(c: Rgba8) -> gpui::Rgba {
@@ -195,6 +199,174 @@ pub struct TimeTick {
     pub is_major_date: bool,
 }
 
+/// Supported Y-axis price projection modes matching Vela / TradingView price scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum PriceScaleMode {
+    #[default]
+    Linear,
+    Logarithmic,
+    Percent,
+    IndexedTo100,
+}
+
+#[allow(dead_code)]
+impl PriceScaleMode {
+    pub const ALL: [Self; 4] = [
+        Self::Linear,
+        Self::Logarithmic,
+        Self::Percent,
+        Self::IndexedTo100,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Regular",
+            Self::Logarithmic => "Logarithmic",
+            Self::Percent => "Percent",
+            Self::IndexedTo100 => "Indexed to 100",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Linear => "Auto",
+            Self::Logarithmic => "Log",
+            Self::Percent => "%",
+            Self::IndexedTo100 => "100",
+        }
+    }
+}
+
+/// Kind of on-chart trade execution overlay line (open position, working order, or SL/TP bracket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TradeOverlayKind {
+    PositionEntry,
+    StopLoss,
+    TakeProfit,
+    LimitOrder,
+    StopOrder,
+}
+
+impl TradeOverlayKind {
+    #[allow(dead_code)]
+    pub const fn is_draggable(self) -> bool {
+        !matches!(self, Self::PositionEntry)
+    }
+}
+
+/// Interactive on-chart horizontal position / order / TP / SL overlay line.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct ChartTradeOverlayLine {
+    pub id: String,
+    pub kind: TradeOverlayKind,
+    pub price: f64,
+    pub qty: f64,
+    pub side_buy: bool,
+    pub label: String,
+    pub pnl_text: Option<String>,
+}
+
+/// Horizontal reference line inside an independent stacked oscillator subpane (e.g. RSI 30/70, MACD 0).
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct SubpaneReferenceLine {
+    pub value: f64,
+    pub label: Option<String>,
+    pub color_hex: u32,
+    pub dashed: bool,
+}
+
+/// Descriptor for one independently scaled stacked oscillator subpane (RSI, MACD, ATR, Pine plots, etc.).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SubpaneSpec {
+    pub id: String,
+    pub title: String,
+    pub lines: Vec<OscillatorLine>,
+    pub bounded_0_100: bool,
+    pub reference_lines: Vec<SubpaneReferenceLine>,
+    pub palette: ThemePalette,
+}
+
+#[allow(dead_code)]
+impl SubpaneSpec {
+    pub fn from_oscillator(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        lines: Vec<OscillatorLine>,
+        bounded_0_100: bool,
+        palette: ThemePalette,
+    ) -> Self {
+        let reference_lines = if bounded_0_100 {
+            vec![
+                SubpaneReferenceLine {
+                    value: 70.0,
+                    label: Some("70".to_owned()),
+                    color_hex: 0x00F9_5F6B,
+                    dashed: true,
+                },
+                SubpaneReferenceLine {
+                    value: 30.0,
+                    label: Some("30".to_owned()),
+                    color_hex: 0x0022_AB94,
+                    dashed: true,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        Self {
+            id: id.into(),
+            title: title.into(),
+            lines,
+            bounded_0_100,
+            reference_lines,
+            palette,
+        }
+    }
+}
+
+/// Optional paint-time configuration for scale mode, drawing selection handles, drawing styles,
+/// multi-point previews, and on-chart trade overlay lines.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct ChartPaintOptions {
+    pub scale_mode: PriceScaleMode,
+    pub selected_drawing_id: Option<String>,
+    pub hovered_anchor: Option<(String, usize)>,
+    pub pending_brush_points: Vec<ChartPoint>,
+    pub pending_brush_color: u32,
+    pub pending_multi_kind: Option<DrawingKind>,
+    pub pending_multi_points: Vec<ChartPoint>,
+    pub pending_multi_color: u32,
+    pub drawing_styles: BTreeMap<String, DrawingStyle>,
+    pub trade_overlays: Vec<ChartTradeOverlayLine>,
+}
+
+/// Anchor hit result returned by [`hit_test_anchor`] in normalized `[0, 1] × [0, 1]` canvas space.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct CanvasAnchorHit {
+    pub drawing_id: String,
+    pub anchor_index: usize,
+    pub x_frac: f32,
+    pub y_frac: f32,
+}
+
+/// Pure-data specification for an on-canvas drawing text/ratio/measurement label.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct DrawingLabelSpec {
+    pub drawing_id: String,
+    pub text: String,
+    pub x_frac: f32,
+    pub y_frac: f32,
+    pub color_hex: u32,
+}
+
 /// Live crosshair tracking readout with exact canvas fractions `[0.0, 1.0]`.
 #[derive(Debug, Clone)]
 pub struct CrosshairReadout {
@@ -204,6 +376,8 @@ pub struct CrosshairReadout {
     pub time_ms: i64,
     pub price_label: String,
     pub time_label: String,
+    #[allow(dead_code)]
+    pub bar_index: usize,
     pub bar: Bar,
 }
 
@@ -231,28 +405,182 @@ pub struct MeasureBadge {
     pub is_up: bool,
 }
 
-fn price_to_y_frac(price: f64, min_p: f64, max_p: f64, invert_scale: bool) -> f32 {
-    let span = (max_p - min_p).max(1e-9);
-    let norm = (price - min_p) / span;
+/// Returns the reference anchor price (`0%` / `100.00`) for `Percent` and `IndexedTo100` scales.
+pub fn price_scale_base(bars: &[Bar]) -> f64 {
+    bars.first()
+        .map(|b| if b.open.is_finite() && b.open > 1e-12 { b.open } else { b.close })
+        .filter(|p| p.is_finite() && *p > 1e-12)
+        .unwrap_or(1.0)
+}
+
+/// Converts a raw price into the active scale domain (`Linear`/`Log`: price, `Percent`: % change, `IndexedTo100`: index).
+pub fn price_to_scale_value(price: f64, base_price: f64, mode: PriceScaleMode) -> f64 {
+    let base = if base_price.is_finite() && base_price.abs() > 1e-12 {
+        base_price
+    } else {
+        1.0
+    };
+    match mode {
+        PriceScaleMode::Linear | PriceScaleMode::Logarithmic => price,
+        PriceScaleMode::Percent => ((price - base) / base) * 100.0,
+        PriceScaleMode::IndexedTo100 => (price / base) * 100.0,
+    }
+}
+
+/// Inverse of [`price_to_scale_value`], converting a scale-domain value back to raw price.
+pub fn scale_value_to_price(scale_val: f64, base_price: f64, mode: PriceScaleMode) -> f64 {
+    let base = if base_price.is_finite() && base_price.abs() > 1e-12 {
+        base_price
+    } else {
+        1.0
+    };
+    match mode {
+        PriceScaleMode::Linear | PriceScaleMode::Logarithmic => scale_val,
+        PriceScaleMode::Percent => base * (1.0 + scale_val / 100.0),
+        PriceScaleMode::IndexedTo100 => base * (scale_val / 100.0),
+    }
+}
+
+/// Formats a raw price according to the active [`PriceScaleMode`] for price-axis ticks & crosshair badges.
+pub fn format_scale_price(price: f64, base_price: f64, mode: PriceScaleMode) -> String {
+    match mode {
+        PriceScaleMode::Linear | PriceScaleMode::Logarithmic => format_price(price),
+        PriceScaleMode::Percent => {
+            let pct = price_to_scale_value(price, base_price, mode);
+            if pct.abs() < 0.005 {
+                "0.00%".to_owned()
+            } else {
+                format!("{pct:+.2}%")
+            }
+        }
+        PriceScaleMode::IndexedTo100 => {
+            let idx = price_to_scale_value(price, base_price, mode);
+            format!("{idx:.2}")
+        }
+    }
+}
+
+/// Projects a raw price into normalized canvas Y fraction `[0..1]` under any [`PriceScaleMode`].
+pub fn project_price_to_y_frac(
+    price: f64,
+    min_p: f64,
+    max_p: f64,
+    invert_scale: bool,
+    mode: PriceScaleMode,
+) -> f32 {
+    let norm = match mode {
+        PriceScaleMode::Logarithmic => {
+            let eps = 1e-9_f64;
+            let lo = min_p.max(eps);
+            let hi = max_p.max(lo * (1.0 + 1e-9));
+            let p = price.max(eps);
+            let span = (hi.ln() - lo.ln()).max(1e-12);
+            (p.ln() - lo.ln()) / span
+        }
+        PriceScaleMode::Linear | PriceScaleMode::Percent | PriceScaleMode::IndexedTo100 => {
+            let span = (max_p - min_p).max(1e-9);
+            (price - min_p) / span
+        }
+    };
     let from_top = if invert_scale { norm } else { 1.0 - norm };
     PLOT_TOP_FRAC + (from_top as f32) * PLOT_PRICE_FRAC
 }
 
-fn y_frac_to_price(ry: f32, min_p: f64, max_p: f64, invert_scale: bool) -> f64 {
+/// Inverse of [`project_price_to_y_frac`], converting canvas Y fraction back to raw price.
+pub fn unproject_y_frac_to_price(
+    ry: f32,
+    min_p: f64,
+    max_p: f64,
+    invert_scale: bool,
+    mode: PriceScaleMode,
+) -> f64 {
     let norm_from_top = (f64::from(ry) - f64::from(PLOT_TOP_FRAC)) / f64::from(PLOT_PRICE_FRAC);
-    let span = max_p - min_p;
-    if invert_scale {
-        min_p + norm_from_top * span
+    let norm_from_bottom = if invert_scale {
+        norm_from_top
     } else {
-        max_p - norm_from_top * span
+        1.0 - norm_from_top
+    };
+    match mode {
+        PriceScaleMode::Logarithmic => {
+            let eps = 1e-9_f64;
+            let lo = min_p.max(eps);
+            let hi = max_p.max(lo * (1.0 + 1e-9));
+            (lo.ln() + norm_from_bottom * (hi.ln() - lo.ln())).exp()
+        }
+        PriceScaleMode::Linear | PriceScaleMode::Percent | PriceScaleMode::IndexedTo100 => {
+            min_p + norm_from_bottom * (max_p - min_p)
+        }
     }
+}
+
+/// Single source of truth for the right-side future margin fraction given visible bar count and `right_margin_bars`.
+pub fn effective_right_margin_frac(visible_bars: usize, right_margin_bars: u32) -> f32 {
+    ((right_margin_bars as f32) / (visible_bars.max(20) as f32)).clamp(0.03, 0.28)
+}
+
+/// Maps a normalized canvas cursor X fraction `rx` into the exact visible bar index `0..visible_bars`,
+/// accounting for the active right-margin fraction (`PLOT_RIGHT_MARGIN_FRAC` or `effective_right_margin_frac`).
+pub fn bar_index_for_x_frac(
+    rx: f32,
+    visible_bars: usize,
+    right_margin_frac: f32,
+) -> Option<usize> {
+    if visible_bars == 0 || !rx.is_finite() {
+        return None;
+    }
+    let bar_span_frac = (1.0 - right_margin_frac.clamp(0.0, 0.45)).max(0.1);
+    let clamped_x = rx.clamp(0.0, bar_span_frac);
+    let idx = ((clamped_x / bar_span_frac) * (visible_bars as f32))
+        .floor()
+        .clamp(0.0, visible_bars.saturating_sub(1) as f32) as usize;
+    Some(idx)
+}
+
+/// Computes deterministic UTC bar-close remaining seconds and formatted countdown label (`MM:SS` / `HH:MM:SS` / `Dd HH:MM:SS`).
+pub fn bar_countdown_at(now_utc_secs: u64, timeframe_secs: u32) -> (u64, String) {
+    let tf = u64::from(timeframe_secs.max(1));
+    let elapsed = now_utc_secs % tf;
+    let remaining = if elapsed == 0 { tf } else { tf - elapsed };
+    let label = if remaining >= 86_400 {
+        let days = remaining / 86_400;
+        let rem = remaining % 86_400;
+        format!(
+            "{days}d {:02}:{:02}:{:02}",
+            rem / 3_600,
+            (rem % 3_600) / 60,
+            rem % 60
+        )
+    } else if tf >= 3_600 {
+        format!(
+            "{:02}:{:02}:{:02}",
+            remaining / 3_600,
+            (remaining % 3_600) / 60,
+            remaining % 60
+        )
+    } else {
+        format!("{:02}:{:02}", remaining / 60, remaining % 60)
+    };
+    (remaining, label)
+}
+
+/// Computes the live UTC wall-clock bar-close countdown string for `timeframe`.
+pub fn live_bar_countdown(timeframe: Timeframe) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    bar_countdown_at(now_secs, timeframe.seconds).1
 }
 
 impl CanvasPaintData {
     /// Effective right-side future margin fraction derived from `chart_settings.right_margin_bars`.
     pub fn right_margin_frac(&self) -> f32 {
-        ((self.chart_settings.right_margin_bars as f32) / (self.bars.len().max(20) as f32))
-            .clamp(0.03, 0.28)
+        effective_right_margin_frac(self.bars.len(), self.chart_settings.right_margin_bars)
+    }
+
+    /// Maps normalized cursor `raw_x` to the exact bar index inside `self.bars`, aligned with `right_margin_frac()`.
+    #[allow(dead_code)]
+    pub fn bar_index_at_x(&self, raw_x: f32) -> Option<usize> {
+        bar_index_for_x_frac(raw_x, self.bars.len(), self.right_margin_frac())
     }
 
     fn price_range(&self) -> Option<(f64, f64)> {
@@ -276,6 +604,7 @@ impl CanvasPaintData {
         raw_y: f32,
         min_p: f64,
         max_p: f64,
+        mode: PriceScaleMode,
     ) -> Option<CrosshairReadout> {
         let n = self.bars.len();
         if n == 0 {
@@ -287,24 +616,24 @@ impl CanvasPaintData {
         let bar_span_frac = 1.0 - right_margin;
         let step_frac = bar_span_frac / (n as f32);
         let invert = self.chart_settings.invert_scale;
+        let base_price = price_scale_base(&self.bars);
 
-        let (bar, snapped_x_frac, time_ms) = if rx <= bar_span_frac {
-            let bar_idx = ((rx / bar_span_frac) * (n as f32))
-                .floor()
-                .clamp(0.0, (n.saturating_sub(1)) as f32) as usize;
+        let (bar_index, bar, snapped_x_frac, time_ms) = if rx <= bar_span_frac {
+            let bar_idx = bar_index_for_x_frac(rx, n, right_margin).unwrap_or(n.saturating_sub(1));
             let b = *self.bars.get(bar_idx)?;
             let cx_frac = (((bar_idx as f32) + 0.5) * step_frac).clamp(0.0, 1.0);
-            (b, cx_frac, b.time_ms)
+            (bar_idx, b, cx_frac, b.time_ms)
         } else {
+            let bar_idx = n.saturating_sub(1);
             let b = *self.bars.last()?;
             let extra = ((rx - bar_span_frac) / step_frac).ceil().max(1.0) as i64;
             let future_ms = b
                 .time_ms
                 .saturating_add(extra.saturating_mul(i64::from(self.timeframe.seconds) * 1_000));
-            (b, rx, future_ms)
+            (bar_idx, b, rx, future_ms)
         };
 
-        let raw_price = y_frac_to_price(ry, min_p, max_p, invert);
+        let raw_price = unproject_y_frac_to_price(ry, min_p, max_p, invert, mode);
         let span = (max_p - min_p).max(1e-9);
 
         let (final_x_frac, final_y_frac, final_price) = match self.snap_mode {
@@ -322,7 +651,8 @@ impl CanvasPaintData {
                 let use_snap = self.snap_mode == SnapMode::Strong
                     || ((nearest - raw_price).abs() / span) <= 0.06;
                 if use_snap && rx <= bar_span_frac {
-                    let sy = price_to_y_frac(nearest, min_p, max_p, invert).clamp(0.0, 1.0);
+                    let sy = project_price_to_y_frac(nearest, min_p, max_p, invert, mode)
+                        .clamp(0.0, 1.0);
                     (snapped_x_frac, sy, nearest)
                 } else {
                     (snapped_x_frac, ry, raw_price)
@@ -335,14 +665,20 @@ impl CanvasPaintData {
             y_frac: final_y_frac,
             price: final_price,
             time_ms,
-            price_label: format_price(final_price),
+            price_label: format_scale_price(final_price, base_price, mode),
             time_label: format_crosshair_timestamp(time_ms),
+            bar_index,
             bar,
         })
     }
 
     pub fn compute_axis_summary(&self) -> AxisSummary {
-        let Some((min_p, max_p)) = self.price_range() else {
+        self.compute_axis_summary_with_scale(PriceScaleMode::Linear)
+    }
+
+    /// Computes axis ticks, real UTC countdown, and crosshair readout under the specified [`PriceScaleMode`].
+    pub fn compute_axis_summary_with_scale(&self, mode: PriceScaleMode) -> AxisSummary {
+        let Some((raw_min_p, raw_max_p)) = self.price_range() else {
             return AxisSummary {
                 min_p: 0.0,
                 max_p: 1.0,
@@ -351,57 +687,40 @@ impl CanvasPaintData {
                 last_price: 0.0,
                 last_bullish: true,
                 last_price_y_frac: 0.5,
-                countdown: "00:00".to_owned(),
+                countdown: live_bar_countdown(self.timeframe),
                 crosshair: None,
             };
         };
+        let (min_p, max_p) = if mode == PriceScaleMode::Logarithmic {
+            let lo = raw_min_p.max(1e-6);
+            let hi = raw_max_p.max(lo * 1.0001);
+            (lo, hi)
+        } else {
+            (raw_min_p, raw_max_p)
+        };
         let invert = self.chart_settings.invert_scale;
         let right_margin = self.right_margin_frac();
+        let base_price = price_scale_base(&self.bars);
 
-        // 1. TradingView PriceTickSpanCalculator: round human price levels (top-to-bottom order)
-        let tick_span = nice_price_tick_span(max_p, min_p, 7);
-        let first_k = (min_p / tick_span).ceil() as i64;
-        let last_k = (max_p / tick_span).floor() as i64;
-        let mut price_ticks = Vec::new();
-        let tick_keys: Vec<i64> = if invert {
-            (first_k..=last_k).collect()
-        } else {
-            (first_k..=last_k).rev().collect()
-        };
-        for (idx, k) in tick_keys.into_iter().enumerate() {
-            let val = (k as f64) * tick_span;
-            if val < min_p || val > max_p {
-                continue;
-            }
-            let y_frac = price_to_y_frac(val, min_p, max_p, invert)
-                .clamp(PLOT_TOP_FRAC, PLOT_TOP_FRAC + PLOT_PRICE_FRAC);
-            price_ticks.push(PriceTick {
-                label: format_price(val),
-                y_frac,
-                major: idx.is_multiple_of(2),
-            });
-            if price_ticks.len() >= 12 {
-                break;
-            }
-        }
+        // 1. Scale-aware round human price levels (top-to-bottom order)
+        let price_ticks = build_price_ticks(min_p, max_p, base_price, invert, mode);
 
         // 2. TradingView Weighted TimeTickMarks using effective right_margin_frac
         let time_ticks = compute_weighted_time_ticks_with_margin(&self.bars, right_margin);
 
-        // 3. Last price + countdown pill coordinates
+        // 3. Last price + real UTC wall-clock bar-close countdown
         let last = self.bars.last().copied();
         let last_price = last.map_or(0.0, |b| b.close);
         let last_bullish = last.is_none_or(Bar::is_bullish);
-        let last_price_y_frac = price_to_y_frac(last_price, min_p, max_p, invert)
+        let last_price_y_frac = project_price_to_y_frac(last_price, min_p, max_p, invert, mode)
             .clamp(PLOT_TOP_FRAC, PLOT_TOP_FRAC + PLOT_PRICE_FRAC);
 
-        let rem_secs = (self.timeframe.seconds / 3).max(15);
-        let countdown = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
+        let countdown = live_bar_countdown(self.timeframe);
 
         // 4. Exact zero-offset interactive crosshair readout
-        let crosshair = self
-            .crosshair_norm
-            .and_then(|(raw_x, raw_y)| self.compute_crosshair_at(raw_x, raw_y, min_p, max_p));
+        let crosshair = self.crosshair_norm.and_then(|(raw_x, raw_y)| {
+            self.compute_crosshair_at(raw_x, raw_y, min_p, max_p, mode)
+        });
 
         AxisSummary {
             min_p,
@@ -417,11 +736,126 @@ impl CanvasPaintData {
     }
 
     /// Converts an exact canvas-normalized cursor `(raw_x, raw_y)` into `(price, time_ms)`.
+    #[allow(dead_code)]
     pub fn price_and_time_at(&self, raw_x: f32, raw_y: f32) -> Option<(f64, i64)> {
-        let (min_p, max_p) = self.price_range()?;
-        self.compute_crosshair_at(raw_x, raw_y, min_p, max_p)
+        self.price_and_time_at_with_scale(raw_x, raw_y, PriceScaleMode::Linear)
+    }
+
+    /// Converts canvas-normalized cursor `(raw_x, raw_y)` into `(price, time_ms)` under `mode`.
+    pub fn price_and_time_at_with_scale(
+        &self,
+        raw_x: f32,
+        raw_y: f32,
+        mode: PriceScaleMode,
+    ) -> Option<(f64, i64)> {
+        let (raw_min_p, raw_max_p) = self.price_range()?;
+        let (min_p, max_p) = if mode == PriceScaleMode::Logarithmic {
+            let lo = raw_min_p.max(1e-6);
+            (lo, raw_max_p.max(lo * 1.0001))
+        } else {
+            (raw_min_p, raw_max_p)
+        };
+        self.compute_crosshair_at(raw_x, raw_y, min_p, max_p, mode)
             .map(|ch| (ch.price, ch.time_ms))
     }
+}
+
+fn build_price_ticks(
+    min_p: f64,
+    max_p: f64,
+    base_price: f64,
+    invert: bool,
+    mode: PriceScaleMode,
+) -> Vec<PriceTick> {
+    let mut price_ticks = Vec::new();
+    match mode {
+        PriceScaleMode::Percent | PriceScaleMode::IndexedTo100 => {
+            let min_s = price_to_scale_value(min_p, base_price, mode);
+            let max_s = price_to_scale_value(max_p, base_price, mode);
+            let tick_span = nice_price_tick_span(max_s, min_s, 7);
+            let first_k = (min_s / tick_span).ceil() as i64;
+            let last_k = (max_s / tick_span).floor() as i64;
+            let tick_keys: Vec<i64> = if invert {
+                (first_k..=last_k).collect()
+            } else {
+                (first_k..=last_k).rev().collect()
+            };
+            for (idx, k) in tick_keys.into_iter().enumerate() {
+                let s_val = (k as f64) * tick_span;
+                let price = scale_value_to_price(s_val, base_price, mode);
+                if price < min_p - 1e-9 || price > max_p + 1e-9 {
+                    continue;
+                }
+                let y_frac = project_price_to_y_frac(price, min_p, max_p, invert, mode)
+                    .clamp(PLOT_TOP_FRAC, PLOT_TOP_FRAC + PLOT_PRICE_FRAC);
+                price_ticks.push(PriceTick {
+                    label: format_scale_price(price, base_price, mode),
+                    y_frac,
+                    major: idx.is_multiple_of(2),
+                });
+                if price_ticks.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        PriceScaleMode::Logarithmic if max_p / min_p.max(1e-9) >= 2.2 => {
+            // Multi-decade / wide log range: 1, 2, 5 × 10^k milestones
+            let min_exp = min_p.max(1e-9).log10().floor() as i32;
+            let max_exp = max_p.max(1e-9).log10().ceil() as i32;
+            let mut vals = Vec::new();
+            for exp in min_exp..=max_exp {
+                let decade = 10.0_f64.powi(exp);
+                for mult in [1.0, 2.0, 5.0] {
+                    let v = mult * decade;
+                    if v >= min_p && v <= max_p {
+                        vals.push(v);
+                    }
+                }
+            }
+            if !invert {
+                vals.reverse();
+            }
+            for (idx, val) in vals.into_iter().enumerate() {
+                let y_frac = project_price_to_y_frac(val, min_p, max_p, invert, mode)
+                    .clamp(PLOT_TOP_FRAC, PLOT_TOP_FRAC + PLOT_PRICE_FRAC);
+                price_ticks.push(PriceTick {
+                    label: format_price(val),
+                    y_frac,
+                    major: idx.is_multiple_of(2),
+                });
+                if price_ticks.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        PriceScaleMode::Linear | PriceScaleMode::Logarithmic => {
+            let tick_span = nice_price_tick_span(max_p, min_p, 7);
+            let first_k = (min_p / tick_span).ceil() as i64;
+            let last_k = (max_p / tick_span).floor() as i64;
+            let tick_keys: Vec<i64> = if invert {
+                (first_k..=last_k).collect()
+            } else {
+                (first_k..=last_k).rev().collect()
+            };
+            for (idx, k) in tick_keys.into_iter().enumerate() {
+                let val = (k as f64) * tick_span;
+                if val < min_p || val > max_p {
+                    continue;
+                }
+                let y_frac = project_price_to_y_frac(val, min_p, max_p, invert, mode)
+                    .clamp(PLOT_TOP_FRAC, PLOT_TOP_FRAC + PLOT_PRICE_FRAC);
+                price_ticks.push(PriceTick {
+                    label: format_price(val),
+                    y_frac,
+                    major: idx.is_multiple_of(2),
+                });
+                if price_ticks.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+    price_ticks
 }
 
 /// Priority-weighted time-scale tick builder modeled after `tradingview/lightweight-charts` `TickMarks`.
@@ -515,11 +949,17 @@ struct ChartProj {
     min_p: f64,
     max_p: f64,
     invert_scale: bool,
+    scale_mode: PriceScaleMode,
     tf_ms: i64,
 }
 
 impl ChartProj {
-    fn for_bounds(bounds: Bounds<Pixels>, data: &CanvasPaintData, axis: &AxisSummary) -> Self {
+    fn for_bounds_with_scale(
+        bounds: Bounds<Pixels>,
+        data: &CanvasPaintData,
+        axis: &AxisSummary,
+        scale_mode: PriceScaleMode,
+    ) -> Self {
         let bx = f32::from(bounds.origin.x);
         let by = f32::from(bounds.origin.y);
         let bw = f32::from(bounds.size.width).max(32.0);
@@ -537,11 +977,20 @@ impl ChartProj {
             min_p: axis.min_p,
             max_p: axis.max_p,
             invert_scale: data.chart_settings.invert_scale,
+            scale_mode,
             tf_ms: (i64::from(data.timeframe.seconds) * 1_000).max(1),
         }
     }
 
     fn normalized(data: &CanvasPaintData, axis: &AxisSummary) -> Self {
+        Self::normalized_with_scale(data, axis, PriceScaleMode::Linear)
+    }
+
+    fn normalized_with_scale(
+        data: &CanvasPaintData,
+        axis: &AxisSummary,
+        scale_mode: PriceScaleMode,
+    ) -> Self {
         let bar_span_frac = 1.0 - data.right_margin_frac();
         let step_x = bar_span_frac / (data.bars.len().max(1) as f32);
         Self {
@@ -555,6 +1004,7 @@ impl ChartProj {
             min_p: axis.min_p,
             max_p: axis.max_p,
             invert_scale: data.chart_settings.invert_scale,
+            scale_mode,
             tf_ms: (i64::from(data.timeframe.seconds) * 1_000).max(1),
         }
     }
@@ -564,8 +1014,20 @@ impl ChartProj {
     }
 
     fn price_to_y(&self, price: f64) -> f32 {
-        let span = (self.max_p - self.min_p).max(1e-9);
-        let norm = (price - self.min_p) / span;
+        let norm = match self.scale_mode {
+            PriceScaleMode::Logarithmic => {
+                let eps = 1e-9_f64;
+                let lo = self.min_p.max(eps);
+                let hi = self.max_p.max(lo * (1.0 + 1e-9));
+                let p = price.max(eps);
+                let span = (hi.ln() - lo.ln()).max(1e-12);
+                (p.ln() - lo.ln()) / span
+            }
+            PriceScaleMode::Linear | PriceScaleMode::Percent | PriceScaleMode::IndexedTo100 => {
+                let span = (self.max_p - self.min_p).max(1e-9);
+                (price - self.min_p) / span
+            }
+        };
         let from_top = if self.invert_scale { norm } else { 1.0 - norm };
         self.by + self.pad_t + (from_top as f32) * self.price_h
     }
@@ -719,31 +1181,33 @@ fn position_zone_bounds(
     bars: &[Bar],
     points: &[ChartPoint],
     is_long: bool,
-) -> Option<(f32, f32, f32, f32, f32)> {
+) -> Option<(f32, f32, f32, f32, f32, f64)> {
     let p0 = *points.first()?;
     let a = proj.project_point(bars, p0);
     let b_opt = points.get(1).map(|&p| (p, proj.project_point(bars, p)));
-    let target_diff = match b_opt {
-        Some((p1, _)) if (p1.price - p0.price).abs() > 1e-9 => (p1.price - p0.price).abs(),
-        _ => (p0.price.abs() * 0.02).max((proj.max_p - proj.min_p) * 0.08),
-    };
-    let (tp_price, sl_price) = if is_long {
-        (p0.price + target_diff, p0.price - target_diff * 0.5)
+    let kind = if is_long {
+        DrawingKind::LongPosition
     } else {
-        (p0.price - target_diff, p0.price + target_diff * 0.5)
+        DrawingKind::ShortPosition
     };
-    let y_entry = proj.price_to_y(p0.price);
-    let y_tp = proj.price_to_y(tp_price);
-    let y_sl = proj.price_to_y(sl_price);
+    let lvls = position_levels(kind, points, (proj.max_p - proj.min_p).abs())?;
+    let y_entry = proj.price_to_y(lvls.entry_price);
+    let y_tp = proj.price_to_y(lvls.tp_price);
+    let y_sl = proj.price_to_y(lvls.sl_price);
     let min_w = (proj.step_x * 6.0).max(proj.bw * 0.06);
-    let (x0, mut x1) = match b_opt {
+    let (mut x0, mut x1) = match b_opt {
         Some((_, b)) => (a.0.min(b.0), a.0.max(b.0)),
         None => (a.0, a.0 + min_w),
     };
+    if let Some(&p2) = points.get(2) {
+        let c = proj.project_point(bars, p2);
+        x0 = x0.min(c.0);
+        x1 = x1.max(c.0);
+    }
     if x1 - x0 < min_w {
         x1 = x0 + min_w;
     }
-    Some((x0, x1, y_entry, y_tp, y_sl))
+    Some((x0, x1, y_entry, y_tp, y_sl, lvls.risk_reward))
 }
 
 fn anchored_vwap_points(proj: &ChartProj, bars: &[Bar], anchor_time_ms: i64) -> Vec<(f32, f32)> {
@@ -949,7 +1413,7 @@ fn hit_test_single_drawing(
         }
         DrawingKind::LongPosition | DrawingKind::ShortPosition => {
             let is_long = d.kind == DrawingKind::LongPosition;
-            let Some((x0, x1, y_entry, y_tp, y_sl)) =
+            let Some((x0, x1, y_entry, y_tp, y_sl, _rr)) =
                 position_zone_bounds(proj, bars, &d.points, is_long)
             else {
                 return false;
@@ -982,14 +1446,37 @@ fn hit_test_single_drawing(
     }
 }
 
-/// Hit-tests drawings at normalized canvas coordinates `(rx, ry)` for Eraser click/drag deletion.
+fn drawing_control_anchor_indices(d: &CanvasDrawing) -> Vec<usize> {
+    let len = d.points.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if d.kind == DrawingKind::Brush && len > 3 {
+        vec![0, len / 2, len.saturating_sub(1)]
+    } else {
+        (0..len).collect()
+    }
+}
+
+/// Hit-tests drawings at normalized canvas coordinates `(rx, ry)` for selection or Eraser deletion.
 #[allow(dead_code)]
 pub fn hit_test_drawing(data: &CanvasPaintData, rx: f32, ry: f32) -> Option<String> {
+    hit_test_drawing_with_scale(data, rx, ry, PriceScaleMode::Linear)
+}
+
+/// Scale-aware variant of [`hit_test_drawing`].
+#[allow(dead_code)]
+pub fn hit_test_drawing_with_scale(
+    data: &CanvasPaintData,
+    rx: f32,
+    ry: f32,
+    mode: PriceScaleMode,
+) -> Option<String> {
     if data.bars.is_empty() || data.drawings.is_empty() {
         return None;
     }
-    let axis = data.compute_axis_summary();
-    let proj = ChartProj::normalized(data, &axis);
+    let axis = data.compute_axis_summary_with_scale(mode);
+    let proj = ChartProj::normalized_with_scale(data, &axis, mode);
     for d in data.drawings.iter().rev() {
         if d.locked {
             continue;
@@ -999,6 +1486,249 @@ pub fn hit_test_drawing(data: &CanvasPaintData, rx: f32, ry: f32) -> Option<Stri
         }
     }
     None
+}
+
+/// Hit-tests editable anchor handles across unlocked drawings in normalized canvas space `(rx, ry)`.
+#[allow(dead_code)]
+pub fn hit_test_anchor(data: &CanvasPaintData, rx: f32, ry: f32) -> Option<CanvasAnchorHit> {
+    hit_test_anchor_for_selection(data, None, rx, ry, PriceScaleMode::Linear)
+}
+
+/// Scale-aware anchor hit-tester that prioritizes `selected_drawing_id`'s handles first when set.
+#[allow(dead_code)]
+pub fn hit_test_anchor_for_selection(
+    data: &CanvasPaintData,
+    selected_drawing_id: Option<&str>,
+    rx: f32,
+    ry: f32,
+    mode: PriceScaleMode,
+) -> Option<CanvasAnchorHit> {
+    if data.bars.is_empty() || data.drawings.is_empty() {
+        return None;
+    }
+    let axis = data.compute_axis_summary_with_scale(mode);
+    let proj = ChartProj::normalized_with_scale(data, &axis, mode);
+    let tol = 0.024_f32;
+
+    let check_drawing = |d: &CanvasDrawing| -> Option<(f32, CanvasAnchorHit)> {
+        if d.locked {
+            return None;
+        }
+        let mut best: Option<(f32, CanvasAnchorHit)> = None;
+        for anchor_idx in drawing_control_anchor_indices(d) {
+            let Some(&pt) = d.points.get(anchor_idx) else {
+                continue;
+            };
+            let (ax, ay) = proj.project_point(&data.bars, pt);
+            let dist = (rx - ax).hypot(ry - ay);
+            if dist <= tol && best.as_ref().is_none_or(|(bd, _)| dist < *bd) {
+                best = Some((
+                    dist,
+                    CanvasAnchorHit {
+                        drawing_id: d.id.clone(),
+                        anchor_index: anchor_idx,
+                        x_frac: ax,
+                        y_frac: ay,
+                    },
+                ));
+            }
+        }
+        best
+    };
+
+    if let Some(sel_id) = selected_drawing_id
+        && let Some(sel) = data.drawings.iter().find(|d| d.id == sel_id)
+        && let Some((_, hit)) = check_drawing(sel)
+    {
+        return Some(hit);
+    }
+
+    let mut best: Option<(f32, CanvasAnchorHit)> = None;
+    for d in data.drawings.iter().rev() {
+        if let Some((dist, hit)) = check_drawing(d)
+            && best.as_ref().is_none_or(|(bd, _)| dist < *bd)
+        {
+            best = Some((dist, hit));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// Translates every anchor point of a `CanvasDrawing` by `(delta_time_ms, delta_price)` unless locked.
+#[allow(dead_code)]
+pub fn move_canvas_drawing_by_delta(
+    drawing: &mut CanvasDrawing,
+    delta_time_ms: i64,
+    delta_price: f64,
+) -> bool {
+    if drawing.locked || !delta_price.is_finite() {
+        return false;
+    }
+    for pt in &mut drawing.points {
+        pt.time_ms = pt.time_ms.saturating_add(delta_time_ms);
+        let next_p = pt.price + delta_price;
+        if next_p.is_finite() {
+            pt.price = if pt.price > 0.0 {
+                next_p.max(1e-9)
+            } else {
+                next_p
+            };
+        }
+    }
+    true
+}
+
+/// Moves a single anchor handle of a `CanvasDrawing` unless locked or out of range.
+#[allow(dead_code)]
+pub fn resize_canvas_drawing_anchor(
+    drawing: &mut CanvasDrawing,
+    anchor_idx: usize,
+    new_point: ChartPoint,
+) -> bool {
+    if drawing.locked || !new_point.price.is_finite() {
+        return false;
+    }
+    let Some(slot) = drawing.points.get_mut(anchor_idx) else {
+        return false;
+    };
+    *slot = new_point;
+    true
+}
+
+fn fib_level_label(ratio_lbl: &str, price: f64) -> String {
+    format!("{ratio_lbl} ({})", format_price(price))
+}
+
+fn format_date_price_range_label(p0: ChartPoint, p1: ChartPoint, tf_ms: i64) -> (String, bool) {
+    let delta = p1.price - p0.price;
+    let is_up = delta >= 0.0;
+    let pct = if p0.price.abs() > 1e-12 {
+        (delta / p0.price) * 100.0
+    } else {
+        0.0
+    };
+    let sign = if is_up { "+" } else { "-" };
+    let delta_str = format!("{sign}{}", format_price(delta.abs()));
+    let pct_str = format!("{pct:+.2}%");
+    let dt_ms = p1.time_ms.abs_diff(p0.time_ms).min(i64::MAX as u64) as i64;
+    let bars_delta = ((dt_ms as f64) / (tf_ms.max(1) as f64)).round() as i64;
+    let bars_str = if bars_delta == 1 {
+        "1 bar".to_owned()
+    } else {
+        format!("{bars_delta} bars")
+    };
+    let dur_str = format_duration_ms(dt_ms);
+    (
+        format!("{delta_str} ({pct_str}) · {bars_str} · {dur_str}"),
+        is_up,
+    )
+}
+
+fn annotation_label_text(drawing: &CanvasDrawing, anchor: ChartPoint) -> String {
+    let custom = drawing
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match drawing.kind {
+        DrawingKind::TextNote => custom.unwrap_or("Text").to_owned(),
+        DrawingKind::Callout => custom.unwrap_or("Callout").to_owned(),
+        DrawingKind::PriceLabel => {
+            let px_str = format_price(anchor.price);
+            match custom {
+                Some(lbl) if lbl.contains(&px_str) => lbl.to_owned(),
+                Some(lbl) => format!("{lbl} {px_str}"),
+                None => px_str,
+            }
+        }
+        DrawingKind::Flag => custom.unwrap_or("Flag").to_owned(),
+        _ => custom.unwrap_or("").to_owned(),
+    }
+}
+
+/// Computes pure-data on-canvas text/ratio/measurement labels for all drawings in `data`.
+#[allow(dead_code)]
+pub fn compute_drawing_labels(data: &CanvasPaintData) -> Vec<DrawingLabelSpec> {
+    compute_drawing_labels_with_scale(data, PriceScaleMode::Linear)
+}
+
+/// Scale-aware variant of [`compute_drawing_labels`].
+#[allow(dead_code)]
+pub fn compute_drawing_labels_with_scale(
+    data: &CanvasPaintData,
+    mode: PriceScaleMode,
+) -> Vec<DrawingLabelSpec> {
+    if data.bars.is_empty() || data.drawings.is_empty() {
+        return Vec::new();
+    }
+    let axis = data.compute_axis_summary_with_scale(mode);
+    let proj = ChartProj::normalized_with_scale(data, &axis, mode);
+    let mut out = Vec::new();
+    for d in &data.drawings {
+        let Some(&p0) = d.points.first() else {
+            continue;
+        };
+        let a = proj.project_point(&data.bars, p0);
+        let b_opt = d.points.get(1).map(|&p| (p, proj.project_point(&data.bars, p)));
+        match d.kind {
+            DrawingKind::TextNote | DrawingKind::PriceLabel | DrawingKind::Flag => {
+                out.push(DrawingLabelSpec {
+                    drawing_id: d.id.clone(),
+                    text: annotation_label_text(d, p0),
+                    x_frac: a.0.clamp(0.0, 1.0),
+                    y_frac: a.1.clamp(0.0, 1.0),
+                    color_hex: d.color_hex,
+                });
+            }
+            DrawingKind::Callout => {
+                let b_pos = b_opt.map_or((a.0 + 0.05, a.1 - 0.05), |(_, b)| b);
+                out.push(DrawingLabelSpec {
+                    drawing_id: d.id.clone(),
+                    text: annotation_label_text(d, p0),
+                    x_frac: b_pos.0.clamp(0.0, 1.0),
+                    y_frac: b_pos.1.clamp(0.0, 1.0),
+                    color_hex: d.color_hex,
+                });
+            }
+            DrawingKind::FibRetracement | DrawingKind::FibExtension => {
+                let Some((p1, b)) = b_opt else {
+                    continue;
+                };
+                let x0 = a.0.min(b.0).clamp(0.0, 1.0);
+                let levels = if d.kind == DrawingKind::FibExtension {
+                    FIB_EXTENSION_LEVELS
+                } else {
+                    FIB_RETRACEMENT_LEVELS
+                };
+                for &(lvl, ratio_lbl, hex) in levels {
+                    let price = p0.price + (p1.price - p0.price) * lvl;
+                    let y = proj.price_to_y(price);
+                    out.push(DrawingLabelSpec {
+                        drawing_id: d.id.clone(),
+                        text: fib_level_label(ratio_lbl, price),
+                        x_frac: x0,
+                        y_frac: y.clamp(0.0, 1.0),
+                        color_hex: hex,
+                    });
+                }
+            }
+            DrawingKind::DatePriceRange => {
+                let Some((p1, b)) = b_opt else {
+                    continue;
+                };
+                let (text, _) = format_date_price_range_label(p0, p1, proj.tf_ms);
+                out.push(DrawingLabelSpec {
+                    drawing_id: d.id.clone(),
+                    text,
+                    x_frac: ((a.0 + b.0) * 0.5).clamp(0.0, 1.0),
+                    y_frac: a.1.min(b.1).clamp(0.0, 1.0),
+                    color_hex: d.color_hex,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Computes Vela Measure Ruler readout badge text & normalized canvas position.
@@ -1185,6 +1915,7 @@ pub struct OscillatorLine {
 
 /// Snapshot data for the generalized multi-oscillator subpane (RSI, MACD, Stoch RSI, ATR, ADX, CVD, OBV, MFI, Pine plots).
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct RsiPaintData {
     pub title: String,
     pub lines: Vec<OscillatorLine>,
@@ -1285,6 +2016,173 @@ fn paint_stroke_segment(
     }
 }
 
+fn paint_styled_segment(
+    a: (f32, f32),
+    b: (f32, f32),
+    width: f32,
+    line_style: LineStyle,
+    col: gpui::Rgba,
+    window: &mut Window,
+) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len < 0.25 {
+        return;
+    }
+    match line_style {
+        LineStyle::Solid => paint_stroke_segment(a, b, width, col, window),
+        LineStyle::Dashed | LineStyle::Dotted => {
+            let (dash, gap) = match line_style {
+                LineStyle::Dashed => (7.0_f32, 4.0_f32),
+                LineStyle::Dotted => (width.max(1.8), 3.5_f32),
+                LineStyle::Solid => (len, 0.0),
+            };
+            let stride = (dash + gap).max(2.0);
+            let ux = dx / len;
+            let uy = dy / len;
+            let mut pb = PathBuilder::stroke(px(width));
+            let mut d = 0.0_f32;
+            let mut has_seg = false;
+            while d < len {
+                let d_end = (d + dash).min(len);
+                pb.move_to(point(px(a.0 + ux * d), px(a.1 + uy * d)));
+                pb.line_to(point(px(a.0 + ux * d_end), px(a.1 + uy * d_end)));
+                has_seg = true;
+                d += stride;
+            }
+            if has_seg && let Ok(path) = pb.build() {
+                window.paint_path(path, col);
+            }
+        }
+    }
+}
+
+fn paint_styled_polyline(
+    pts: &[(f32, f32)],
+    width: f32,
+    line_style: LineStyle,
+    col: gpui::Rgba,
+    window: &mut Window,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    if line_style == LineStyle::Solid {
+        let mut pb = PathBuilder::stroke(px(width));
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            if i == 0 {
+                pb.move_to(point(px(x), px(y)));
+            } else {
+                pb.line_to(point(px(x), px(y)));
+            }
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, col);
+        }
+    } else {
+        for w in pts.windows(2) {
+            if let (Some(&u), Some(&v)) = (w.first(), w.get(1)) {
+                paint_styled_segment(u, v, width, line_style, col, window);
+            }
+        }
+    }
+}
+
+fn paint_styled_h_line(
+    x0: f32,
+    x1: f32,
+    y: f32,
+    width: f32,
+    line_style: LineStyle,
+    col: gpui::Rgba,
+    window: &mut Window,
+) {
+    let start = x0.min(x1);
+    let end = x0.max(x1);
+    let thick = width.max(1.0);
+    match line_style {
+        LineStyle::Solid => paint_quad(start, y, (end - start).max(0.0), thick, col, window),
+        LineStyle::Dashed => {
+            let mut x = start;
+            while x < end {
+                let seg = 7.0_f32.min(end - x);
+                paint_quad(x, y, seg, thick, col, window);
+                x += 11.0;
+            }
+        }
+        LineStyle::Dotted => {
+            let dot = thick.max(1.8);
+            let stride = dot + 3.5;
+            let mut x = start;
+            while x < end {
+                let seg = dot.min(end - x);
+                paint_quad(x, y, seg, thick, col, window);
+                x += stride;
+            }
+        }
+    }
+}
+
+fn paint_styled_v_line(
+    x: f32,
+    y0: f32,
+    y1: f32,
+    width: f32,
+    line_style: LineStyle,
+    col: gpui::Rgba,
+    window: &mut Window,
+) {
+    let start = y0.min(y1);
+    let end = y0.max(y1);
+    let thick = width.max(1.0);
+    match line_style {
+        LineStyle::Solid => paint_quad(x, start, thick, (end - start).max(0.0), col, window),
+        LineStyle::Dashed => {
+            let mut y = start;
+            while y < end {
+                let seg = 7.0_f32.min(end - y);
+                paint_quad(x, y, thick, seg, col, window);
+                y += 11.0;
+            }
+        }
+        LineStyle::Dotted => {
+            let dot = thick.max(1.8);
+            let stride = dot + 3.5;
+            let mut y = start;
+            while y < end {
+                let seg = dot.min(end - y);
+                paint_quad(x, y, thick, seg, col, window);
+                y += stride;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_styled_rect_border(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thick: f32,
+    line_style: LineStyle,
+    col: gpui::Rgba,
+    window: &mut Window,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if line_style == LineStyle::Solid {
+        paint_rect_border(x, y, w, h, thick, col, window);
+    } else {
+        paint_styled_h_line(x, x + w, y, thick, line_style, col, window);
+        paint_styled_h_line(x, x + w, y + (h - thick).max(0.0), thick, line_style, col, window);
+        paint_styled_v_line(x, y, y + h, thick, line_style, col, window);
+        paint_styled_v_line(x + (w - thick).max(0.0), y, y + h, thick, line_style, col, window);
+    }
+}
+
 fn paint_anchor(proj: &ChartProj, pt: (f32, f32), col: gpui::Rgba, window: &mut Window) {
     if pt.0 >= proj.bx - 4.0
         && pt.0 <= proj.right() + 4.0
@@ -1293,6 +2191,141 @@ fn paint_anchor(proj: &ChartProj, pt: (f32, f32), col: gpui::Rgba, window: &mut 
     {
         paint_quad((pt.0 - 2.0).round(), (pt.1 - 2.0).round(), 4.0, 4.0, col, window);
     }
+}
+
+fn paint_selected_handle(
+    proj: &ChartProj,
+    pt: (f32, f32),
+    ring_col: gpui::Rgba,
+    fill_col: gpui::Rgba,
+    hovered: bool,
+    window: &mut Window,
+) {
+    if pt.0 < proj.bx - 8.0
+        || pt.0 > proj.right() + 8.0
+        || pt.1 < proj.by - 8.0
+        || pt.1 > proj.bottom() + 8.0
+    {
+        return;
+    }
+    let size = if hovered { 10.0_f32 } else { 8.0_f32 };
+    let half = size * 0.5;
+    let x = (pt.0 - half).round();
+    let y = (pt.1 - half).round();
+    paint_quad(x, y, size, size, fill_col, window);
+    paint_rect_border(x, y, size, size, if hovered { 2.0 } else { 1.5 }, ring_col, window);
+}
+
+fn sanitize_canvas_text(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+fn layout_canvas_text(
+    text: &str,
+    font_size: f32,
+    color: gpui::Rgba,
+    window: &mut Window,
+) -> Option<(std::sync::Arc<gpui::LineLayout>, Hsla)> {
+    let clean = sanitize_canvas_text(text);
+    if clean.is_empty() {
+        return None;
+    }
+    let hsla: Hsla = color.into();
+    let run = TextRun {
+        len: clean.len(),
+        font: font("Consolas"),
+        color: hsla,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window
+        .text_system()
+        .layout_line(SharedString::from(clean), px(font_size), &[run], None);
+    Some((layout, hsla))
+}
+
+fn paint_canvas_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    color: gpui::Rgba,
+    window: &mut Window,
+) -> f32 {
+    let Some((layout, hsla)) = layout_canvas_text(text, font_size, color, window) else {
+        return 0.0;
+    };
+    let baseline_y = y + f32::from(layout.ascent);
+    for shaped_run in &layout.runs {
+        for glyph in shaped_run.glyphs.iter() {
+            let pos = point(px(x) + glyph.position.x, px(baseline_y) + glyph.position.y);
+            if glyph.is_emoji {
+                let _ = window.paint_emoji(pos, shaped_run.font_id, glyph.id, layout.font_size);
+            } else {
+                let _ = window.paint_glyph(
+                    pos,
+                    shaped_run.font_id,
+                    glyph.id,
+                    layout.font_size,
+                    hsla,
+                );
+            }
+        }
+    }
+    f32::from(layout.width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_canvas_label_pill(
+    proj: &ChartProj,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    bg_col: gpui::Rgba,
+    border_col: gpui::Rgba,
+    text_col: gpui::Rgba,
+    window: &mut Window,
+) -> (f32, f32) {
+    let Some((layout, hsla)) = layout_canvas_text(text, font_size, text_col, window) else {
+        return (0.0, 0.0);
+    };
+    let pad_x = 5.0_f32;
+    let pad_y = 2.0_f32;
+    let text_w = f32::from(layout.width);
+    let text_h = (f32::from(layout.ascent) + f32::from(layout.descent)).max(font_size);
+    let box_w = (text_w + pad_x * 2.0).ceil();
+    let box_h = (text_h + pad_y * 2.0).ceil();
+    let clamped_x = x
+        .clamp(proj.bx + 2.0, (proj.right() - box_w - 2.0).max(proj.bx + 2.0))
+        .round();
+    let clamped_y = y
+        .clamp(proj.by + 2.0, (proj.bottom() - box_h - 2.0).max(proj.by + 2.0))
+        .round();
+
+    paint_quad(clamped_x, clamped_y, box_w, box_h, bg_col, window);
+    paint_rect_border(clamped_x, clamped_y, box_w, box_h, 1.0, border_col, window);
+
+    let baseline_y = clamped_y + pad_y + f32::from(layout.ascent);
+    let tx = clamped_x + pad_x;
+    for shaped_run in &layout.runs {
+        for glyph in shaped_run.glyphs.iter() {
+            let pos = point(px(tx) + glyph.position.x, px(baseline_y) + glyph.position.y);
+            if glyph.is_emoji {
+                let _ = window.paint_emoji(pos, shaped_run.font_id, glyph.id, layout.font_size);
+            } else {
+                let _ = window.paint_glyph(
+                    pos,
+                    shaped_run.font_id,
+                    glyph.id,
+                    layout.font_size,
+                    hsla,
+                );
+            }
+        }
+    }
+    (box_w, box_h)
 }
 
 fn paint_arrow_head(a: (f32, f32), b: (f32, f32), size: f32, col: gpui::Rgba, window: &mut Window) {
@@ -1584,6 +2617,211 @@ fn paint_columns(
     }
 }
 
+/// One price-level bucket inside an OHLCV Footprint candle profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FootprintRow {
+    pub price_low: f64,
+    pub price_high: f64,
+    pub buy_vol: f64,
+    pub sell_vol: f64,
+    pub is_poc: bool,
+    pub in_value_area: bool,
+}
+
+impl FootprintRow {
+    pub fn total_vol(&self) -> f64 {
+        self.buy_vol + self.sell_vol
+    }
+}
+
+/// Complete OHLCV price-bucket Footprint profile with true POC and 70% Value Area.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FootprintProfile {
+    pub rows: Vec<FootprintRow>,
+    pub poc_index: usize,
+    pub vah_index: usize,
+    pub val_index: usize,
+    pub total_volume: f64,
+    pub delta: f64,
+}
+
+fn compute_70_pct_value_area(weights: &[f64], poc_idx: usize) -> (usize, usize) {
+    let n = weights.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let poc = poc_idx.min(n.saturating_sub(1));
+    let total: f64 = weights.iter().copied().sum();
+    if total <= 1e-12 {
+        return (poc, poc);
+    }
+    let target = total * 0.70;
+    let mut val_idx = poc;
+    let mut vah_idx = poc;
+    let mut acc = weights.get(poc).copied().unwrap_or(0.0);
+
+    while acc + 1e-9 < target && (val_idx > 0 || vah_idx + 1 < n) {
+        let up1 = weights.get(vah_idx + 1).copied().unwrap_or(0.0);
+        let up2 = weights.get(vah_idx + 2).copied().unwrap_or(0.0);
+        let up_sum = up1 + up2;
+
+        let dn1 = val_idx
+            .checked_sub(1)
+            .and_then(|i| weights.get(i))
+            .copied()
+            .unwrap_or(0.0);
+        let dn2 = val_idx
+            .checked_sub(2)
+            .and_then(|i| weights.get(i))
+            .copied()
+            .unwrap_or(0.0);
+        let dn_sum = dn1 + dn2;
+
+        let can_up = vah_idx + 1 < n;
+        let can_dn = val_idx > 0;
+        if can_up && (!can_dn || up_sum >= dn_sum) {
+            vah_idx = vah_idx.saturating_add(1);
+            acc += weights.get(vah_idx).copied().unwrap_or(0.0);
+            if acc + 1e-9 < target && vah_idx + 1 < n {
+                vah_idx = vah_idx.saturating_add(1);
+                acc += weights.get(vah_idx).copied().unwrap_or(0.0);
+            }
+        } else if can_dn {
+            val_idx = val_idx.saturating_sub(1);
+            acc += weights.get(val_idx).copied().unwrap_or(0.0);
+            if acc + 1e-9 < target && val_idx > 0 {
+                val_idx = val_idx.saturating_sub(1);
+                acc += weights.get(val_idx).copied().unwrap_or(0.0);
+            }
+        } else {
+            break;
+        }
+    }
+    (val_idx, vah_idx)
+}
+
+/// Computes an honest pure-OHLCV Footprint volume distribution across `num_rows` price buckets
+/// using the 3-leg intrabar price path (`open -> ext1 -> ext2 -> close`), conserving `bar.volume`,
+/// plus exact Point of Control (POC) and 70% Value Area (`VAL..=VAH`).
+pub fn compute_bar_footprint(bar: &Bar, num_rows: usize) -> FootprintProfile {
+    let n = num_rows.max(1);
+    let vol = if bar.volume.is_finite() && bar.volume > 0.0 {
+        bar.volume
+    } else {
+        0.0
+    };
+    let span = (bar.high - bar.low).max(0.0);
+    let step = if span > 1e-12 {
+        span / (n as f64)
+    } else {
+        0.0
+    };
+
+    let mut rows: Vec<FootprintRow> = (0..n)
+        .map(|r| {
+            let p_lo = bar.low + (r as f64) * step;
+            let p_hi = if r + 1 == n {
+                bar.high
+            } else {
+                bar.low + ((r + 1) as f64) * step
+            };
+            FootprintRow {
+                price_low: p_lo,
+                price_high: p_hi,
+                buy_vol: 0.0,
+                sell_vol: 0.0,
+                is_poc: false,
+                in_value_area: false,
+            }
+        })
+        .collect();
+
+    // 3-leg OHLC path decomposition (bullish: O->L->H->C; bearish: O->H->L->C)
+    let legs: [(f64, f64); 3] = if bar.close >= bar.open {
+        [(bar.open, bar.low), (bar.low, bar.high), (bar.high, bar.close)]
+    } else {
+        [(bar.open, bar.high), (bar.high, bar.low), (bar.low, bar.close)]
+    };
+    let total_path: f64 = legs.iter().map(|(a, b)| (b - a).abs()).sum();
+
+    if span <= 1e-12 || total_path <= 1e-12 {
+        if let Some(first) = rows.first_mut() {
+            first.buy_vol = vol * 0.5;
+            first.sell_vol = vol * 0.5;
+        }
+    } else {
+        for (start, end) in legs {
+            let leg_len = (end - start).abs();
+            if leg_len <= 1e-12 {
+                continue;
+            }
+            let leg_vol = vol * (leg_len / total_path);
+            let is_buy = end > start;
+            let seg_lo = start.min(end);
+            let seg_hi = start.max(end);
+            for row in &mut rows {
+                let ov_lo = seg_lo.max(row.price_low);
+                let ov_hi = seg_hi.min(row.price_high);
+                let overlap = (ov_hi - ov_lo).max(0.0);
+                if overlap > 0.0 {
+                    let contrib = leg_vol * (overlap / leg_len);
+                    if is_buy {
+                        row.buy_vol += contrib;
+                    } else {
+                        row.sell_vol += contrib;
+                    }
+                }
+            }
+        }
+    }
+
+    let totals: Vec<f64> = rows.iter().map(FootprintRow::total_vol).collect();
+    let mid_price = (bar.open + bar.close) * 0.5;
+    let mut poc_index = 0_usize;
+    let mut best_vol = -1.0_f64;
+    let mut best_mid_dist = f64::INFINITY;
+    for (idx, row) in rows.iter().enumerate() {
+        let tv = row.total_vol();
+        let center = (row.price_low + row.price_high) * 0.5;
+        let dist = (center - mid_price).abs();
+        if tv > best_vol + 1e-12 || ((tv - best_vol).abs() <= 1e-12 && dist < best_mid_dist) {
+            best_vol = tv;
+            best_mid_dist = dist;
+            poc_index = idx;
+        }
+    }
+
+    let (val_index, vah_index) = compute_70_pct_value_area(&totals, poc_index);
+    let mut delta = 0.0_f64;
+    for (idx, row) in rows.iter_mut().enumerate() {
+        row.is_poc = idx == poc_index;
+        row.in_value_area = idx >= val_index && idx <= vah_index;
+        delta += row.buy_vol - row.sell_vol;
+    }
+
+    FootprintProfile {
+        rows,
+        poc_index,
+        vah_index,
+        val_index,
+        total_volume: vol,
+        delta,
+    }
+}
+
+fn format_compact_vol(v: f64) -> String {
+    let abs = v.abs();
+    if abs >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{:.1}K", v / 1_000.0)
+    } else if abs >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
 fn paint_footprint(
     proj: &ChartProj,
     bars: &[Bar],
@@ -1593,6 +2831,13 @@ fn paint_footprint(
     window: &mut Window,
 ) {
     let max_micro_w = (proj.step_x * 0.44).max(2.0);
+    let poc_ring = to_gpui_rgba(Rgba8::rgba(
+        pal.flare_warm.r,
+        pal.flare_warm.g,
+        pal.flare_warm.b,
+        235,
+    ));
+
     for (i, bar) in bars.iter().enumerate() {
         let cx = proj.bar_center_x(i).round();
         let y_hi = proj.price_to_y_plot(bar.high).round();
@@ -1610,44 +2855,86 @@ fn paint_footprint(
         let spine_col = to_gpui_rgba(Rgba8::rgba(col.r, col.g, col.b, 165));
         paint_quad(cx, range_top, 1.0, range_h, spine_col, window);
 
-        let rows = ((range_h / 4.0).floor().clamp(3.0, 9.0)) as usize;
-        let row_h = (range_h / (rows as f32)).max(1.0);
-        let vol_scale = ((bar.volume / max_vol).clamp(0.15, 1.0)).sqrt();
-        let price_range = (bar.high - bar.low).max(1e-9);
-        let close_bias = ((bar.close - bar.open) / price_range).clamp(-1.0, 1.0);
+        let num_rows = ((range_h / 5.0).floor().clamp(4.0, 12.0)) as usize;
+        let profile = compute_bar_footprint(bar, num_rows);
+        let max_side_vol = profile
+            .rows
+            .iter()
+            .map(|r| r.buy_vol.max(r.sell_vol))
+            .fold(1e-9_f64, f64::max);
+        let bar_vol_scale = ((bar.volume / max_vol.max(1e-9)).clamp(0.20, 1.0)).sqrt();
 
-        for r in 0..rows {
-            let frac = (r as f64 + 0.5) / (rows as f64);
-            let wave = (((i.wrapping_mul(19).wrapping_add(r.wrapping_mul(37))) % 100) as f64) / 100.0;
-            let buy_strength =
-                ((0.35 + 0.45 * (1.0 - frac) + 0.25 * close_bias.max(0.0) + 0.25 * wave) * vol_scale)
-                    .clamp(0.12, 1.0);
-            let sell_strength =
-                ((0.35 + 0.45 * frac + 0.25 * (-close_bias).max(0.0) + 0.25 * (1.0 - wave)) * vol_scale)
-                    .clamp(0.12, 1.0);
-            let ry = (range_top + (r as f32) * row_h).round();
-            let bar_h = (row_h - 1.0).clamp(1.0, 3.0);
-            let buy_w = ((buy_strength as f32) * max_micro_w).round().max(1.0);
-            let sell_w = ((sell_strength as f32) * max_micro_w).round().max(1.0);
+        for row in &profile.rows {
+            let y0 = proj.price_to_y_plot(row.price_high).round();
+            let y1 = proj.price_to_y_plot(row.price_low).round();
+            let row_top = y0.min(y1);
+            let row_h = ((y1 - y0).abs() - 1.0).max(1.5);
 
-            let buy_alpha = if buy_strength > sell_strength * 1.25 { 225 } else { 150 };
-            let sell_alpha = if sell_strength > buy_strength * 1.25 { 225 } else { 150 };
-            paint_quad(
-                cx + 1.0,
-                ry,
-                buy_w,
-                bar_h,
-                to_gpui_rgba(Rgba8::rgba(pal.up.r, pal.up.g, pal.up.b, buy_alpha)),
-                window,
-            );
-            paint_quad(
-                cx - sell_w,
-                ry,
-                sell_w,
-                bar_h,
-                to_gpui_rgba(Rgba8::rgba(pal.down.r, pal.down.g, pal.down.b, sell_alpha)),
-                window,
-            );
+            let buy_frac = (row.buy_vol / max_side_vol).clamp(0.0, 1.0) * bar_vol_scale;
+            let sell_frac = (row.sell_vol / max_side_vol).clamp(0.0, 1.0) * bar_vol_scale;
+            let buy_w = if row.buy_vol > 1e-9 {
+                ((buy_frac as f32) * max_micro_w).round().max(1.0)
+            } else {
+                0.0
+            };
+            let sell_w = if row.sell_vol > 1e-9 {
+                ((sell_frac as f32) * max_micro_w).round().max(1.0)
+            } else {
+                0.0
+            };
+
+            let base_alpha = if row.in_value_area { 185_u8 } else { 105_u8 };
+            let buy_alpha = if row.buy_vol > row.sell_vol * 2.0 {
+                235
+            } else {
+                base_alpha
+            };
+            let sell_alpha = if row.sell_vol > row.buy_vol * 2.0 {
+                235
+            } else {
+                base_alpha
+            };
+
+            if buy_w > 0.0 {
+                paint_quad(
+                    cx + 1.0,
+                    row_top,
+                    buy_w,
+                    row_h,
+                    to_gpui_rgba(Rgba8::rgba(pal.up.r, pal.up.g, pal.up.b, buy_alpha)),
+                    window,
+                );
+            }
+            if sell_w > 0.0 {
+                paint_quad(
+                    cx - sell_w,
+                    row_top,
+                    sell_w,
+                    row_h,
+                    to_gpui_rgba(Rgba8::rgba(pal.down.r, pal.down.g, pal.down.b, sell_alpha)),
+                    window,
+                );
+            }
+            if row.is_poc {
+                let poc_left = cx - sell_w.max(3.0);
+                let poc_w = sell_w.max(3.0) + 1.0 + buy_w.max(3.0);
+                paint_rect_border(poc_left, row_top, poc_w, row_h.max(2.5), 1.0, poc_ring, window);
+            }
+            if proj.step_x >= 44.0 && row_h >= 10.0 {
+                let cell_txt = format!(
+                    "{}x{}",
+                    format_compact_vol(row.sell_vol),
+                    format_compact_vol(row.buy_vol)
+                );
+                paint_canvas_text(
+                    &cell_txt,
+                    cx - max_micro_w * 0.85,
+                    row_top,
+                    8.5,
+                    to_gpui_rgba(pal.fg_bright),
+                    window,
+                );
+            }
         }
 
         // Hollow candlestick frame around body
@@ -1658,50 +2945,232 @@ fn paint_footprint(
     }
 }
 
+/// One price-level bin inside a session TPO (Market Profile) distribution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TpoBin {
+    pub price_low: f64,
+    pub price_high: f64,
+    pub letters: String,
+    pub volume: f64,
+    pub is_poc: bool,
+    pub in_value_area: bool,
+}
+
+/// Complete session TPO / Market Profile with TPO letters, POC, 70% Value Area (`VAL..VAH`), and Initial Balance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TpoProfile {
+    pub start_bar: usize,
+    pub end_bar: usize,
+    pub session_label: String,
+    pub bins: Vec<TpoBin>,
+    pub poc_index: usize,
+    pub vah_index: usize,
+    pub val_index: usize,
+    pub poc_price: f64,
+    pub vah_price: f64,
+    pub val_price: f64,
+    pub ib_high: f64,
+    pub ib_low: f64,
+}
+
+const TPO_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn session_bucket_key_and_label(time_ms: i64, bucket_secs: i64) -> (i64, String) {
+    let bucket_ms = (bucket_secs.max(60)) * 1_000;
+    let key = time_ms.div_euclid(bucket_ms);
+    let day = time_ms.div_euclid(86_400_000);
+    let (_, month, dom) = civil_from_days(day);
+    let label = if bucket_secs < 86_400 {
+        let secs = time_ms.div_euclid(1_000).rem_euclid(86_400);
+        let hh = (secs / bucket_secs) * (bucket_secs / 3_600).max(1);
+        format!("{} {dom} {hh:02}h", month_abbrev(month))
+    } else {
+        format!("{} {dom}", month_abbrev(month))
+    };
+    (key, label)
+}
+
+/// Groups bars into real UTC sessions and computes Market Profile TPO letters, POC,
+/// true 70% Value Area (CME two-row expansion), and Initial Balance (first 2 periods).
+pub fn compute_tpo_profiles(bars: &[Bar], num_bins: usize) -> Vec<TpoProfile> {
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let bins_n = num_bins.clamp(4, 48);
+
+    // Choose session granularity based on the real UTC span of visible bars
+    let distinct_days: std::collections::BTreeSet<i64> = bars
+        .iter()
+        .map(|b| b.time_ms.div_euclid(86_400_000))
+        .collect();
+    let bucket_secs: i64 = if distinct_days.len() <= 1 {
+        let span_secs = bars
+            .first()
+            .zip(bars.last())
+            .map_or(0, |(a, b)| (b.time_ms - a.time_ms).max(0) / 1_000);
+        if span_secs >= 14_400 { 14_400 } else { 3_600 }
+    } else if distinct_days.len() <= 12 {
+        86_400
+    } else {
+        86_400 * 7
+    };
+
+    // Partition contiguous bars by real UTC session key
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut cur_start = 0_usize;
+    let (mut cur_key, mut cur_label) = bars
+        .first()
+        .map_or((0, String::new()), |b| {
+            session_bucket_key_and_label(b.time_ms, bucket_secs)
+        });
+    for (idx, bar) in bars.iter().enumerate().skip(1) {
+        let (k, lbl) = session_bucket_key_and_label(bar.time_ms, bucket_secs);
+        if k != cur_key {
+            ranges.push((cur_start, idx, cur_label));
+            cur_start = idx;
+            cur_key = k;
+            cur_label = lbl;
+        }
+    }
+    ranges.push((cur_start, bars.len(), cur_label));
+
+    let mut profiles = Vec::with_capacity(ranges.len());
+    for (start_bar, end_bar, session_label) in ranges {
+        let Some(slice) = bars.get(start_bar..end_bar) else {
+            continue;
+        };
+        let Some((s_low, s_high)) = BarSeries::price_bounds(slice) else {
+            continue;
+        };
+        let span = (s_high - s_low).max(1e-6);
+        let step = span / (bins_n as f64);
+
+        let mut bins: Vec<TpoBin> = (0..bins_n)
+            .map(|b_idx| TpoBin {
+                price_low: s_low + (b_idx as f64) * step,
+                price_high: if b_idx + 1 == bins_n {
+                    s_high
+                } else {
+                    s_low + ((b_idx + 1) as f64) * step
+                },
+                letters: String::new(),
+                volume: 0.0,
+                is_poc: false,
+                in_value_area: false,
+            })
+            .collect();
+
+        for (period_idx, bar) in slice.iter().enumerate() {
+            let letter = TPO_ALPHABET
+                .get(period_idx % TPO_ALPHABET.len())
+                .copied()
+                .map_or('A', char::from);
+            let bar_span = (bar.high - bar.low).max(1e-9);
+            let bar_vol = if bar.volume.is_finite() && bar.volume > 0.0 {
+                bar.volume
+            } else {
+                0.0
+            };
+            for bin in &mut bins {
+                if bar.high >= bin.price_low && bar.low <= bin.price_high {
+                    bin.letters.push(letter);
+                    let overlap = (bar.high.min(bin.price_high) - bar.low.max(bin.price_low)).max(0.0);
+                    bin.volume += bar_vol * (overlap / bar_span).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        // POC = bin with highest TPO count (tie-breaking by volume, then closest to session midpoint)
+        let session_mid = (s_low + s_high) * 0.5;
+        let mut poc_index = 0_usize;
+        let mut best_count = 0_usize;
+        let mut best_vol = -1.0_f64;
+        let mut best_mid_dist = f64::INFINITY;
+        for (idx, bin) in bins.iter().enumerate() {
+            let cnt = bin.letters.len();
+            let center = (bin.price_low + bin.price_high) * 0.5;
+            let dist = (center - session_mid).abs();
+            let better = cnt > best_count
+                || (cnt == best_count && bin.volume > best_vol + 1e-9)
+                || (cnt == best_count && (bin.volume - best_vol).abs() <= 1e-9 && dist < best_mid_dist);
+            if better {
+                best_count = cnt;
+                best_vol = bin.volume;
+                best_mid_dist = dist;
+                poc_index = idx;
+            }
+        }
+
+        let weights: Vec<f64> = bins.iter().map(|b| b.letters.len() as f64).collect();
+        let (val_index, vah_index) = compute_70_pct_value_area(&weights, poc_index);
+        for (idx, bin) in bins.iter_mut().enumerate() {
+            bin.is_poc = idx == poc_index;
+            bin.in_value_area = idx >= val_index && idx <= vah_index;
+        }
+
+        let poc_price = bins
+            .get(poc_index)
+            .map_or(session_mid, |b| (b.price_low + b.price_high) * 0.5);
+        let vah_price = bins.get(vah_index).map_or(s_high, |b| b.price_high);
+        let val_price = bins.get(val_index).map_or(s_low, |b| b.price_low);
+        let ib_slice = slice.get(..slice.len().min(2)).unwrap_or(slice);
+        let (ib_low, ib_high) = BarSeries::price_bounds(ib_slice).unwrap_or((s_low, s_high));
+
+        profiles.push(TpoProfile {
+            start_bar,
+            end_bar,
+            session_label,
+            bins,
+            poc_index,
+            vah_index,
+            val_index,
+            poc_price,
+            vah_price,
+            val_price,
+            ib_high,
+            ib_low,
+        });
+    }
+    profiles
+}
+
 fn paint_tpo(proj: &ChartProj, bars: &[Bar], pal: ThemePalette, window: &mut Window) {
-    let n = bars.len();
-    if n == 0 {
+    if bars.is_empty() {
         return;
     }
-    let cluster_size = (n / 6).clamp(4, 24);
-    const TPO_BINS: usize = 16;
+    const TPO_BINS: usize = 18;
+    let profiles = compute_tpo_profiles(bars, TPO_BINS);
     let divider_col = to_gpui_rgba(Rgba8::rgba(
         pal.border_strong.r,
         pal.border_strong.g,
         pal.border_strong.b,
-        95,
+        105,
     ));
+    let va_band_col = to_gpui_rgba(Rgba8::rgba(
+        pal.accent_bright.r,
+        pal.accent_bright.g,
+        pal.accent_bright.b,
+        20,
+    ));
+    let va_edge_col = to_gpui_rgba(Rgba8::rgba(
+        pal.accent_bright.r,
+        pal.accent_bright.g,
+        pal.accent_bright.b,
+        155,
+    ));
+    let poc_line_col = to_gpui_rgba(Rgba8::rgba(
+        pal.flare_warm.r,
+        pal.flare_warm.g,
+        pal.flare_warm.b,
+        230,
+    ));
+    let ib_col = to_gpui_rgba(Rgba8::rgba(pal.up.r, pal.up.g, pal.up.b, 200));
+    let pill_bg = to_gpui_rgba(Rgba8::rgba(pal.bg.r, pal.bg.g, pal.bg.b, 210));
 
-    let mut start = 0_usize;
-    while start < n {
-        let end = (start + cluster_size).min(n);
-        let Some(slice) = bars.get(start..end) else {
-            break;
-        };
-        let Some((c_low, c_high)) = BarSeries::price_bounds(slice) else {
-            start = end;
-            continue;
-        };
-        let c_span = (c_high - c_low).max(1e-6);
-        let mut counts = [0_u32; TPO_BINS];
-        for bar in slice {
-            for (b_idx, slot) in counts.iter_mut().enumerate() {
-                let lo = c_low + ((b_idx as f64) / (TPO_BINS as f64)) * c_span;
-                let hi = c_low + (((b_idx + 1) as f64) / (TPO_BINS as f64)) * c_span;
-                if bar.high >= lo && bar.low <= hi {
-                    *slot = slot.saturating_add(1);
-                }
-            }
-        }
-        let max_cnt = counts.iter().copied().max().unwrap_or(1).max(1);
-        let poc_idx = counts
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, &c)| c)
-            .map_or(0, |(idx, _)| idx);
-
-        let cluster_x = (proj.bx + (start as f32) * proj.step_x).round();
-        let cluster_w = (((end - start) as f32) * proj.step_x).max(4.0);
+    for profile in &profiles {
+        let cluster_x = (proj.bx + (profile.start_bar as f32) * proj.step_x).round();
+        let cluster_w = (((profile.end_bar.saturating_sub(profile.start_bar)) as f32) * proj.step_x)
+            .max(6.0);
         paint_quad(
             cluster_x,
             proj.by + proj.pad_t,
@@ -1711,48 +3180,115 @@ fn paint_tpo(proj: &ChartProj, bars: &[Bar], pal: ThemePalette, window: &mut Win
             window,
         );
 
-        let cell_stride = ((cluster_w - 3.0) / (max_cnt as f32)).clamp(2.0, 6.0);
-        let cell_w = (cell_stride - 1.0).max(1.0);
+        // 70% Value Area shaded band + VAH / VAL dashed edges
+        let y_vah = proj.price_to_y_plot(profile.vah_price).round();
+        let y_val = proj.price_to_y_plot(profile.val_price).round();
+        let va_top = y_vah.min(y_val);
+        let va_h = (y_vah - y_val).abs().max(1.0);
+        paint_quad(cluster_x + 1.0, va_top, (cluster_w - 2.0).max(1.0), va_h, va_band_col, window);
+        paint_dashed_h(cluster_x + 1.0, cluster_x + cluster_w - 1.0, y_vah, 3.0, 3.0, va_edge_col, window);
+        paint_dashed_h(cluster_x + 1.0, cluster_x + cluster_w - 1.0, y_val, 3.0, 3.0, va_edge_col, window);
 
-        for (b_idx, &cnt) in counts.iter().enumerate() {
-            if cnt == 0 {
+        // Initial Balance (first 2 periods) vertical bracket on session left edge
+        let y_ib_h = proj.price_to_y_plot(profile.ib_high).round();
+        let y_ib_l = proj.price_to_y_plot(profile.ib_low).round();
+        paint_quad(
+            cluster_x + 1.0,
+            y_ib_h.min(y_ib_l),
+            2.0,
+            (y_ib_h - y_ib_l).abs().max(2.0),
+            ib_col,
+            window,
+        );
+
+        let max_cnt = profile
+            .bins
+            .iter()
+            .map(|b| b.letters.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let cell_stride = ((cluster_w - 5.0) / (max_cnt as f32)).clamp(2.5, 11.0);
+        let cell_w = (cell_stride - 1.0).max(1.5);
+
+        for bin in &profile.bins {
+            if bin.letters.is_empty() {
                 continue;
             }
-            let p_lo = c_low + ((b_idx as f64) / (TPO_BINS as f64)) * c_span;
-            let p_hi = c_low + (((b_idx + 1) as f64) / (TPO_BINS as f64)) * c_span;
-            let y0 = proj.price_to_y_plot(p_hi).round();
-            let y1 = proj.price_to_y_plot(p_lo).round();
+            let y0 = proj.price_to_y_plot(bin.price_high).round();
+            let y1 = proj.price_to_y_plot(bin.price_low).round();
             let top = y0.min(y1);
             let h = ((y0 - y1).abs() - 1.0).max(2.0);
 
-            let is_poc = b_idx == poc_idx;
-            let is_va = cnt.saturating_mul(2) >= max_cnt;
-            let col = if is_poc {
+            let col = if bin.is_poc {
                 to_gpui_rgba(Rgba8::rgba(
                     pal.flare_warm.r,
                     pal.flare_warm.g,
                     pal.flare_warm.b,
-                    235,
+                    225,
                 ))
-            } else if is_va {
+            } else if bin.in_value_area {
                 to_gpui_rgba(Rgba8::rgba(
                     pal.accent_bright.r,
                     pal.accent_bright.g,
                     pal.accent_bright.b,
-                    180,
+                    185,
                 ))
             } else {
-                to_gpui_rgba(Rgba8::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 115))
+                to_gpui_rgba(Rgba8::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 110))
             };
 
-            for k in 0..cnt {
-                let tx = cluster_x + 2.0 + (k as f32) * cell_stride;
-                if tx + cell_w <= cluster_x + cluster_w {
-                    paint_quad(tx, top, cell_w, h, col, window);
+            let draw_letters = cell_stride >= 7.5 && h >= 9.0;
+            for (k, ch) in bin.letters.chars().enumerate() {
+                let tx = cluster_x + 4.0 + (k as f32) * cell_stride;
+                if tx + cell_w > cluster_x + cluster_w {
+                    break;
+                }
+                paint_quad(tx, top, cell_w, h, col, window);
+                if draw_letters {
+                    let mut buf = [0_u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    paint_canvas_text(
+                        s,
+                        tx + 1.0,
+                        top,
+                        8.5,
+                        to_gpui_rgba(pal.bg),
+                        window,
+                    );
                 }
             }
         }
-        start = end;
+
+        // POC horizontal line across session
+        let y_poc = proj.price_to_y_plot(profile.poc_price).round();
+        paint_quad(cluster_x + 1.0, y_poc, (cluster_w - 2.0).max(1.0), 1.5, poc_line_col, window);
+
+        // Session header & POC/VAH/VAL micro-labels when session width allows
+        if cluster_w >= 46.0 {
+            paint_canvas_text(
+                &profile.session_label,
+                cluster_x + 4.0,
+                proj.by + proj.pad_t + 2.0,
+                9.5,
+                to_gpui_rgba(pal.fg_soft),
+                window,
+            );
+        }
+        if cluster_w >= 72.0 {
+            let poc_lbl = format!("POC {}", format_price(profile.poc_price));
+            paint_canvas_label_pill(
+                proj,
+                &poc_lbl,
+                cluster_x + 4.0,
+                y_poc - 14.0,
+                9.0,
+                pill_bg,
+                poc_line_col,
+                poc_line_col,
+                window,
+            );
+        }
     }
 }
 
@@ -1805,6 +3341,7 @@ fn paint_compare_overlays(
 fn paint_fib_drawing(
     proj: &ChartProj,
     bars: &[Bar],
+    pal: ThemePalette,
     drawing: &CanvasDrawing,
     alpha_scale: f32,
     window: &mut Window,
@@ -1842,8 +3379,15 @@ fn paint_fib_drawing(
         FIB_RETRACEMENT_LEVELS
     };
 
+    let pill_bg = to_gpui_rgba(Rgba8::rgba(
+        pal.bg.r,
+        pal.bg.g,
+        pal.bg.b,
+        scale_alpha(200, alpha_scale),
+    ));
     let mut prev_y: Option<f32> = None;
-    for &(lvl, hex) in levels {
+    let mut last_label_y: Option<f32> = None;
+    for &(lvl, ratio_lbl, hex) in levels {
         let price = p0.price + (p1.price - p0.price) * lvl;
         let y = proj.price_to_y(price);
         if let Some(py) = prev_y {
@@ -1861,14 +3405,24 @@ fn paint_fib_drawing(
             }
         }
         if y >= proj.by && y <= proj.bottom() {
-            paint_quad(
-                x0,
-                y.round(),
-                span_w,
-                1.25,
-                hex_color_alpha(hex, scale_alpha(220, alpha_scale)),
-                window,
-            );
+            let line_col = hex_color_alpha(hex, scale_alpha(220, alpha_scale));
+            paint_quad(x0, y.round(), span_w, 1.25, line_col, window);
+            let skip_overlap = last_label_y.is_some_and(|ly| (y - ly).abs() < 12.0);
+            if !skip_overlap {
+                let lbl = fib_level_label(ratio_lbl, price);
+                paint_canvas_label_pill(
+                    proj,
+                    &lbl,
+                    x0 + 4.0,
+                    y - 14.0,
+                    9.5,
+                    pill_bg,
+                    hex_color_alpha(hex, scale_alpha(150, alpha_scale)),
+                    hex_color_alpha(hex, scale_alpha(245, alpha_scale)),
+                    window,
+                );
+                last_label_y = Some(y);
+            }
         }
         prev_y = Some(y);
     }
@@ -1887,16 +3441,18 @@ fn paint_fib_drawing(
     paint_anchor(proj, b, anchor_c, window);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_position_drawing(
     proj: &ChartProj,
     bars: &[Bar],
     pal: ThemePalette,
     drawing: &CanvasDrawing,
+    style: DrawingStyle,
     alpha_scale: f32,
     window: &mut Window,
 ) {
     let is_long = drawing.kind == DrawingKind::LongPosition;
-    let Some((x0_raw, x1_raw, y_entry, y_tp, y_sl)) =
+    let Some((x0_raw, x1_raw, y_entry, y_tp, y_sl, rr)) =
         position_zone_bounds(proj, bars, &drawing.points, is_long)
     else {
         return;
@@ -1908,11 +3464,12 @@ fn paint_position_drawing(
         return;
     }
 
+    let fill_a = ((style.fill_opacity.clamp(0.0, 1.0) * 255.0).round() as u8).max(16);
     let up_fill = to_gpui_rgba(Rgba8::rgba(
         pal.up.r,
         pal.up.g,
         pal.up.b,
-        scale_alpha(48, alpha_scale),
+        scale_alpha(fill_a, alpha_scale),
     ));
     let up_edge = to_gpui_rgba(Rgba8::rgba(
         pal.up.r,
@@ -1924,7 +3481,7 @@ fn paint_position_drawing(
         pal.down.r,
         pal.down.g,
         pal.down.b,
-        scale_alpha(48, alpha_scale),
+        scale_alpha(fill_a, alpha_scale),
     ));
     let dn_edge = to_gpui_rgba(Rgba8::rgba(
         pal.down.r,
@@ -1933,13 +3490,14 @@ fn paint_position_drawing(
         scale_alpha(220, alpha_scale),
     ));
 
+    let edge_w = style.line_width.clamp(1.0, 5.0);
     let tp_top = y_entry.min(y_tp).clamp(proj.by, proj.bottom());
     let tp_bot = y_entry.max(y_tp).clamp(proj.by, proj.bottom());
     if tp_bot > tp_top {
         paint_quad(x0, tp_top, w, tp_bot - tp_top, up_fill, window);
     }
     if y_tp >= proj.by && y_tp <= proj.bottom() {
-        paint_quad(x0, y_tp.round(), w, 1.25, up_edge, window);
+        paint_styled_h_line(x0, x0 + w, y_tp.round(), edge_w, style.line_style, up_edge, window);
     }
 
     let sl_top = y_entry.min(y_sl).clamp(proj.by, proj.bottom());
@@ -1948,7 +3506,7 @@ fn paint_position_drawing(
         paint_quad(x0, sl_top, w, sl_bot - sl_top, dn_fill, window);
     }
     if y_sl >= proj.by && y_sl <= proj.bottom() {
-        paint_quad(x0, y_sl.round(), w, 1.25, dn_edge, window);
+        paint_styled_h_line(x0, x0 + w, y_sl.round(), edge_w, style.line_style, dn_edge, window);
     }
 
     if y_entry >= proj.by && y_entry <= proj.bottom() {
@@ -1958,15 +3516,53 @@ fn paint_position_drawing(
             pal.fg_bright.b,
             scale_alpha(225, alpha_scale),
         ));
-        paint_quad(x0, y_entry.round(), w, 1.5, entry_c, window);
+        paint_styled_h_line(
+            x0,
+            x0 + w,
+            y_entry.round(),
+            (edge_w * 0.9).max(1.25),
+            LineStyle::Solid,
+            entry_c,
+            window,
+        );
+        if w >= 54.0 {
+            let tag = if is_long {
+                format!("LONG · R:R {rr:.2}")
+            } else {
+                format!("SHORT · R:R {rr:.2}")
+            };
+            let pill_bg = to_gpui_rgba(Rgba8::rgba(
+                pal.bg.r,
+                pal.bg.g,
+                pal.bg.b,
+                scale_alpha(210, alpha_scale),
+            ));
+            paint_canvas_label_pill(
+                proj,
+                &tag,
+                x0 + 4.0,
+                y_entry - 16.0,
+                9.5,
+                pill_bg,
+                entry_c,
+                entry_c,
+                window,
+            );
+        }
+    }
+    for &pt in drawing.points.iter().take(3) {
+        paint_anchor(proj, proj.project_point(bars, pt), up_edge, window);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_box_drawing(
     proj: &ChartProj,
+    pal: ThemePalette,
     a: (f32, f32),
     b: (f32, f32),
     drawing: &CanvasDrawing,
+    style: DrawingStyle,
     alpha_scale: f32,
     window: &mut Window,
 ) {
@@ -1977,15 +3573,29 @@ fn paint_box_drawing(
     let w = (x1 - x0).max(2.0);
     let h = (y1 - y0).max(2.0);
 
-    let fill_alpha = match drawing.kind {
+    let default_alpha = match drawing.kind {
         DrawingKind::OrderBlock => 44,
         DrawingKind::FairValueGap => 40,
         _ => 36,
     };
+    let fill_alpha = if (style.fill_opacity - DrawingStyle::default().fill_opacity).abs() > 1e-3 {
+        (style.fill_opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        default_alpha
+    };
     let fill_col = hex_color_alpha(drawing.color_hex, scale_alpha(fill_alpha, alpha_scale));
     let stroke_col = hex_color_alpha(drawing.color_hex, scale_alpha(230, alpha_scale));
     paint_quad(x0, y0, w, h, fill_col, window);
-    paint_rect_border(x0, y0, w, h, 1.25, stroke_col, window);
+    paint_styled_rect_border(
+        x0,
+        y0,
+        w,
+        h,
+        style.line_width.clamp(0.75, 6.0),
+        style.line_style,
+        stroke_col,
+        window,
+    );
 
     match drawing.kind {
         DrawingKind::FairValueGap => {
@@ -1999,25 +3609,87 @@ fn paint_box_drawing(
                 hex_color_alpha(drawing.color_hex, scale_alpha(190, alpha_scale)),
                 window,
             );
+            let lbl = drawing
+                .label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("FVG");
+            if w >= 28.0 && h >= 14.0 {
+                paint_canvas_text(lbl, x0 + 4.0, y0 + 2.0, 9.5, stroke_col, window);
+            }
         }
         DrawingKind::OrderBlock => {
             paint_quad(x0, y0, 3.5_f32.min(w), h, stroke_col, window);
+            let lbl = drawing
+                .label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("OB");
+            if w >= 24.0 && h >= 14.0 {
+                paint_canvas_text(lbl, x0 + 6.0, y0 + 2.0, 9.5, stroke_col, window);
+            }
         }
         DrawingKind::DatePriceRange => {
             paint_double_arrows_in_box(x0, y0, x0 + w, y0 + h, stroke_col, window);
+            if let (Some(&p0), Some(&p1)) = (drawing.points.first(), drawing.points.get(1)) {
+                let (label_text, is_up) = format_date_price_range_label(p0, p1, proj.tf_ms);
+                let accent_rgba = if is_up { pal.up } else { pal.down };
+                let pill_bg = to_gpui_rgba(Rgba8::rgba(
+                    accent_rgba.r,
+                    accent_rgba.g,
+                    accent_rgba.b,
+                    scale_alpha(225, alpha_scale),
+                ));
+                let border_c = to_gpui_rgba(Rgba8::rgba(
+                    accent_rgba.r,
+                    accent_rgba.g,
+                    accent_rgba.b,
+                    scale_alpha(255, alpha_scale),
+                ));
+                let txt_c = to_gpui_rgba(Rgba8::rgba(255, 255, 255, scale_alpha(250, alpha_scale)));
+                let approx_w = (label_text.len() as f32) * 6.0 + 10.0;
+                let pill_x = ((x0 + x1) * 0.5) - approx_w * 0.5;
+                let pill_y = if is_up {
+                    if y0 > proj.by + 22.0 { y0 - 20.0 } else { y1 + 4.0 }
+                } else if y1 + 22.0 < proj.bottom() {
+                    y1 + 4.0
+                } else {
+                    y0 - 20.0
+                };
+                paint_canvas_label_pill(
+                    proj,
+                    &label_text,
+                    pill_x,
+                    pill_y,
+                    10.0,
+                    pill_bg,
+                    border_c,
+                    txt_c,
+                    window,
+                );
+            }
         }
-        _ => {}
+        _ => {
+            if let Some(lbl) = drawing.label.as_deref().filter(|s| !s.trim().is_empty())
+                && w >= 24.0
+                && h >= 14.0
+            {
+                paint_canvas_text(lbl, x0 + 5.0, y0 + 2.0, 9.5, stroke_col, window);
+            }
+        }
     }
 
     paint_anchor(proj, a, stroke_col, window);
     paint_anchor(proj, b, stroke_col, window);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_ellipse_drawing(
     proj: &ChartProj,
     a: (f32, f32),
     b: (f32, f32),
     color_hex: u32,
+    style: DrawingStyle,
     alpha_scale: f32,
     window: &mut Window,
 ) {
@@ -2028,27 +3700,31 @@ fn paint_ellipse_drawing(
     let segs = 28_usize;
 
     let mut fill_pb = PathBuilder::fill();
-    let mut stroke_pb = PathBuilder::stroke(px(1.5));
+    let mut ring_pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
         let theta = ((i as f32) / (segs as f32)) * std::f32::consts::TAU;
         let x = (cx + rx * theta.cos()).clamp(proj.bx - 2.0, proj.right() + 2.0);
         let y = (cy + ry * theta.sin()).clamp(proj.by - 2.0, proj.bottom() + 2.0);
+        ring_pts.push((x, y));
         let pt = point(px(x), px(y));
         if i == 0 {
             fill_pb.move_to(pt);
-            stroke_pb.move_to(pt);
         } else {
             fill_pb.line_to(pt);
-            stroke_pb.line_to(pt);
         }
     }
     fill_pb.close();
+    let fill_a = (style.fill_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     if let Ok(path) = fill_pb.build() {
-        window.paint_path(path, hex_color_alpha(color_hex, scale_alpha(34, alpha_scale)));
+        window.paint_path(path, hex_color_alpha(color_hex, scale_alpha(fill_a, alpha_scale)));
     }
-    if let Ok(path) = stroke_pb.build() {
-        window.paint_path(path, hex_color_alpha(color_hex, scale_alpha(230, alpha_scale)));
-    }
+    paint_styled_polyline(
+        &ring_pts,
+        style.line_width.clamp(0.75, 6.0),
+        style.line_style,
+        hex_color_alpha(color_hex, scale_alpha(230, alpha_scale)),
+        window,
+    );
     let anchor_c = hex_color_alpha(color_hex, scale_alpha(235, alpha_scale));
     paint_anchor(proj, a, anchor_c, window);
     paint_anchor(proj, b, anchor_c, window);
@@ -2096,8 +3772,11 @@ fn paint_polygon_filled(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_annotation_drawing(
     proj: &ChartProj,
+    pal: ThemePalette,
+    p0: ChartPoint,
     a: (f32, f32),
     b_opt: Option<(f32, f32)>,
     drawing: &CanvasDrawing,
@@ -2105,59 +3784,107 @@ fn paint_annotation_drawing(
     window: &mut Window,
 ) {
     let stroke_col = hex_color_alpha(drawing.color_hex, scale_alpha(235, alpha_scale));
-    let fill_col = hex_color_alpha(drawing.color_hex, scale_alpha(52, alpha_scale));
+    let bg_col = to_gpui_rgba(Rgba8::rgba(
+        pal.surface_elev.r,
+        pal.surface_elev.g,
+        pal.surface_elev.b,
+        scale_alpha(228, alpha_scale),
+    ));
+    let text_col = to_gpui_rgba(Rgba8::rgba(
+        pal.fg_bright.r,
+        pal.fg_bright.g,
+        pal.fg_bright.b,
+        scale_alpha(248, alpha_scale),
+    ));
+    let label = annotation_label_text(drawing, p0);
+
     match drawing.kind {
         DrawingKind::TextNote => {
-            let x = (a.0 - 9.0).clamp(proj.bx, proj.right() - 18.0).round();
-            let y = (a.1 - 8.0).clamp(proj.by, proj.bottom() - 16.0).round();
-            paint_quad(x, y, 18.0, 16.0, fill_col, window);
-            paint_rect_border(x, y, 18.0, 16.0, 1.25, stroke_col, window);
-            // Crisp 'T' mark
-            paint_quad(x + 5.0, y + 4.0, 8.0, 1.5, stroke_col, window);
-            paint_quad(x + 8.5, y + 4.0, 1.5, 8.0, stroke_col, window);
+            paint_canvas_label_pill(
+                proj,
+                &label,
+                a.0 + 4.0,
+                a.1 - 10.0,
+                10.5,
+                bg_col,
+                stroke_col,
+                text_col,
+                window,
+            );
+            paint_anchor(proj, a, stroke_col, window);
         }
         DrawingKind::Callout => {
-            let b = b_opt.unwrap_or((a.0 + 28.0, a.1 - 24.0));
+            let b = b_opt.unwrap_or((a.0 + 36.0, a.1 - 28.0));
             if let Some((ca, cb)) = clip_parametric_line(proj, a, b, (0.0, 1.0)) {
                 paint_stroke_segment(ca, cb, 1.35, stroke_col, window);
             }
             paint_anchor(proj, a, stroke_col, window);
-            let bx_c = (b.0 - 11.0).clamp(proj.bx, proj.right() - 22.0).round();
-            let by_c = (b.1 - 8.0).clamp(proj.by, proj.bottom() - 16.0).round();
-            paint_quad(bx_c, by_c, 22.0, 16.0, fill_col, window);
-            paint_rect_border(bx_c, by_c, 22.0, 16.0, 1.25, stroke_col, window);
-            paint_quad(bx_c + 4.0, by_c + 5.0, 14.0, 1.5, stroke_col, window);
-            paint_quad(bx_c + 4.0, by_c + 9.5, 9.0, 1.5, stroke_col, window);
+            paint_canvas_label_pill(
+                proj,
+                &label,
+                b.0 - 6.0,
+                b.1 - 10.0,
+                10.5,
+                bg_col,
+                stroke_col,
+                text_col,
+                window,
+            );
         }
         DrawingKind::PriceLabel => {
-            let ax = a.0.clamp(proj.bx, proj.right() - 28.0);
-            let ay = a.1.clamp(proj.by + 8.0, proj.bottom() - 8.0);
+            let font_size = 10.0_f32;
+            let text_w = layout_canvas_text(&label, font_size, text_col, window)
+                .map_or(44.0, |(layout, _)| f32::from(layout.width));
+            let pill_w = (text_w + 14.0).max(34.0);
+            let ax = a.0.clamp(proj.bx, (proj.right() - pill_w - 10.0).max(proj.bx));
+            let ay = a.1.clamp(proj.by + 10.0, proj.bottom() - 10.0);
+            let half_h = 9.0_f32;
             let tag = [
                 (ax, ay),
-                (ax + 7.0, ay - 7.0),
-                (ax + 28.0, ay - 7.0),
-                (ax + 28.0, ay + 7.0),
-                (ax + 7.0, ay + 7.0),
+                (ax + 8.0, ay - half_h),
+                (ax + 8.0 + pill_w, ay - half_h),
+                (ax + 8.0 + pill_w, ay + half_h),
+                (ax + 8.0, ay + half_h),
             ];
             paint_polygon_filled(
                 &tag,
-                hex_color_alpha(drawing.color_hex, scale_alpha(68, alpha_scale)),
+                hex_color_alpha(drawing.color_hex, scale_alpha(215, alpha_scale)),
                 stroke_col,
                 1.25,
+                window,
+            );
+            let tag_text_col = to_gpui_rgba(Rgba8::rgba(255, 255, 255, scale_alpha(250, alpha_scale)));
+            paint_canvas_text(
+                &label,
+                ax + 12.0,
+                ay - half_h + 2.5,
+                font_size,
+                tag_text_col,
                 window,
             );
             paint_anchor(proj, (ax, ay), stroke_col, window);
         }
         DrawingKind::Flag => {
-            let ax = a.0.clamp(proj.bx + 2.0, proj.right() - 16.0);
+            let ax = a.0.clamp(proj.bx + 2.0, proj.right() - 20.0);
             let ay = a.1.clamp(proj.by + 20.0, proj.bottom() - 2.0);
             paint_quad(ax.round(), (ay - 18.0).round(), 1.5, 18.0, stroke_col, window);
             let pennant = [(ax + 1.0, ay - 18.0), (ax + 14.0, ay - 13.5), (ax + 1.0, ay - 9.0)];
             paint_polygon_filled(
                 &pennant,
-                hex_color_alpha(drawing.color_hex, scale_alpha(190, alpha_scale)),
+                hex_color_alpha(drawing.color_hex, scale_alpha(205, alpha_scale)),
                 stroke_col,
                 1.0,
+                window,
+            );
+            paint_canvas_label_pill(
+                proj,
+                &label,
+                ax + 17.0,
+                ay - 21.0,
+                9.5,
+                bg_col,
+                stroke_col,
+                text_col,
                 window,
             );
             paint_anchor(proj, (ax, ay), stroke_col, window);
@@ -2166,12 +3893,16 @@ fn paint_annotation_drawing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_drawing(
     proj: &ChartProj,
     bars: &[Bar],
     pal: ThemePalette,
     drawing: &CanvasDrawing,
+    style: DrawingStyle,
     alpha_scale: f32,
+    is_selected: bool,
+    hovered_anchor_idx: Option<usize>,
     window: &mut Window,
 ) {
     let Some(&p0) = drawing.points.first() else {
@@ -2180,13 +3911,17 @@ fn paint_drawing(
     let a = proj.project_point(bars, p0);
     let b_opt = drawing.points.get(1).map(|&p| proj.project_point(bars, p));
     let stroke_col = hex_color_alpha(drawing.color_hex, scale_alpha(240, alpha_scale));
-    let fill_col = hex_color_alpha(drawing.color_hex, scale_alpha(34, alpha_scale));
+    let fill_a = (style.fill_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fill_col = hex_color_alpha(drawing.color_hex, scale_alpha(fill_a, alpha_scale));
+    let base_w = style.line_width.clamp(0.75, 6.0);
+    let line_w = if is_selected { (base_w + 0.5).min(6.5) } else { base_w };
+    let line_style = style.line_style;
 
     match drawing.kind {
         DrawingKind::Trendline => {
             if let Some(b) = b_opt {
                 if let Some((ca, cb)) = clip_parametric_line(proj, a, b, (0.0, 1.0)) {
-                    paint_stroke_segment(ca, cb, 1.75, stroke_col, window);
+                    paint_styled_segment(ca, cb, line_w, line_style, stroke_col, window);
                 }
                 paint_anchor(proj, b, stroke_col, window);
             }
@@ -2197,7 +3932,7 @@ fn paint_drawing(
                 if (b.0 - a.0).hypot(b.1 - a.1) > 0.5
                     && let Some((ca, cb)) = clip_parametric_line(proj, a, b, (0.0, 1e5))
                 {
-                    paint_stroke_segment(ca, cb, 1.75, stroke_col, window);
+                    paint_styled_segment(ca, cb, line_w, line_style, stroke_col, window);
                 }
                 paint_anchor(proj, b, stroke_col, window);
             }
@@ -2208,7 +3943,7 @@ fn paint_drawing(
                 if (b.0 - a.0).hypot(b.1 - a.1) > 0.5
                     && let Some((ca, cb)) = clip_parametric_line(proj, a, b, (-1e5, 1e5))
                 {
-                    paint_stroke_segment(ca, cb, 1.75, stroke_col, window);
+                    paint_styled_segment(ca, cb, line_w, line_style, stroke_col, window);
                 }
                 paint_anchor(proj, b, stroke_col, window);
             }
@@ -2216,27 +3951,105 @@ fn paint_drawing(
         }
         DrawingKind::HorizontalLine => {
             if a.1 >= proj.by && a.1 <= proj.bottom() {
-                paint_quad(proj.bx, a.1.round(), proj.bw, 1.5, stroke_col, window);
+                paint_styled_h_line(
+                    proj.bx,
+                    proj.right(),
+                    a.1.round(),
+                    line_w,
+                    line_style,
+                    stroke_col,
+                    window,
+                );
+                if let Some(lbl) = drawing.label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let pill_bg = to_gpui_rgba(Rgba8::rgba(
+                        pal.bg.r,
+                        pal.bg.g,
+                        pal.bg.b,
+                        scale_alpha(210, alpha_scale),
+                    ));
+                    paint_canvas_label_pill(
+                        proj,
+                        lbl,
+                        proj.bx + 8.0,
+                        a.1 - 15.0,
+                        9.5,
+                        pill_bg,
+                        stroke_col,
+                        stroke_col,
+                        window,
+                    );
+                }
             }
         }
         DrawingKind::HorizontalRay => {
             if a.1 >= proj.by && a.1 <= proj.bottom() {
                 let sx = a.0.clamp(proj.bx, proj.right());
-                paint_quad(sx, a.1.round(), proj.right() - sx, 1.5, stroke_col, window);
+                paint_styled_h_line(
+                    sx,
+                    proj.right(),
+                    a.1.round(),
+                    line_w,
+                    line_style,
+                    stroke_col,
+                    window,
+                );
+                if let Some(lbl) = drawing.label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let pill_bg = to_gpui_rgba(Rgba8::rgba(
+                        pal.bg.r,
+                        pal.bg.g,
+                        pal.bg.b,
+                        scale_alpha(210, alpha_scale),
+                    ));
+                    paint_canvas_label_pill(
+                        proj,
+                        lbl,
+                        sx + 6.0,
+                        a.1 - 15.0,
+                        9.5,
+                        pill_bg,
+                        stroke_col,
+                        stroke_col,
+                        window,
+                    );
+                }
             }
             paint_anchor(proj, a, stroke_col, window);
         }
         DrawingKind::VerticalLine => {
             if a.0 >= proj.bx && a.0 <= proj.right() {
-                paint_quad(a.0.round(), proj.by, 1.5, proj.bh, stroke_col, window);
+                paint_styled_v_line(
+                    a.0.round(),
+                    proj.by,
+                    proj.bottom(),
+                    line_w,
+                    line_style,
+                    stroke_col,
+                    window,
+                );
             }
         }
         DrawingKind::CrossLine => {
             if a.1 >= proj.by && a.1 <= proj.bottom() {
-                paint_quad(proj.bx, a.1.round(), proj.bw, 1.25, stroke_col, window);
+                paint_styled_h_line(
+                    proj.bx,
+                    proj.right(),
+                    a.1.round(),
+                    line_w * 0.85,
+                    line_style,
+                    stroke_col,
+                    window,
+                );
             }
             if a.0 >= proj.bx && a.0 <= proj.right() {
-                paint_quad(a.0.round(), proj.by, 1.25, proj.bh, stroke_col, window);
+                paint_styled_v_line(
+                    a.0.round(),
+                    proj.by,
+                    proj.bottom(),
+                    line_w * 0.85,
+                    line_style,
+                    stroke_col,
+                    window,
+                );
             }
             paint_anchor(proj, a, stroke_col, window);
         }
@@ -2260,41 +4073,46 @@ fn paint_drawing(
                     window,
                 );
                 if let Some((ca, cb)) = clip_parametric_line(proj, a, b, (0.0, 1.0)) {
-                    paint_stroke_segment(ca, cb, 1.5, stroke_col, window);
+                    paint_styled_segment(ca, cb, line_w, line_style, stroke_col, window);
                 }
                 if let Some((ca2, cb2)) = clip_parametric_line(proj, a2, b2, (0.0, 1.0)) {
-                    paint_stroke_segment(ca2, cb2, 1.5, stroke_col, window);
+                    paint_styled_segment(ca2, cb2, line_w, line_style, stroke_col, window);
                 }
                 let mid_a = (a.0, a.1 + dy * 0.5);
                 let mid_b = (b.0, b.1 + dy * 0.5);
                 if let Some((cm1, cm2)) = clip_parametric_line(proj, mid_a, mid_b, (0.0, 1.0)) {
-                    paint_stroke_segment(
+                    paint_styled_segment(
                         cm1,
                         cm2,
                         1.0,
-                        hex_color_alpha(drawing.color_hex, scale_alpha(120, alpha_scale)),
+                        LineStyle::Dashed,
+                        hex_color_alpha(drawing.color_hex, scale_alpha(135, alpha_scale)),
                         window,
                     );
                 }
                 paint_anchor(proj, b, stroke_col, window);
-                paint_anchor(proj, a2, stroke_col, window);
-                paint_anchor(proj, b2, stroke_col, window);
+                if let Some(c) = c_opt {
+                    paint_anchor(proj, c, stroke_col, window);
+                } else {
+                    paint_anchor(proj, a2, stroke_col, window);
+                    paint_anchor(proj, b2, stroke_col, window);
+                }
             }
             paint_anchor(proj, a, stroke_col, window);
         }
         DrawingKind::FibRetracement | DrawingKind::FibExtension => {
-            paint_fib_drawing(proj, bars, drawing, alpha_scale, window);
+            paint_fib_drawing(proj, bars, pal, drawing, alpha_scale, window);
         }
         DrawingKind::Rectangle
         | DrawingKind::FairValueGap
         | DrawingKind::OrderBlock
         | DrawingKind::DatePriceRange => {
             let b = b_opt.unwrap_or((a.0 + proj.bw * 0.12, a.1 + proj.bh * 0.08));
-            paint_box_drawing(proj, a, b, drawing, alpha_scale, window);
+            paint_box_drawing(proj, pal, a, b, drawing, style, alpha_scale, window);
         }
         DrawingKind::Ellipse => {
             let b = b_opt.unwrap_or((a.0 + proj.bw * 0.12, a.1 + proj.bh * 0.10));
-            paint_ellipse_drawing(proj, a, b, drawing.color_hex, alpha_scale, window);
+            paint_ellipse_drawing(proj, a, b, drawing.color_hex, style, alpha_scale, window);
         }
         DrawingKind::Triangle => {
             if let Some(tri) = triangle_vertices(proj, bars, &drawing.points) {
@@ -2304,7 +4122,16 @@ fn paint_drawing(
                     (v1.0.clamp(proj.bx, proj.right()), v1.1.clamp(proj.by, proj.bottom())),
                     (v2.0.clamp(proj.bx, proj.right()), v2.1.clamp(proj.by, proj.bottom())),
                 ];
-                paint_polygon_filled(&clamped, fill_col, stroke_col, 1.5, window);
+                paint_polygon_filled(
+                    &clamped,
+                    fill_col,
+                    hex_color_alpha(drawing.color_hex, 0),
+                    0.0,
+                    window,
+                );
+                let [c0, c1, c2] = clamped;
+                let ring = [c0, c1, c2, c0];
+                paint_styled_polyline(&ring, line_w, line_style, stroke_col, window);
                 for v in tri {
                     paint_anchor(proj, v, stroke_col, window);
                 }
@@ -2314,32 +4141,21 @@ fn paint_drawing(
             let pts: Vec<(f32, f32)> = drawing
                 .points
                 .iter()
-                .map(|&pt| proj.project_point(bars, pt))
+                .map(|&pt| {
+                    let (x, y) = proj.project_point(bars, pt);
+                    (x.clamp(proj.bx, proj.right()), y.clamp(proj.by, proj.bottom()))
+                })
                 .collect();
             if pts.len() < 2 {
                 paint_anchor(proj, a, stroke_col, window);
             } else {
-                let mut pb = PathBuilder::stroke(px(1.75));
-                for (i, &(x, y)) in pts.iter().enumerate() {
-                    let pt = point(
-                        px(x.clamp(proj.bx, proj.right())),
-                        px(y.clamp(proj.by, proj.bottom())),
-                    );
-                    if i == 0 {
-                        pb.move_to(pt);
-                    } else {
-                        pb.line_to(pt);
-                    }
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, stroke_col);
-                }
+                paint_styled_polyline(&pts, line_w.max(1.75), line_style, stroke_col, window);
             }
         }
         DrawingKind::Arrow => {
             if let Some(b) = b_opt {
                 if let Some((ca, cb)) = clip_parametric_line(proj, a, b, (0.0, 1.0)) {
-                    paint_stroke_segment(ca, cb, 1.75, stroke_col, window);
+                    paint_styled_segment(ca, cb, line_w, line_style, stroke_col, window);
                     paint_arrow_head(ca, cb, 10.0, stroke_col, window);
                 }
             } else {
@@ -2367,47 +4183,31 @@ fn paint_drawing(
                 );
             }
             if pts.len() >= 2 {
-                let mut pb = PathBuilder::stroke(px(1.6));
-                for (i, &(x, y)) in pts.iter().enumerate() {
-                    let pt = point(
-                        px(x.clamp(proj.bx, proj.right())),
-                        px(y.clamp(proj.by, proj.bottom())),
-                    );
-                    if i == 0 {
-                        pb.move_to(pt);
-                    } else {
-                        pb.line_to(pt);
-                    }
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, stroke_col);
-                }
+                let clamped: Vec<(f32, f32)> = pts
+                    .iter()
+                    .map(|&(x, y)| (x.clamp(proj.bx, proj.right()), y.clamp(proj.by, proj.bottom())))
+                    .collect();
+                paint_styled_polyline(&clamped, line_w, line_style, stroke_col, window);
             }
-            for &v in &pts {
+            const XABCD_TAGS: [&str; 5] = ["X", "A", "B", "C", "D"];
+            for (idx, &v) in pts.iter().enumerate() {
                 paint_anchor(proj, v, stroke_col, window);
+                if let Some(&tag) = XABCD_TAGS.get(idx) {
+                    paint_canvas_text(tag, v.0 + 4.0, v.1 - 12.0, 9.5, stroke_col, window);
+                }
             }
         }
         DrawingKind::LongPosition | DrawingKind::ShortPosition => {
-            paint_position_drawing(proj, bars, pal, drawing, alpha_scale, window);
+            paint_position_drawing(proj, bars, pal, drawing, style, alpha_scale, window);
         }
         DrawingKind::AnchoredVwap => {
             let pts = anchored_vwap_points(proj, bars, p0.time_ms);
             if pts.len() >= 2 {
-                let mut pb = PathBuilder::stroke(px(1.75));
-                for (i, &(x, y)) in pts.iter().enumerate() {
-                    let pt = point(
-                        px(x.clamp(proj.bx, proj.right())),
-                        px(y.clamp(proj.by, proj.bottom())),
-                    );
-                    if i == 0 {
-                        pb.move_to(pt);
-                    } else {
-                        pb.line_to(pt);
-                    }
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, stroke_col);
-                }
+                let clamped: Vec<(f32, f32)> = pts
+                    .iter()
+                    .map(|&(x, y)| (x.clamp(proj.bx, proj.right()), y.clamp(proj.by, proj.bottom())))
+                    .collect();
+                paint_styled_polyline(&clamped, line_w, line_style, stroke_col, window);
             }
             if let Some(&first_pt) = pts.first() {
                 paint_anchor(proj, first_pt, stroke_col, window);
@@ -2419,9 +4219,174 @@ fn paint_drawing(
         | DrawingKind::Callout
         | DrawingKind::PriceLabel
         | DrawingKind::Flag => {
-            paint_annotation_drawing(proj, a, b_opt, drawing, alpha_scale, window);
+            paint_annotation_drawing(proj, pal, p0, a, b_opt, drawing, alpha_scale, window);
         }
     }
+
+    // Selected-drawing resize handles (Vela-style high-contrast interactive anchor squares)
+    if is_selected {
+        let ring_col = to_gpui_rgba(pal.accent_bright);
+        let center_fill = to_gpui_rgba(pal.bg);
+        let hover_fill = to_gpui_rgba(pal.flare_warm);
+        for anchor_idx in drawing_control_anchor_indices(drawing) {
+            if let Some(&pt) = drawing.points.get(anchor_idx) {
+                let pos = proj.project_point(bars, pt);
+                let is_hov = hovered_anchor_idx == Some(anchor_idx);
+                paint_selected_handle(
+                    proj,
+                    pos,
+                    if is_hov { hover_fill } else { ring_col },
+                    center_fill,
+                    is_hov,
+                    window,
+                );
+            }
+        }
+    }
+}
+
+/// Renders on-chart position entry, open order, and draggable SL/TP overlay lines with price-axis badges.
+#[allow(dead_code)]
+pub fn paint_trade_overlay_lines(
+    bounds: Bounds<Pixels>,
+    data: &CanvasPaintData,
+    overlays: &[ChartTradeOverlayLine],
+    scale_mode: PriceScaleMode,
+    window: &mut Window,
+) {
+    if overlays.is_empty() || data.bars.is_empty() {
+        return;
+    }
+    let axis = data.compute_axis_summary_with_scale(scale_mode);
+    let proj = ChartProj::for_bounds_with_scale(bounds, data, &axis, scale_mode);
+    let pal = data.palette;
+    let base_price = price_scale_base(&data.bars);
+
+    for ov in overlays {
+        if !ov.price.is_finite() || ov.price <= 0.0 {
+            continue;
+        }
+        let y = proj.price_to_y(ov.price);
+        if y < proj.by || y > proj.by + proj.pad_t + proj.price_h {
+            continue;
+        }
+        let (line_rgba, line_style, stroke_w) = match ov.kind {
+            TradeOverlayKind::PositionEntry => {
+                let c = if ov.side_buy { pal.up } else { pal.down };
+                (c, LineStyle::Solid, 1.5_f32)
+            }
+            TradeOverlayKind::TakeProfit => (pal.up, LineStyle::Dashed, 1.25_f32),
+            TradeOverlayKind::StopLoss => (pal.down, LineStyle::Dashed, 1.25_f32),
+            TradeOverlayKind::LimitOrder => (pal.accent_bright, LineStyle::Dashed, 1.25_f32),
+            TradeOverlayKind::StopOrder => (pal.flare_warm, LineStyle::Dotted, 1.5_f32),
+        };
+        let line_col = to_gpui_rgba(Rgba8::rgba(line_rgba.r, line_rgba.g, line_rgba.b, 220));
+        paint_styled_h_line(proj.bx, proj.right(), y.round(), stroke_w, line_style, line_col, window);
+
+        // Left/center order & PnL badge
+        let qty_str = if ov.qty.abs() >= 1.0 {
+            format!("{:.2}", ov.qty)
+        } else {
+            format!("{:.4}", ov.qty)
+        };
+        let badge_text = match &ov.pnl_text {
+            Some(pnl) if !pnl.trim().is_empty() => {
+                format!("{} {} · {}", ov.label, qty_str, pnl.trim())
+            }
+            _ => format!("{} {}", ov.label, qty_str),
+        };
+        let bg_col = to_gpui_rgba(Rgba8::rgba(line_rgba.r, line_rgba.g, line_rgba.b, 225));
+        let txt_col = to_gpui_rgba(Rgba8::rgba(255, 255, 255, 250));
+        paint_canvas_label_pill(
+            &proj,
+            &badge_text,
+            proj.bx + 8.0,
+            y - 9.0,
+            9.5,
+            bg_col,
+            line_col,
+            txt_col,
+            window,
+        );
+
+        // Right-edge price tag aligned with price axis
+        let px_tag = format_scale_price(ov.price, base_price, scale_mode);
+        let approx_tag_w = (px_tag.len() as f32) * 6.0 + 12.0;
+        paint_canvas_label_pill(
+            &proj,
+            &px_tag,
+            proj.right() - approx_tag_w - 4.0,
+            y - 9.0,
+            9.5,
+            bg_col,
+            line_col,
+            txt_col,
+            window,
+        );
+    }
+}
+
+/// Pure normalized-space hit-tester for on-chart position/order/SL/TP lines (prioritizes draggable lines on ties).
+#[allow(dead_code)]
+pub fn hit_test_trade_overlay_y_frac(
+    ry: f32,
+    data: &CanvasPaintData,
+    overlays: &[ChartTradeOverlayLine],
+    scale_mode: PriceScaleMode,
+    tolerance_frac: f32,
+) -> Option<String> {
+    if overlays.is_empty() || data.bars.is_empty() || !ry.is_finite() {
+        return None;
+    }
+    let axis = data.compute_axis_summary_with_scale(scale_mode);
+    let invert = data.chart_settings.invert_scale;
+    let tol = tolerance_frac.max(1e-5);
+
+    let mut best: Option<(f32, bool, &str)> = None;
+    for ov in overlays {
+        if !ov.price.is_finite() || ov.price <= 0.0 {
+            continue;
+        }
+        let oy = project_price_to_y_frac(ov.price, axis.min_p, axis.max_p, invert, scale_mode);
+        let dist = (ry - oy).abs();
+        if dist <= tol {
+            let draggable = ov.kind.is_draggable();
+            let replace = match best {
+                None => true,
+                Some((bd, b_drag, _)) => {
+                    dist + 1e-4 < bd || ((dist - bd).abs() <= 1e-4 && draggable && !b_drag)
+                }
+            };
+            if replace {
+                best = Some((dist, draggable, ov.id.as_str()));
+            }
+        }
+    }
+    best.map(|(_, _, id)| id.to_owned())
+}
+
+/// Pixel-space hit-tester for on-chart position/order/SL/TP lines (for drag-to-modify SL/TP/Limit orders).
+#[allow(dead_code)]
+pub fn hit_test_trade_overlay_line(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    data: &CanvasPaintData,
+    overlays: &[ChartTradeOverlayLine],
+    scale_mode: PriceScaleMode,
+    tolerance_px: f32,
+) -> Option<String> {
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width).max(1.0);
+    let bh = f32::from(bounds.size.height).max(1.0);
+    let px_x = f32::from(pos.x);
+    let px_y = f32::from(pos.y);
+    if px_x < bx || px_x > bx + bw || px_y < by || px_y > by + bh {
+        return None;
+    }
+    let ry = (px_y - by) / bh;
+    let tol_frac = tolerance_px.max(1.0) / bh;
+    hit_test_trade_overlay_y_frac(ry, data, overlays, scale_mode, tol_frac)
 }
 
 fn paint_measure_overlay(
@@ -2483,10 +4448,22 @@ fn paint_capture_rect(proj: &ChartProj, r: CaptureRect, window: &mut Window) {
 
 /// Direct GPU chart painting inside GPUI `canvas()` with TradingView-grade scale,
 /// symmetric odd-parity split-wick candles, all 12 price styles, and anti-aliased vector overlays.
+#[allow(dead_code)]
 pub fn paint_gpui_chart(bounds: Bounds<Pixels>, data: &CanvasPaintData, window: &mut Window) {
+    paint_gpui_chart_with_options(bounds, data, &ChartPaintOptions::default(), window);
+}
+
+/// Extended GPU chart painter supporting [`PriceScaleMode`] (`Log`/`%`/`100`), selected drawing handles,
+/// hovered anchor highlight, and live multi-point `Brush` polyline previews.
+pub fn paint_gpui_chart_with_options(
+    bounds: Bounds<Pixels>,
+    data: &CanvasPaintData,
+    options: &ChartPaintOptions,
+    window: &mut Window,
+) {
     let pal = data.palette;
-    let axis = data.compute_axis_summary();
-    let proj = ChartProj::for_bounds(bounds, data, &axis);
+    let axis = data.compute_axis_summary_with_scale(options.scale_mode);
+    let proj = ChartProj::for_bounds_with_scale(bounds, data, &axis, options.scale_mode);
     let vol_h = (proj.bh * PLOT_VOL_FRAC).max(12.0);
     let vol_base = (proj.bottom() - 2.0).round();
 
@@ -2649,7 +4626,7 @@ pub fn paint_gpui_chart(bounds: Bounds<Pixels>, data: &CanvasPaintData, window: 
         }
     }
 
-    // 7. User multi-point drawings (all 26 DrawingKinds) + live rubber-band preview
+    // 7. User multi-point drawings (all 26 DrawingKinds) + selected handles + live preview
     if data.drawings.is_empty() {
         for (color_hex, price) in &data.drawing_prices {
             if *price >= proj.min_p && *price <= proj.max_p {
@@ -2659,11 +4636,84 @@ pub fn paint_gpui_chart(bounds: Bounds<Pixels>, data: &CanvasPaintData, window: 
         }
     } else {
         for drawing in &data.drawings {
-            paint_drawing(&proj, &data.bars, pal, drawing, 1.0, window);
+            let is_selected = options
+                .selected_drawing_id
+                .as_deref()
+                .is_some_and(|sel| sel == drawing.id);
+            let hovered_anchor_idx = options
+                .hovered_anchor
+                .as_ref()
+                .and_then(|(id, idx)| (id == &drawing.id).then_some(*idx));
+            let style = options
+                .drawing_styles
+                .get(&drawing.id)
+                .copied()
+                .unwrap_or_default();
+            paint_drawing(
+                &proj,
+                &data.bars,
+                pal,
+                drawing,
+                style,
+                1.0,
+                is_selected,
+                hovered_anchor_idx,
+                window,
+            );
         }
     }
 
-    if let Some(pending) = &data.pending_drawing {
+    if !options.pending_brush_points.is_empty() {
+        let preview = CanvasDrawing {
+            id: "pending-brush".to_owned(),
+            kind: DrawingKind::Brush,
+            points: options.pending_brush_points.clone(),
+            color_hex: if options.pending_brush_color == 0 {
+                0x0038_C0FD
+            } else {
+                options.pending_brush_color
+            },
+            label: None,
+            locked: false,
+        };
+        paint_drawing(
+            &proj,
+            &data.bars,
+            pal,
+            &preview,
+            DrawingStyle::default(),
+            0.85,
+            false,
+            None,
+            window,
+        );
+    } else if let Some(kind) = options.pending_multi_kind
+        && !options.pending_multi_points.is_empty()
+    {
+        let preview = CanvasDrawing {
+            id: "pending-multi".to_owned(),
+            kind,
+            points: options.pending_multi_points.clone(),
+            color_hex: if options.pending_multi_color == 0 {
+                0x0038_C0FD
+            } else {
+                options.pending_multi_color
+            },
+            label: None,
+            locked: false,
+        };
+        paint_drawing(
+            &proj,
+            &data.bars,
+            pal,
+            &preview,
+            DrawingStyle::default(),
+            0.82,
+            false,
+            None,
+            window,
+        );
+    } else if let Some(pending) = &data.pending_drawing {
         let preview = CanvasDrawing {
             id: "pending".to_owned(),
             kind: pending.kind,
@@ -2672,7 +4722,22 @@ pub fn paint_gpui_chart(bounds: Bounds<Pixels>, data: &CanvasPaintData, window: 
             label: None,
             locked: false,
         };
-        paint_drawing(&proj, &data.bars, pal, &preview, 0.78, window);
+        paint_drawing(
+            &proj,
+            &data.bars,
+            pal,
+            &preview,
+            DrawingStyle::default(),
+            0.78,
+            false,
+            None,
+            window,
+        );
+    }
+
+    // 7b. On-chart position, open order & SL/TP overlay lines
+    if !options.trade_overlays.is_empty() {
+        paint_trade_overlay_lines(bounds, data, &options.trade_overlays, options.scale_mode, window);
     }
 
     // 8. Measure Ruler overlay
@@ -2708,13 +4773,225 @@ pub fn paint_gpui_chart(bounds: Bounds<Pixels>, data: &CanvasPaintData, window: 
     }
 }
 
+/// Computes independent Y-axis `(min_v, max_v)` auto-scaling bounds for a single [`SubpaneSpec`].
+#[allow(dead_code)]
+pub fn subpane_value_bounds(spec: &SubpaneSpec) -> Option<(f64, f64)> {
+    if spec.bounded_0_100 {
+        return Some((0.0, 100.0));
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for line in &spec.lines {
+        for v in line.values.iter().flatten() {
+            if v.is_finite() {
+                lo = lo.min(*v);
+                hi = hi.max(*v);
+            }
+        }
+    }
+    for r in &spec.reference_lines {
+        if r.value.is_finite() {
+            lo = lo.min(r.value);
+            hi = hi.max(r.value);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let span = (hi - lo).abs().max(1e-6);
+    let pad = span * 0.12;
+    Some((lo - pad, hi + pad))
+}
+
+/// Paints multiple independently scaled oscillator / Pine subpanes vertically stacked inside `bounds`,
+/// each with its own Y-axis auto-scaling, reference lines, histograms, title/value header, and right-edge scale ticks.
+#[allow(dead_code)]
+pub fn paint_stacked_subpanes(
+    bounds: Bounds<Pixels>,
+    subpanes: &[SubpaneSpec],
+    right_margin_frac: f32,
+    window: &mut Window,
+) {
+    let count = subpanes.len();
+    if count == 0 {
+        return;
+    }
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width).max(32.0);
+    let total_h = f32::from(bounds.size.height).max(24.0);
+    let pane_h = (total_h / (count as f32)).max(24.0);
+    let plot_w = (bw - 56.0).max(16.0) * (1.0 - right_margin_frac.clamp(0.0, 0.45));
+
+    for (pane_idx, spec) in subpanes.iter().enumerate() {
+        let pal = spec.palette;
+        let py = (by + (pane_idx as f32) * pane_h).round();
+        let ph = if pane_idx + 1 == count {
+            (by + total_h - py).max(20.0)
+        } else {
+            pane_h
+        };
+        paint_quad(bx, py, bw, ph, to_gpui_rgba(pal.bg), window);
+        if pane_idx > 0 {
+            paint_quad(bx, py, bw, 1.0, to_gpui_rgba(pal.chrome_line), window);
+        }
+
+        let header_h = 15.0_f32.min(ph * 0.28);
+        let plot_top = py + header_h + 2.0;
+        let plot_h = (ph - header_h - 6.0).max(10.0);
+
+        // Title + live latest values readout in top-left of each independent subpane
+        let mut readout = spec.title.clone();
+        for line in spec.lines.iter().take(3) {
+            if let Some(last_v) = line.values.iter().rev().flatten().copied().next() {
+                readout.push_str(&format!("  {} {:.2}", line.name, last_v));
+            }
+        }
+        paint_canvas_text(
+            &readout,
+            bx + 8.0,
+            py + 2.0,
+            9.5,
+            to_gpui_rgba(pal.fg_soft),
+            window,
+        );
+
+        let Some((min_v, max_v)) = subpane_value_bounds(spec) else {
+            continue;
+        };
+        let span = (max_v - min_v).max(1e-9);
+        let val_to_y = |v: f64| -> f32 {
+            let norm = ((v - min_v) / span).clamp(0.0, 1.0) as f32;
+            plot_top + (1.0 - norm) * plot_h
+        };
+
+        // Bounded 0..100 shaded middle zone (30..70)
+        if spec.bounded_0_100 {
+            let y70 = val_to_y(70.0).round();
+            let y30 = val_to_y(30.0).round();
+            paint_quad(
+                bx,
+                y70.min(y30),
+                bw - 50.0,
+                (y30 - y70).abs().max(1.0),
+                to_gpui_rgba(Rgba8::rgba(
+                    pal.accent_bright.r,
+                    pal.accent_bright.g,
+                    pal.accent_bright.b,
+                    16,
+                )),
+                window,
+            );
+        }
+
+        // Reference lines (custom or auto 30/70 + auto 0-line when crossing zero)
+        if spec.reference_lines.is_empty() && !spec.bounded_0_100 && min_v < 0.0 && max_v > 0.0 {
+            let y0 = val_to_y(0.0).round();
+            paint_dashed_h(bx, bx + bw - 50.0, y0, 3.0, 3.0, to_gpui_rgba(pal.grid_line), window);
+        }
+        for r in &spec.reference_lines {
+            if r.value >= min_v && r.value <= max_v {
+                let yr = val_to_y(r.value).round();
+                let rc = hex_color_alpha(r.color_hex, 130);
+                if r.dashed {
+                    paint_dashed_h(bx, bx + bw - 50.0, yr, 3.0, 3.0, rc, window);
+                } else {
+                    paint_quad(bx, yr, (bw - 50.0).max(1.0), 1.0, rc, window);
+                }
+            }
+        }
+
+        // Plot histograms & smooth lines
+        for line in &spec.lines {
+            if line.values.is_empty() {
+                continue;
+            }
+            let step_x = plot_w / (line.values.len() as f32);
+            if line.histogram {
+                let y_zero = val_to_y(0.0);
+                let bar_w = (step_x * 0.62).clamp(1.5, 10.0);
+                for (i, v_opt) in line.values.iter().enumerate() {
+                    if let Some(v) = *v_opt
+                        && v.is_finite()
+                    {
+                        let cx = bx + 6.0 + ((i as f32) + 0.5) * step_x;
+                        let cy = val_to_y(v);
+                        let top = cy.min(y_zero);
+                        let h = (cy - y_zero).abs().max(1.0);
+                        let col = if v >= 0.0 {
+                            to_gpui_rgba(Rgba8::rgba(pal.up.r, pal.up.g, pal.up.b, 155))
+                        } else {
+                            to_gpui_rgba(Rgba8::rgba(pal.down.r, pal.down.g, pal.down.b, 155))
+                        };
+                        paint_quad(cx - bar_w * 0.5, top, bar_w, h, col, window);
+                    }
+                }
+                continue;
+            }
+            let mut pb = PathBuilder::stroke(px(1.4));
+            let mut started = false;
+            let mut has_seg = false;
+            for (i, v_opt) in line.values.iter().enumerate() {
+                if let Some(v) = *v_opt
+                    && v.is_finite()
+                {
+                    let cx = bx + 6.0 + ((i as f32) + 0.5) * step_x;
+                    let cy = val_to_y(v);
+                    if !started {
+                        pb.move_to(point(px(cx), px(cy)));
+                        started = true;
+                    } else {
+                        pb.line_to(point(px(cx), px(cy)));
+                        has_seg = true;
+                    }
+                } else {
+                    started = false;
+                }
+            }
+            if has_seg && let Ok(path) = pb.build() {
+                window.paint_path(path, hex_color_alpha(line.color_hex, 235));
+            }
+        }
+
+        // Right-edge independent Y-axis scale ticks (top, mid, bottom)
+        let axis_x = bx + bw - 48.0;
+        paint_quad(axis_x - 2.0, py, 1.0, ph, to_gpui_rgba(pal.chrome_line), window);
+        let tick_vals = if spec.bounded_0_100 {
+            [70.0, 30.0]
+        } else {
+            [max_v, min_v]
+        };
+        for tv in tick_vals {
+            let ty = val_to_y(tv).clamp(plot_top, plot_top + plot_h - 10.0);
+            let lbl = if tv.abs() >= 1_000.0 {
+                format_compact_vol(tv)
+            } else {
+                format!("{tv:.1}")
+            };
+            paint_canvas_text(&lbl, axis_x + 2.0, ty - 5.0, 8.5, to_gpui_rgba(pal.fg_muted), window);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn paint_rsi_subpane(bounds: Bounds<Pixels>, data: &RsiPaintData, window: &mut Window) {
+    paint_rsi_subpane_with_margin(bounds, data, PLOT_RIGHT_MARGIN_FRAC, window);
+}
+
+/// Paints a generalized oscillator subpane aligned with an explicit `right_margin_frac`.
+#[allow(dead_code)]
+pub fn paint_rsi_subpane_with_margin(
+    bounds: Bounds<Pixels>,
+    data: &RsiPaintData,
+    right_margin_frac: f32,
+    window: &mut Window,
+) {
     let pal = data.palette;
     let bx = f32::from(bounds.origin.x);
     let by = f32::from(bounds.origin.y);
     let bw = f32::from(bounds.size.width).max(32.0);
     let bh = f32::from(bounds.size.height).max(20.0);
-    let plot_w = (bw - 12.0).max(16.0) * (1.0 - PLOT_RIGHT_MARGIN_FRAC);
+    let plot_w = (bw - 12.0).max(16.0) * (1.0 - right_margin_frac.clamp(0.0, 0.45));
 
     let (min_v, max_v) = if data.bounded_0_100 {
         let y70 = (by + bh * 0.30).round();
@@ -2820,7 +5097,18 @@ pub fn paint_rsi_subpane(bounds: Bounds<Pixels>, data: &RsiPaintData, window: &m
     }
 }
 
+#[allow(dead_code)]
 pub fn paint_equity_curve(bounds: Bounds<Pixels>, data: &EquityPaintData, window: &mut Window) {
+    paint_equity_curve_with_benchmark(bounds, data, None, window);
+}
+
+/// Paints the strategy equity curve alongside an optional Buy-and-Hold benchmark equity curve.
+pub fn paint_equity_curve_with_benchmark(
+    bounds: Bounds<Pixels>,
+    data: &EquityPaintData,
+    benchmark_equity: Option<&[f64]>,
+    window: &mut Window,
+) {
     let pal = data.palette;
     let bx = f32::from(bounds.origin.x);
     let by = f32::from(bounds.origin.y);
@@ -2831,21 +5119,48 @@ pub fn paint_equity_curve(bounds: Bounds<Pixels>, data: &EquityPaintData, window
     if data.equity.len() < 2 {
         return;
     }
+    let bench_iter = benchmark_equity.into_iter().flatten().copied();
     let min_v = data
         .equity
         .iter()
         .copied()
+        .chain(bench_iter.clone())
         .fold(data.initial_capital, f64::min);
     let max_v = data
         .equity
         .iter()
         .copied()
+        .chain(bench_iter)
         .fold(data.initial_capital, f64::max);
     let span = (max_v - min_v).max(1.0);
     let step_x = (bw - 12.0) / ((data.equity.len() - 1) as f32);
     let base_norm = ((data.initial_capital - min_v) / span) as f32;
     let base_y = (by + (1.0 - base_norm) * (bh - 10.0) + 5.0).round();
     paint_quad(bx + 6.0, base_y, bw - 12.0, 1.0, to_gpui_rgba(pal.grid_line), window);
+
+    // Optional Buy-and-Hold benchmark polyline behind the strategy curve
+    if let Some(bench) = benchmark_equity
+        && bench.len() >= 2
+    {
+        let bench_step = (bw - 12.0) / ((bench.len() - 1) as f32);
+        let mut b_line = PathBuilder::stroke(px(1.25));
+        for (i, val) in bench.iter().enumerate() {
+            let norm = ((*val - min_v) / span) as f32;
+            let cx = bx + 6.0 + (i as f32) * bench_step;
+            let cy = by + (1.0 - norm) * (bh - 10.0) + 5.0;
+            if i == 0 {
+                b_line.move_to(point(px(cx), px(cy)));
+            } else {
+                b_line.line_to(point(px(cx), px(cy)));
+            }
+        }
+        if let Ok(path) = b_line.build() {
+            window.paint_path(
+                path,
+                to_gpui_rgba(Rgba8::rgba(pal.fg_muted.r, pal.fg_muted.g, pal.fg_muted.b, 175)),
+            );
+        }
+    }
 
     let final_up = data
         .equity
@@ -3175,7 +5490,7 @@ mod tests {
         );
 
         // Inside LongPosition target zone
-        let (lx0, lx1, y_entry, y_tp, _) =
+        let (lx0, lx1, y_entry, y_tp, _, _) =
             position_zone_bounds(&proj, &data.bars, &data.drawings.get(2).unwrap().points, true)
                 .unwrap();
         assert_eq!(
@@ -3203,5 +5518,468 @@ mod tests {
 
         data.chart_settings.right_margin_bars = 80;
         assert!((data.right_margin_frac() - 0.28).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drawing_labels_cover_annotations_fib_ratios_and_date_price_range() {
+        let bars = sample_bars(50);
+        let b10 = *bars.get(10).unwrap();
+        let b28 = *bars.get(28).unwrap();
+        let mut data = make_paint_data(bars);
+        data.drawings = vec![
+            CanvasDrawing {
+                id: "txt-1".to_owned(),
+                kind: DrawingKind::TextNote,
+                points: vec![ChartPoint { time_ms: b10.time_ms, price: 94_500.0 }],
+                color_hex: 0x38C0FD,
+                label: Some("Breakout Zone".to_owned()),
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "call-1".to_owned(),
+                kind: DrawingKind::Callout,
+                points: vec![
+                    ChartPoint { time_ms: b10.time_ms, price: 94_600.0 },
+                    ChartPoint { time_ms: b28.time_ms, price: 95_200.0 },
+                ],
+                color_hex: 0xFF9800,
+                label: Some("Liquidity Sweep".to_owned()),
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "px-1".to_owned(),
+                kind: DrawingKind::PriceLabel,
+                points: vec![ChartPoint { time_ms: b10.time_ms, price: 95_125.50 }],
+                color_hex: 0x089981,
+                label: None,
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "flg-1".to_owned(),
+                kind: DrawingKind::Flag,
+                points: vec![ChartPoint { time_ms: b28.time_ms, price: 95_500.0 }],
+                color_hex: 0xF23645,
+                label: Some("Event".to_owned()),
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "fib-ret".to_owned(),
+                kind: DrawingKind::FibRetracement,
+                points: vec![
+                    ChartPoint { time_ms: b10.time_ms, price: 94_000.0 },
+                    ChartPoint { time_ms: b28.time_ms, price: 96_000.0 },
+                ],
+                color_hex: 0x2962FF,
+                label: None,
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "fib-ext".to_owned(),
+                kind: DrawingKind::FibExtension,
+                points: vec![
+                    ChartPoint { time_ms: b10.time_ms, price: 94_000.0 },
+                    ChartPoint { time_ms: b28.time_ms, price: 96_000.0 },
+                ],
+                color_hex: 0x9C27B0,
+                label: None,
+                locked: false,
+            },
+            CanvasDrawing {
+                id: "dpr-1".to_owned(),
+                kind: DrawingKind::DatePriceRange,
+                points: vec![
+                    ChartPoint { time_ms: b10.time_ms, price: 94_000.0 },
+                    ChartPoint { time_ms: b28.time_ms, price: 95_240.50 },
+                ],
+                color_hex: 0x2962FF,
+                label: None,
+                locked: false,
+            },
+        ];
+
+        let labels = compute_drawing_labels(&data);
+        assert!(labels.iter().any(|l| l.drawing_id == "txt-1" && l.text == "Breakout Zone"));
+        assert!(labels.iter().any(|l| l.drawing_id == "call-1" && l.text == "Liquidity Sweep"));
+        assert!(labels.iter().any(|l| l.drawing_id == "px-1" && l.text == "95,125.50"));
+        assert!(labels.iter().any(|l| l.drawing_id == "flg-1" && l.text == "Event"));
+
+        let fib_ret: Vec<&str> = labels
+            .iter()
+            .filter(|l| l.drawing_id == "fib-ret")
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(fib_ret.len(), 7);
+        assert!(fib_ret.contains(&"0% (94,000.00)"));
+        assert!(fib_ret.contains(&"23.6% (94,472.00)"));
+        assert!(fib_ret.contains(&"38.2% (94,764.00)"));
+        assert!(fib_ret.contains(&"50% (95,000.00)"));
+        assert!(fib_ret.contains(&"61.8% (95,236.00)"));
+        assert!(fib_ret.contains(&"78.6% (95,572.00)"));
+        assert!(fib_ret.contains(&"100% (96,000.00)"));
+
+        let fib_ext: Vec<&str> = labels
+            .iter()
+            .filter(|l| l.drawing_id == "fib-ext")
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(fib_ext.len(), 9);
+        assert!(fib_ext.contains(&"127.2% (96,544.00)"));
+        assert!(fib_ext.contains(&"161.8% (97,236.00)"));
+
+        let dpr = labels.iter().find(|l| l.drawing_id == "dpr-1").unwrap();
+        assert_eq!(dpr.text, "+1,240.50 (+1.32%) · 18 bars · 4h 30m");
+    }
+
+    #[test]
+    fn hit_test_anchor_and_canvas_drawing_move_resize_work() {
+        let bars = sample_bars(50);
+        let b10 = *bars.get(10).unwrap();
+        let b30 = *bars.get(30).unwrap();
+        let mut data = make_paint_data(bars);
+        data.drawings = vec![CanvasDrawing {
+            id: "drw-1".to_owned(),
+            kind: DrawingKind::Trendline,
+            points: vec![
+                ChartPoint { time_ms: b10.time_ms, price: b10.close },
+                ChartPoint { time_ms: b30.time_ms, price: b30.close },
+            ],
+            color_hex: 0x38C0FD,
+            label: None,
+            locked: false,
+        }];
+
+        let axis = data.compute_axis_summary();
+        let proj = ChartProj::normalized(&data, &axis);
+        let p1 = proj.project_point(&data.bars, *data.drawings.first().unwrap().points.get(1).unwrap());
+        let hit = hit_test_anchor(&data, p1.0 + 0.003, p1.1 - 0.002).expect("should hit anchor 1");
+        assert_eq!(hit.drawing_id, "drw-1");
+        assert_eq!(hit.anchor_index, 1);
+
+        let drw = data.drawings.first_mut().unwrap();
+        assert!(move_canvas_drawing_by_delta(drw, 900_000, 100.0));
+        assert!((drw.points.first().unwrap().price - (b10.close + 100.0)).abs() < 1e-9);
+        assert!(resize_canvas_drawing_anchor(
+            drw,
+            1,
+            ChartPoint { time_ms: b30.time_ms, price: 96_500.0 }
+        ));
+        assert!((drw.points.get(1).unwrap().price - 96_500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bar_countdown_uses_real_utc_remainder_not_frozen_third() {
+        // 15m bar (900s): 200s into bar -> 700s remaining = 11:40
+        let (rem1, lbl1) = bar_countdown_at(1_700_000_100 + 200, 900);
+        assert_eq!(rem1, 700);
+        assert_eq!(lbl1, "11:40");
+
+        // 1 second later -> 699s remaining = 11:39 (strictly ticking!)
+        let (rem2, lbl2) = bar_countdown_at(1_700_000_100 + 201, 900);
+        assert_eq!(rem2, 699);
+        assert_eq!(lbl2, "11:39");
+
+        // 1h bar (3600s): 600s elapsed -> 3000s = 00:50:00
+        let (rem_h, lbl_h) = bar_countdown_at(3_600 * 10 + 600, 3_600);
+        assert_eq!(rem_h, 3_000);
+        assert_eq!(lbl_h, "00:50:00");
+    }
+
+    #[test]
+    fn footprint_conserves_ohlcv_volume_with_true_poc_and_70_pct_value_area() {
+        let bull = Bar::new(1_000, 100.0, 110.0, 98.0, 108.0, 1_000.0).unwrap();
+        let fp = compute_bar_footprint(&bull, 8);
+        assert_eq!(fp.rows.len(), 8);
+        let sum_vol: f64 = fp.rows.iter().map(FootprintRow::total_vol).sum();
+        assert!((sum_vol - 1_000.0).abs() < 1e-6, "volume must conserve: {sum_vol}");
+        assert!(fp.delta > 0.0, "bullish bar should have net positive delta");
+
+        let va_vol: f64 = fp
+            .rows
+            .iter()
+            .filter(|r| r.in_value_area)
+            .map(FootprintRow::total_vol)
+            .sum();
+        assert!(
+            va_vol >= fp.total_volume * 0.70 - 1e-6,
+            "Value Area must contain >= 70% of volume: {va_vol} / {}",
+            fp.total_volume
+        );
+        assert!(fp.rows.get(fp.poc_index).unwrap().is_poc);
+        assert!(fp.rows.get(fp.poc_index).unwrap().in_value_area);
+
+        // Calling on the exact same bar twice yields bit-identical output (zero bar-index hash noise)
+        let fp2 = compute_bar_footprint(&bull, 8);
+        assert_eq!(fp, fp2);
+    }
+
+    #[test]
+    fn tpo_profiles_group_real_sessions_with_letters_poc_and_70_pct_va() {
+        // 2 distinct UTC days, 8 hourly bars each
+        let day0 = 1_766_016_000_000_i64; // aligned UTC midnight
+        let mut bars = Vec::new();
+        for d in 0..2_i64 {
+            for h in 0..8_i64 {
+                let p = 100.0 + (d as f64) * 5.0 + ((h as f64) - 3.5).abs() * 0.6;
+                bars.push(
+                    Bar::new(
+                        day0 + d * 86_400_000 + h * 3_600_000,
+                        p,
+                        p + 1.5,
+                        p - 1.5,
+                        p + 0.4,
+                        250.0,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        let profiles = compute_tpo_profiles(&bars, 16);
+        assert_eq!(profiles.len(), 2, "expected 2 UTC day TPO sessions");
+        for prof in &profiles {
+            let total_tpos: usize = prof.bins.iter().map(|b| b.letters.len()).sum();
+            let va_tpos: usize = prof
+                .bins
+                .iter()
+                .filter(|b| b.in_value_area)
+                .map(|b| b.letters.len())
+                .sum();
+            assert!(total_tpos > 0);
+            assert!(
+                (va_tpos as f64) >= (total_tpos as f64) * 0.70 - 1e-6,
+                "TPO Value Area must cover >= 70% of TPOs ({va_tpos}/{total_tpos})"
+            );
+            assert!(prof.bins.iter().any(|b| b.letters.contains('A')));
+            assert!(prof.bins.iter().any(|b| b.letters.contains('H')));
+            assert!(prof.vah_price >= prof.poc_price && prof.poc_price >= prof.val_price);
+            assert!(prof.ib_high >= prof.ib_low);
+        }
+    }
+
+    #[test]
+    fn price_scale_modes_log_percent_and_indexed_100_roundtrip_accurately() {
+        let mut bars = Vec::new();
+        for i in 0..20 {
+            let p = 100.0 * 1.05_f64.powi(i);
+            bars.push(Bar::new(i as i64 * 900_000, p, p * 1.02, p * 0.98, p * 1.01, 100.0).unwrap());
+        }
+        let data = make_paint_data(bars);
+
+        // Logarithmic midpoint of [100, 400] is geometric mean 200 (not arithmetic 250!)
+        let y_200 = project_price_to_y_frac(200.0, 100.0, 400.0, false, PriceScaleMode::Logarithmic);
+        let y_mid = PLOT_TOP_FRAC + 0.5 * PLOT_PRICE_FRAC;
+        assert!((y_200 - y_mid).abs() < 1e-5, "log midpoint of 100..400 must be 200");
+
+        for mode in PriceScaleMode::ALL {
+            for invert in [false, true] {
+                let y = project_price_to_y_frac(175.0, 100.0, 400.0, invert, mode);
+                let back = unproject_y_frac_to_price(y, 100.0, 400.0, invert, mode);
+                assert!(
+                    (back - 175.0).abs() < 1e-3,
+                    "roundtrip failed for {mode:?} invert={invert}: got {back}"
+                );
+            }
+        }
+
+        // Percent axis formats ticks with `%` and IndexedTo100 formats around 100.00
+        let pct_axis = data.compute_axis_summary_with_scale(PriceScaleMode::Percent);
+        assert!(!pct_axis.price_ticks.is_empty());
+        assert!(pct_axis.price_ticks.iter().all(|t| t.label.ends_with('%')));
+
+        let idx_axis = data.compute_axis_summary_with_scale(PriceScaleMode::IndexedTo100);
+        assert!(!idx_axis.price_ticks.is_empty());
+        assert!(idx_axis.price_ticks.iter().any(|t| t.label == "100.00"));
+    }
+
+    #[test]
+    fn crosshair_bar_index_aligns_with_right_margin_frac_for_every_bar() {
+        let mut data = make_paint_data(sample_bars(60));
+        data.chart_settings.right_margin_bars = 12;
+        let rm = data.right_margin_frac();
+        let bar_span = 1.0 - rm;
+        let step = bar_span / 60.0;
+
+        for expected_idx in [0_usize, 1, 17, 35, 58, 59] {
+            let center_x = ((expected_idx as f32) + 0.5) * step;
+            assert_eq!(data.bar_index_at_x(center_x), Some(expected_idx));
+            assert_eq!(bar_index_for_x_frac(center_x, 60, rm), Some(expected_idx));
+
+            data.crosshair_norm = Some((center_x, 0.5));
+            let axis = data.compute_axis_summary();
+            let ch = axis.crosshair.expect("crosshair should exist");
+            assert_eq!(ch.bar_index, expected_idx);
+            assert_eq!(ch.bar.time_ms, data.bars.get(expected_idx).unwrap().time_ms);
+        }
+
+        // Hovering inside future right-margin space clamps cleanly to last bar
+        assert_eq!(data.bar_index_at_x(0.98), Some(59));
+    }
+
+    #[test]
+    fn stacked_subpanes_compute_independent_y_bounds_without_crushing_mixed_scales() {
+        let pal = galer_theme::DARK_PALETTE;
+        let rsi_spec = SubpaneSpec::from_oscillator(
+            "rsi-14",
+            "RSI 14",
+            vec![OscillatorLine {
+                name: "RSI".to_owned(),
+                color_hex: 0x00B6_D2F9,
+                values: vec![Some(35.0), Some(52.0), Some(68.0)],
+                histogram: false,
+            }],
+            true,
+            pal,
+        );
+        let macd_spec = SubpaneSpec::from_oscillator(
+            "macd",
+            "MACD",
+            vec![
+                OscillatorLine {
+                    name: "MACD".to_owned(),
+                    color_hex: 0x0038_BDF8,
+                    values: vec![Some(-120.0), Some(45.0), Some(210.0)],
+                    histogram: false,
+                },
+                OscillatorLine {
+                    name: "Hist".to_owned(),
+                    color_hex: 0x0022_AB94,
+                    values: vec![Some(-40.0), Some(15.0), Some(80.0)],
+                    histogram: true,
+                },
+            ],
+            false,
+            pal,
+        );
+        let obv_spec = SubpaneSpec::from_oscillator(
+            "obv",
+            "OBV",
+            vec![OscillatorLine {
+                name: "OBV".to_owned(),
+                color_hex: 0x0034_D399,
+                values: vec![Some(1_000_000.0), Some(1_250_000.0), Some(1_500_000.0)],
+                histogram: false,
+            }],
+            false,
+            pal,
+        );
+
+        assert_eq!(subpane_value_bounds(&rsi_spec), Some((0.0, 100.0)));
+        let (macd_lo, macd_hi) = subpane_value_bounds(&macd_spec).unwrap();
+        assert!(macd_lo < -120.0 && macd_hi > 210.0 && macd_hi < 300.0);
+        let (obv_lo, obv_hi) = subpane_value_bounds(&obv_spec).unwrap();
+        assert!(obv_lo < 1_000_000.0 && obv_hi > 1_500_000.0);
+        // RSI, MACD, and OBV maintain completely separate Y scales!
+        assert!(obv_lo > macd_hi * 100.0);
+    }
+
+    #[test]
+    fn trade_overlay_lines_hit_test_and_prioritize_draggable_sl_tp() {
+        let bars = sample_bars(50);
+        let data = make_paint_data(bars);
+        let axis = data.compute_axis_summary();
+        let entry_p = (axis.min_p + axis.max_p) * 0.5;
+        let tp_p = entry_p + (axis.max_p - axis.min_p) * 0.15;
+        let sl_p = entry_p - (axis.max_p - axis.min_p) * 0.12;
+
+        let overlays = vec![
+            ChartTradeOverlayLine {
+                id: "pos-1".to_owned(),
+                kind: TradeOverlayKind::PositionEntry,
+                price: entry_p,
+                qty: 0.5,
+                side_buy: true,
+                label: "LONG".to_owned(),
+                pnl_text: Some("+$240.00".to_owned()),
+            },
+            ChartTradeOverlayLine {
+                id: "tp-1".to_owned(),
+                kind: TradeOverlayKind::TakeProfit,
+                price: tp_p,
+                qty: 0.5,
+                side_buy: false,
+                label: "TP".to_owned(),
+                pnl_text: None,
+            },
+            ChartTradeOverlayLine {
+                id: "sl-1".to_owned(),
+                kind: TradeOverlayKind::StopLoss,
+                price: sl_p,
+                qty: 0.5,
+                side_buy: false,
+                label: "SL".to_owned(),
+                pnl_text: None,
+            },
+        ];
+
+        let bounds = Bounds::new(point(px(100.0), px(50.0)), gpui::size(px(800.0), px(500.0)));
+        let y_tp_frac = project_price_to_y_frac(tp_p, axis.min_p, axis.max_p, false, PriceScaleMode::Linear);
+        let y_sl_frac = project_price_to_y_frac(sl_p, axis.min_p, axis.max_p, false, PriceScaleMode::Linear);
+
+        let hit_tp = hit_test_trade_overlay_line(
+            point(px(300.0), px(50.0 + y_tp_frac * 500.0 + 2.0)),
+            bounds,
+            &data,
+            &overlays,
+            PriceScaleMode::Linear,
+            8.0,
+        );
+        assert_eq!(hit_tp.as_deref(), Some("tp-1"));
+
+        let hit_sl = hit_test_trade_overlay_line(
+            point(px(300.0), px(50.0 + y_sl_frac * 500.0 - 3.0)),
+            bounds,
+            &data,
+            &overlays,
+            PriceScaleMode::Linear,
+            8.0,
+        );
+        assert_eq!(hit_sl.as_deref(), Some("sl-1"));
+
+        // Far away from all lines misses cleanly
+        let miss = hit_test_trade_overlay_line(
+            point(px(300.0), px(55.0)),
+            bounds,
+            &data,
+            &overlays,
+            PriceScaleMode::Linear,
+            6.0,
+        );
+        assert_eq!(miss, None);
+    }
+
+    #[test]
+    fn three_point_long_position_computes_live_rr_and_hits_sl_anchor() {
+        let bars = sample_bars(50);
+        let b10 = *bars.get(10).unwrap();
+        let b30 = *bars.get(30).unwrap();
+        let mut data = make_paint_data(bars);
+        // Entry = 95_000, TP = 96_500 (+1500), SL = 94_500 (-500) => live R:R = 3.0!
+        data.drawings = vec![CanvasDrawing {
+            id: "pos-3pt".to_owned(),
+            kind: DrawingKind::LongPosition,
+            points: vec![
+                ChartPoint { time_ms: b10.time_ms, price: 95_000.0 },
+                ChartPoint { time_ms: b30.time_ms, price: 96_500.0 },
+                ChartPoint { time_ms: b30.time_ms, price: 94_500.0 },
+            ],
+            color_hex: 0x089981,
+            label: None,
+            locked: false,
+        }];
+
+        let axis = data.compute_axis_summary();
+        let proj = ChartProj::normalized(&data, &axis);
+        let (_, _, _, _, _, rr) =
+            position_zone_bounds(&proj, &data.bars, &data.drawings.first().unwrap().points, true)
+                .unwrap();
+        assert!((rr - 3.0).abs() < 1e-6, "expected live 3:1 R:R, got {rr}");
+
+        // Hit-test the 3rd anchor (Stop Loss at index 2)
+        let sl_pt = proj.project_point(
+            &data.bars,
+            *data.drawings.first().unwrap().points.get(2).unwrap(),
+        );
+        let anchor_hit = hit_test_anchor(&data, sl_pt.0, sl_pt.1).expect("should hit SL anchor");
+        assert_eq!(anchor_hit.drawing_id, "pos-3pt");
+        assert_eq!(anchor_hit.anchor_index, 2);
     }
 }

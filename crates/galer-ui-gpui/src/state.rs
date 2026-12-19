@@ -34,6 +34,12 @@ pub enum PopoverKind {
     WorkflowsModal,
     CommandPalette,
     TrayPopover,
+    /// Indicator parameter & style editor popover for a specific attached indicator slug.
+    IndicatorParamsPopover(String),
+    /// Provider sign-in method selector dropdown inside Agent Settings.
+    ProviderSignInMenu(String),
+    /// T3-style GitHub Releases Auto-Update popover anchored under the topbar update pill.
+    UpdatePopover,
 }
 
 /// Which editable text input currently holds keyboard focus.
@@ -70,6 +76,18 @@ pub enum InputTarget {
     ProviderCustomModelSlug,
     ProviderEnvKey,
     ProviderEnvValue,
+    ThreadSearch,
+    ThreadRename,
+    DrawingLabelEdit,
+    WatchlistNewName,
+    WatchlistRename,
+    OrderStopPrice,
+    OrderTrailingBps,
+    IndicatorPeriod,
+    IndicatorFastPeriod,
+    IndicatorSlowPeriod,
+    IndicatorSignalPeriod,
+    IndicatorStdDev,
 }
 
 /// Active sub-view inside the T3-style Agentic Quant control panel.
@@ -305,10 +323,122 @@ pub struct CompareOverlay {
     pub closes: Vec<f64>,
 }
 
-/// Holds live text buffers for all editable GPUI inputs across panels & modals.
+/// Right-click context menu state anchored to chart canvas or workspace tab.
+#[derive(Debug, Clone)]
+pub enum ContextMenuState {
+    ChartCanvas {
+        x: f32,
+        y: f32,
+        cell_idx: usize,
+        price: f64,
+        time_ms: i64,
+    },
+    WorkspaceTab {
+        x: f32,
+        y: f32,
+        tab_id: String,
+    },
+}
+
+/// Active sub-tab in the Strategy Backtester bottom drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrategyTesterTab {
+    #[default]
+    Overview,
+    Performance,
+    Trades,
+}
+
+impl StrategyTesterTab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Performance, Self::Trades];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Performance => "Performance",
+            Self::Trades => "Trades",
+        }
+    }
+}
+
+/// Active interactive vector drawing drag operation on the chart canvas.
+#[derive(Debug, Clone)]
+pub enum DrawingDragMode {
+    Move {
+        drawing_id: String,
+        cell_idx: usize,
+        last_time_ms: i64,
+        last_price: f64,
+    },
+    ResizeAnchor {
+        drawing_id: String,
+        cell_idx: usize,
+        anchor_index: usize,
+    },
+}
+
+/// Kind of autocomplete token currently being edited in the T3 Quant Composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerAutocompleteKind {
+    Slash,
+    Mention,
+}
+
+/// One candidate suggestion in the Quant Composer `/` slash or `@` symbol popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerAutocompleteItem {
+    pub kind: ComposerAutocompleteKind,
+    pub insert: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Clamps `idx` to a valid UTF-8 character boundary within `s`.
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i = i.saturating_sub(1);
+    }
+    i
+}
+
+/// Returns the previous UTF-8 character boundary strictly before `idx` (or 0).
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = clamp_char_boundary(s, idx);
+    if i == 0 {
+        return 0;
+    }
+    i = i.saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i = i.saturating_sub(1);
+    }
+    i
+}
+
+/// Returns the next UTF-8 character boundary strictly after `idx` (or `s.len()`).
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = clamp_char_boundary(s, idx);
+    if i >= s.len() {
+        return s.len();
+    }
+    i = i.saturating_add(1);
+    while i < s.len() && !s.is_char_boundary(i) {
+        i = i.saturating_add(1);
+    }
+    i
+}
+
+/// Holds live text buffers, UTF-8 caret offsets, select-all state, undo stacks, and
+/// prompt history for all editable GPUI inputs across panels & modals.
 #[derive(Debug, Clone)]
 pub struct InputStore {
     pub buffers: BTreeMap<InputTarget, String>,
+    pub carets: BTreeMap<InputTarget, usize>,
+    pub select_all_active: BTreeMap<InputTarget, bool>,
+    pub undo_stacks: BTreeMap<InputTarget, Vec<String>>,
+    pub prompt_history: Vec<String>,
+    pub prompt_history_idx: Option<usize>,
+    pub prompt_draft_before_history: String,
 }
 
 impl Default for InputStore {
@@ -318,12 +448,22 @@ impl Default for InputStore {
         buffers.insert(InputTarget::OrderLimitPrice, "".to_owned());
         buffers.insert(InputTarget::OrderStopLoss, "".to_owned());
         buffers.insert(InputTarget::OrderTakeProfit, "".to_owned());
+        buffers.insert(InputTarget::OrderStopPrice, "".to_owned());
+        buffers.insert(InputTarget::OrderTrailingBps, "50".to_owned());
         buffers.insert(InputTarget::AlertPrice, "".to_owned());
         buffers.insert(InputTarget::AlertMessage, "Price alert triggered".to_owned());
         buffers.insert(InputTarget::JournalNote, "".to_owned());
         buffers.insert(InputTarget::TemplateName, "My Setup".to_owned());
         buffers.insert(InputTarget::WorkspaceName, "Quant Desk".to_owned());
-        Self { buffers }
+        Self {
+            buffers,
+            carets: BTreeMap::new(),
+            select_all_active: BTreeMap::new(),
+            undo_stacks: BTreeMap::new(),
+            prompt_history: Vec::new(),
+            prompt_history_idx: None,
+            prompt_draft_before_history: String::new(),
+        }
     }
 }
 
@@ -332,22 +472,312 @@ impl InputStore {
         self.buffers.get(&target).map_or("", String::as_str)
     }
 
+    pub fn caret(&self, target: InputTarget) -> usize {
+        let s = self.get(target);
+        match self.carets.get(&target).copied() {
+            Some(c) => clamp_char_boundary(s, c),
+            None => s.len(),
+        }
+    }
+
+    pub fn set_caret(&mut self, target: InputTarget, byte_idx: usize) {
+        let clamped = clamp_char_boundary(self.get(target), byte_idx);
+        self.carets.insert(target, clamped);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn is_selected_all(&self, target: InputTarget) -> bool {
+        self.select_all_active.get(&target).copied().unwrap_or(false) && !self.get(target).is_empty()
+    }
+
+    pub fn select_all(&mut self, target: InputTarget) {
+        let len = self.get(target).len();
+        self.carets.insert(target, len);
+        self.select_all_active.insert(target, len > 0);
+    }
+
+    pub fn clear_selection(&mut self, target: InputTarget) {
+        self.select_all_active.insert(target, false);
+    }
+
+    fn push_undo_snapshot(&mut self, target: InputTarget) {
+        let current = self.get(target).to_owned();
+        let stack = self.undo_stacks.entry(target).or_default();
+        if stack.last().is_some_and(|prev| prev == &current) {
+            return;
+        }
+        stack.push(current);
+        if stack.len() > 64 {
+            let excess = stack.len().saturating_sub(64);
+            let _ = stack.drain(0..excess);
+        }
+    }
+
     pub fn set(&mut self, target: InputTarget, value: impl Into<String>) {
-        self.buffers.insert(target, value.into());
+        let val = value.into();
+        let len = val.len();
+        self.buffers.insert(target, val);
+        self.carets.insert(target, len);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn insert_at_caret(&mut self, target: InputTarget, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot(target);
+        let replace_all = self.is_selected_all(target);
+        let pos = if replace_all { 0 } else { self.caret(target) };
+        let buf = self.buffers.entry(target).or_default();
+        if replace_all {
+            buf.clear();
+        }
+        let safe_pos = clamp_char_boundary(buf, pos);
+        buf.insert_str(safe_pos, s);
+        let next_pos = safe_pos.saturating_add(s.len());
+        self.carets.insert(target, next_pos);
+        self.select_all_active.insert(target, false);
+        if target == InputTarget::QuantPrompt {
+            self.prompt_history_idx = None;
+        }
     }
 
     pub fn push_str(&mut self, target: InputTarget, s: &str) {
-        self.buffers.entry(target).or_default().push_str(s);
+        self.insert_at_caret(target, s);
+    }
+
+    pub fn backspace_at_caret(&mut self, target: InputTarget) {
+        if self.is_selected_all(target) {
+            self.push_undo_snapshot(target);
+            self.clear(target);
+            return;
+        }
+        let pos = self.caret(target);
+        if pos == 0 {
+            return;
+        }
+        self.push_undo_snapshot(target);
+        let buf = self.buffers.entry(target).or_default();
+        let safe_pos = clamp_char_boundary(buf, pos);
+        let prev = prev_char_boundary(buf, safe_pos);
+        if prev < safe_pos {
+            let _ = buf.drain(prev..safe_pos);
+            self.carets.insert(target, prev);
+        }
+        self.select_all_active.insert(target, false);
+        if target == InputTarget::QuantPrompt {
+            self.prompt_history_idx = None;
+        }
+    }
+
+    pub fn delete_forward_at_caret(&mut self, target: InputTarget) {
+        if self.is_selected_all(target) {
+            self.push_undo_snapshot(target);
+            self.clear(target);
+            return;
+        }
+        let pos = self.caret(target);
+        let len = self.get(target).len();
+        if pos >= len {
+            return;
+        }
+        self.push_undo_snapshot(target);
+        let buf = self.buffers.entry(target).or_default();
+        let safe_pos = clamp_char_boundary(buf, pos);
+        let next = next_char_boundary(buf, safe_pos);
+        if safe_pos < next {
+            let _ = buf.drain(safe_pos..next);
+            self.carets.insert(target, safe_pos);
+        }
+        self.select_all_active.insert(target, false);
     }
 
     pub fn pop_char(&mut self, target: InputTarget) {
-        if let Some(buf) = self.buffers.get_mut(&target) {
-            let _ = buf.pop();
-        }
+        self.backspace_at_caret(target);
     }
 
     pub fn clear(&mut self, target: InputTarget) {
         self.buffers.insert(target, String::new());
+        self.carets.insert(target, 0);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn undo(&mut self, target: InputTarget) -> bool {
+        let Some(prev) = self.undo_stacks.get_mut(&target).and_then(Vec::pop) else {
+            return false;
+        };
+        let len = prev.len();
+        self.buffers.insert(target, prev);
+        self.carets.insert(target, len);
+        self.select_all_active.insert(target, false);
+        true
+    }
+
+    pub fn move_left(&mut self, target: InputTarget) {
+        let next = if self.is_selected_all(target) {
+            0
+        } else {
+            let cur = self.caret(target);
+            prev_char_boundary(self.get(target), cur)
+        };
+        self.carets.insert(target, next);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn move_right(&mut self, target: InputTarget) {
+        let next = if self.is_selected_all(target) {
+            self.get(target).len()
+        } else {
+            let cur = self.caret(target);
+            next_char_boundary(self.get(target), cur)
+        };
+        self.carets.insert(target, next);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn move_home(&mut self, target: InputTarget, multiline: bool) {
+        let next = if multiline {
+            let s = self.get(target);
+            let cur = self.caret(target);
+            s.get(..cur)
+                .and_then(|prefix| prefix.rfind('\n'))
+                .map_or(0, |nl| nl.saturating_add(1))
+        } else {
+            0
+        };
+        self.carets.insert(target, next);
+        self.select_all_active.insert(target, false);
+    }
+
+    pub fn move_end(&mut self, target: InputTarget, multiline: bool) {
+        let s = self.get(target);
+        let next = if multiline {
+            let cur = self.caret(target);
+            s.get(cur..)
+                .and_then(|suffix| suffix.find('\n'))
+                .map_or(s.len(), |rel| cur.saturating_add(rel))
+        } else {
+            s.len()
+        };
+        self.carets.insert(target, next);
+        self.select_all_active.insert(target, false);
+    }
+
+    /// Moves the caret one line up inside a multiline buffer. Returns `false` if already on line 0.
+    pub fn move_up(&mut self, target: InputTarget) -> bool {
+        let s = self.get(target);
+        let cur = self.caret(target);
+        let Some(prefix) = s.get(..cur) else {
+            return false;
+        };
+        let Some(cur_line_nl) = prefix.rfind('\n') else {
+            return false;
+        };
+        let col_chars = prefix
+            .get(cur_line_nl.saturating_add(1)..)
+            .map_or(0, |seg| seg.chars().count());
+        let prev_line_start = prefix
+            .get(..cur_line_nl)
+            .and_then(|before| before.rfind('\n'))
+            .map_or(0, |nl| nl.saturating_add(1));
+        let prev_line = s.get(prev_line_start..cur_line_nl).unwrap_or("");
+        let target_offset = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(prev_line.len(), |(byte_i, _)| byte_i);
+        self.carets
+            .insert(target, prev_line_start.saturating_add(target_offset));
+        self.select_all_active.insert(target, false);
+        true
+    }
+
+    /// Moves the caret one line down inside a multiline buffer. Returns `false` if already on last line.
+    pub fn move_down(&mut self, target: InputTarget) -> bool {
+        let s = self.get(target);
+        let cur = self.caret(target);
+        let Some(suffix) = s.get(cur..) else {
+            return false;
+        };
+        let Some(rel_nl) = suffix.find('\n') else {
+            return false;
+        };
+        let cur_line_start = s
+            .get(..cur)
+            .and_then(|p| p.rfind('\n'))
+            .map_or(0, |nl| nl.saturating_add(1));
+        let col_chars = s
+            .get(cur_line_start..cur)
+            .map_or(0, |seg| seg.chars().count());
+        let next_line_start = cur.saturating_add(rel_nl).saturating_add(1);
+        let next_line_end = s
+            .get(next_line_start..)
+            .and_then(|rest| rest.find('\n'))
+            .map_or(s.len(), |rel| next_line_start.saturating_add(rel));
+        let next_line = s.get(next_line_start..next_line_end).unwrap_or("");
+        let target_offset = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(next_line.len(), |(byte_i, _)| byte_i);
+        self.carets
+            .insert(target, next_line_start.saturating_add(target_offset));
+        self.select_all_active.insert(target, false);
+        true
+    }
+
+    pub fn record_prompt_history(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_owned());
+            if self.prompt_history.len() > 64 {
+                let excess = self.prompt_history.len().saturating_sub(64);
+                let _ = self.prompt_history.drain(0..excess);
+            }
+        }
+        self.prompt_history_idx = None;
+        self.prompt_draft_before_history.clear();
+    }
+
+    pub fn history_prev(&mut self) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.prompt_history_idx {
+            None => {
+                self.prompt_draft_before_history = self.get(InputTarget::QuantPrompt).to_owned();
+                self.prompt_history.len().saturating_sub(1)
+            }
+            Some(0) => 0,
+            Some(i) => i.saturating_sub(1),
+        };
+        if let Some(entry) = self.prompt_history.get(next_idx).cloned() {
+            self.prompt_history_idx = Some(next_idx);
+            self.set(InputTarget::QuantPrompt, entry);
+            return true;
+        }
+        false
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        let Some(cur_idx) = self.prompt_history_idx else {
+            return false;
+        };
+        if cur_idx.saturating_add(1) < self.prompt_history.len() {
+            let next_idx = cur_idx.saturating_add(1);
+            if let Some(entry) = self.prompt_history.get(next_idx).cloned() {
+                self.prompt_history_idx = Some(next_idx);
+                self.set(InputTarget::QuantPrompt, entry);
+                return true;
+            }
+        } else {
+            self.prompt_history_idx = None;
+            let draft = self.prompt_draft_before_history.clone();
+            self.set(InputTarget::QuantPrompt, draft);
+            return true;
+        }
+        false
     }
 }
 
@@ -392,6 +822,11 @@ impl AlertConditionKind {
 pub struct OrderTicketState {
     pub kind: OrderKind,
     pub side_buy: bool,
+    pub stop_limit_mode: bool,
+    pub trailing_stop_mode: bool,
+    pub tif: String,
+    pub reduce_only: bool,
+    pub post_only: bool,
 }
 
 impl Default for OrderTicketState {
@@ -399,6 +834,69 @@ impl Default for OrderTicketState {
         Self {
             kind: OrderKind::Market,
             side_buy: true,
+            stop_limit_mode: false,
+            trailing_stop_mode: false,
+            tif: "GTC".to_owned(),
+            reduce_only: false,
+            post_only: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputStore, InputTarget};
+
+    #[test]
+    fn caret_multiline_navigation_insert_delete_and_undo_work() {
+        let mut store = InputStore::default();
+        store.insert_at_caret(InputTarget::QuantPrompt, "hello world");
+        assert_eq!(store.get(InputTarget::QuantPrompt), "hello world");
+        assert_eq!(store.caret(InputTarget::QuantPrompt), 11);
+
+        // Move left 5 chars and insert middle text
+        for _ in 0..5 {
+            store.move_left(InputTarget::QuantPrompt);
+        }
+        store.insert_at_caret(InputTarget::QuantPrompt, "rust ");
+        assert_eq!(store.get(InputTarget::QuantPrompt), "hello rust world");
+
+        // Undo restores prior text cleanly
+        assert!(store.undo(InputTarget::QuantPrompt));
+        assert_eq!(store.get(InputTarget::QuantPrompt), "hello world");
+
+        // Multiline up/down navigation
+        store.set(InputTarget::PineEditor, "line1\nline2\nline3");
+        assert_eq!(store.caret(InputTarget::PineEditor), 17);
+        assert!(store.move_up(InputTarget::PineEditor));
+        assert_eq!(store.caret(InputTarget::PineEditor), 11);
+        assert!(store.move_up(InputTarget::PineEditor));
+        assert_eq!(store.caret(InputTarget::PineEditor), 5);
+        assert!(!store.move_up(InputTarget::PineEditor));
+        assert!(store.move_down(InputTarget::PineEditor));
+        assert_eq!(store.caret(InputTarget::PineEditor), 11);
+
+        // Select-all + type overwrites cleanly
+        store.select_all(InputTarget::QuantPrompt);
+        assert!(store.is_selected_all(InputTarget::QuantPrompt));
+        store.insert_at_caret(InputTarget::QuantPrompt, "fresh");
+        assert_eq!(store.get(InputTarget::QuantPrompt), "fresh");
+    }
+
+    #[test]
+    fn prompt_history_navigates_and_restores_draft() {
+        let mut store = InputStore::default();
+        store.record_prompt_history("analyze BTC 15m");
+        store.record_prompt_history("/swarm NVDA");
+        store.set(InputTarget::QuantPrompt, "draft in progress");
+
+        assert!(store.history_prev());
+        assert_eq!(store.get(InputTarget::QuantPrompt), "/swarm NVDA");
+        assert!(store.history_prev());
+        assert_eq!(store.get(InputTarget::QuantPrompt), "analyze BTC 15m");
+        assert!(store.history_next());
+        assert_eq!(store.get(InputTarget::QuantPrompt), "/swarm NVDA");
+        assert!(store.history_next());
+        assert_eq!(store.get(InputTarget::QuantPrompt), "draft in progress");
     }
 }
