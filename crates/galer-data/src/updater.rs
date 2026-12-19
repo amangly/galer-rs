@@ -652,8 +652,167 @@ fn updater_http_agent(current_version: &str, timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+/// Extracts a valid release tag (e.g. `"v0.1.3"`) from a GitHub `/releases/tag/<tag>`
+/// redirect URL, ignoring query parameters, fragments, and trailing slashes.
+pub fn parse_redirect_release_tag(final_url: &str) -> Option<String> {
+    let stripped = final_url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let marker = "/releases/tag/";
+    let idx = stripped.find(marker)?;
+    let tail = stripped.get(idx.saturating_add(marker.len())..)?;
+    let tag = tail.split('/').next()?.trim();
+    if tag.is_empty() || tag.contains("..") || parse_semver(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+/// Builds a fallback [`AvailableRelease`] directly from a GitHub release tag when
+/// `api.github.com` returns HTTP 403/429 rate-limit responses.
+fn build_fallback_release_for_target(
+    repo_clean: &str,
+    tag_name: &str,
+    clean_current: &str,
+    sha256sums_text: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
+) -> Option<AvailableRelease> {
+    let latest_version = tag_name
+        .strip_prefix('v')
+        .or_else(|| tag_name.strip_prefix('V'))
+        .unwrap_or(tag_name)
+        .to_owned();
+    if !is_version_newer(&latest_version, clean_current) {
+        return None;
+    }
+
+    let dl_base = format!("https://github.com/{repo_clean}/releases/download/{tag_name}");
+    let release_url = format!("https://github.com/{repo_clean}/releases/tag/{tag_name}");
+
+    let (installer_name, installer_url, portable_url) = if target_os == "macos" {
+        let arch_label = match target_arch {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            _ => "universal",
+        };
+        let arch_name = format!("GALER-{latest_version}-macos-{arch_label}.dmg");
+        let universal_name = format!("GALER-{latest_version}-macos-universal.dmg");
+        let chosen_name = match sha256sums_text {
+            Some(sums)
+                if parse_sha256sums(sums, &arch_name).is_none()
+                    && parse_sha256sums(sums, &universal_name).is_some() =>
+            {
+                universal_name
+            }
+            _ => arch_name,
+        };
+        let url = format!("{dl_base}/{chosen_name}");
+        (chosen_name, url, None)
+    } else {
+        let name = format!("GALER-Setup-{latest_version}-x64.exe");
+        let url = format!("{dl_base}/{name}");
+        let portable = Some(format!(
+            "{dl_base}/GALER-{latest_version}-windows-x64-portable.zip"
+        ));
+        (name, url, portable)
+    };
+
+    let installer_sha256 =
+        sha256sums_text.and_then(|sums| parse_sha256sums(sums, &installer_name));
+
+    Some(AvailableRelease {
+        current_version: clean_current.to_owned(),
+        latest_version: latest_version.clone(),
+        release_name: format!("GALER v{latest_version}"),
+        release_notes: format!(
+            "GALER v{latest_version} is available on GitHub Releases (discovered via direct release redirect)."
+        ),
+        release_url,
+        installer_url,
+        installer_name,
+        installer_sha256,
+        portable_url,
+        published_at: String::new(),
+    })
+}
+
+fn check_github_release_via_redirect_fallback(
+    agent: &ureq::Agent,
+    repo_clean: &str,
+    clean_current: &str,
+) -> UpdateStatus {
+    let web_latest = format!("https://github.com/{repo_clean}/releases/latest");
+    let resp = match agent.get(&web_latest).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => {
+            return UpdateStatus::UpToDate {
+                current_version: clean_current.to_owned(),
+                checked_at_ms: now_ms(),
+            };
+        }
+        Err(err) => {
+            return UpdateStatus::Error(format!("Update check fallback failed: {err}"));
+        }
+    };
+
+    let final_url = resp.get_url().to_owned();
+    let Some(tag_name) = parse_redirect_release_tag(&final_url) else {
+        return UpdateStatus::UpToDate {
+            current_version: clean_current.to_owned(),
+            checked_at_ms: now_ms(),
+        };
+    };
+
+    let latest_version = tag_name
+        .strip_prefix('v')
+        .or_else(|| tag_name.strip_prefix('V'))
+        .unwrap_or(&tag_name);
+    if !is_version_newer(latest_version, clean_current) {
+        return UpdateStatus::UpToDate {
+            current_version: clean_current.to_owned(),
+            checked_at_ms: now_ms(),
+        };
+    }
+
+    let dl_base = format!("https://github.com/{repo_clean}/releases/download/{tag_name}");
+    let sums_candidates: [&str; 2] = if std::env::consts::OS == "macos" {
+        ["SHA256SUMS-macos.txt", "SHA256SUMS.txt"]
+    } else {
+        ["SHA256SUMS.txt", "SHA256SUMS-macos.txt"]
+    };
+    let sums_text = sums_candidates.iter().find_map(|fname| {
+        let sums_url = format!("{dl_base}/{fname}");
+        agent
+            .get(&sums_url)
+            .call()
+            .ok()
+            .and_then(|r| r.into_string().ok())
+    });
+
+    match build_fallback_release_for_target(
+        repo_clean,
+        &tag_name,
+        clean_current,
+        sums_text.as_deref(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) {
+        Some(release) => UpdateStatus::Available(release),
+        None => UpdateStatus::UpToDate {
+            current_version: clean_current.to_owned(),
+            checked_at_ms: now_ms(),
+        },
+    }
+}
+
 /// Checks GitHub Releases (`https://api.github.com/repos/{repo}/releases/latest`) for an update
-/// newer than `current_version`. Automatically fetches `SHA256SUMS.txt` when attached.
+/// newer than `current_version`. Automatically fetches `SHA256SUMS.txt` when attached, and falls
+/// back cleanly to `https://github.com/{repo}/releases/latest` redirect parsing on HTTP 403/429
+/// API rate-limit responses.
 pub fn check_github_release(repo: &str, current_version: &str) -> UpdateStatus {
     let repo_clean = repo.trim().trim_matches('/');
     if repo_clean.is_empty() {
@@ -678,6 +837,9 @@ pub fn check_github_release(repo: &str, current_version: &str) -> UpdateStatus {
                 current_version: clean_current,
                 checked_at_ms: now_ms(),
             };
+        }
+        Err(ureq::Error::Status(403 | 429, _)) => {
+            return check_github_release_via_redirect_fallback(&agent, repo_clean, &clean_current);
         }
         Err(err) => {
             return UpdateStatus::Error(format!("Update check failed: {err}"));
@@ -1018,5 +1180,91 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GALER-0.2.0-wi
 
         // Missing file fails cleanly without spawning a process
         assert!(launch_macos_update(Path::new("/nonexistent/GALER.dmg")).is_err());
+    }
+
+    #[test]
+    fn parse_redirect_release_tag_handles_valid_and_invalid_urls() {
+        assert_eq!(
+            parse_redirect_release_tag("https://github.com/amangly/galer-rs/releases/tag/v0.1.3")
+                .as_deref(),
+            Some("v0.1.3")
+        );
+        assert_eq!(
+            parse_redirect_release_tag(
+                "https://github.com/amangly/galer-rs/releases/tag/v0.2.0-rc.1/?utm=1#notes"
+            )
+            .as_deref(),
+            Some("v0.2.0-rc.1")
+        );
+        assert_eq!(
+            parse_redirect_release_tag("https://github.com/amangly/galer-rs/releases/tag/1.0.0/")
+                .as_deref(),
+            Some("1.0.0")
+        );
+        assert!(
+            parse_redirect_release_tag("https://github.com/amangly/galer-rs/releases").is_none()
+        );
+        assert!(
+            parse_redirect_release_tag("https://github.com/amangly/galer-rs/releases/tag/")
+                .is_none()
+        );
+        assert!(
+            parse_redirect_release_tag(
+                "https://github.com/amangly/galer-rs/releases/tag/not-a-version"
+            )
+            .is_none()
+        );
+
+        let sums = "\
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *GALER-Setup-0.2.0-x64.exe\n\
+248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1  GALER-0.2.0-macos-universal.dmg\n";
+
+        let win_rel = build_fallback_release_for_target(
+            "amangly/galer-rs",
+            "v0.2.0",
+            "0.1.2",
+            Some(sums),
+            "windows",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(win_rel.latest_version, "0.2.0");
+        assert_eq!(win_rel.installer_name, "GALER-Setup-0.2.0-x64.exe");
+        assert_eq!(
+            win_rel.installer_url,
+            "https://github.com/amangly/galer-rs/releases/download/v0.2.0/GALER-Setup-0.2.0-x64.exe"
+        );
+        assert_eq!(
+            win_rel.installer_sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        let mac_rel = build_fallback_release_for_target(
+            "amangly/galer-rs",
+            "v0.2.0",
+            "0.1.2",
+            Some(sums),
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert_eq!(mac_rel.installer_name, "GALER-0.2.0-macos-universal.dmg");
+        assert_eq!(
+            mac_rel.installer_sha256.as_deref(),
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+
+        // Same or older version yields None
+        assert!(
+            build_fallback_release_for_target(
+                "amangly/galer-rs",
+                "v0.1.2",
+                "0.1.2",
+                None,
+                "windows",
+                "x86_64"
+            )
+            .is_none()
+        );
     }
 }

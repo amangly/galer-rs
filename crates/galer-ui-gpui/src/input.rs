@@ -2,6 +2,9 @@
 
 use crate::GalerWorkstationView;
 use crate::chart::to_gpui_rgba;
+use crate::motion::{
+    SPRING_FOCUS, blinking_caret, focus_ring_shadow, hover_tint, interactive_icon_btn,
+};
 use crate::state::{
     AlertConditionKind, ComposerAutocompleteItem, ComposerAutocompleteKind, InputTarget,
     PopoverKind,
@@ -10,10 +13,11 @@ use galer_data::default_symbol_directory;
 use galer_drawings::catalog as drawing_catalog;
 use galer_indicators::library_catalog;
 use galer_theme::{Rgba8, ThemePalette};
-use galer_types::Timeframe;
+use galer_types::{ColorScheme, Timeframe};
 use gpui::{
-    ClipboardItem, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString, div,
-    prelude::*, px,
+    AnimationExt, AnimationPhase, ClipboardItem, Context, Div, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, SharedString, SpringAnimation, SpringAnimationElement, Stateful,
+    div, prelude::*, px,
 };
 use serde_json::json;
 
@@ -515,15 +519,59 @@ pub fn visual_move_vertical(
     Some(dst_line.start_byte.saturating_add(dst_off))
 }
 
-/// Renders one line of editable text with a real caret split at `line_caret_opt` and optional select-all highlight.
-fn render_editable_line_with_caret(
-    line: &str,
-    line_caret_opt: Option<usize>,
-    selected_all: bool,
+/// Applies a zero-layout-shift hover border lift + spring-animated focus border & soft accent glow.
+fn apply_input_focus_spring(
+    el: Stateful<Div>,
+    id: &'static str,
+    focused: bool,
+    pal: ThemePalette,
+) -> SpringAnimationElement<Stateful<Div>> {
+    let is_dark = pal.scheme == ColorScheme::Dark;
+    let rest_bg = to_gpui_rgba(pal.bg);
+    let focus_bg = to_gpui_rgba(pal.surface_elev);
+    let rest_border = to_gpui_rgba(pal.border);
+    let focus_border = to_gpui_rgba(pal.accent);
+    let hover_bg = to_gpui_rgba(hover_tint(pal.bg, pal));
+    let hover_border = to_gpui_rgba(pal.border_strong);
+    let max_glow = if is_dark { 0.30_f32 } else { 0.20_f32 };
+    let accent = pal.accent;
+
+    el.when(!focused, move |d| {
+        d.hover(move |s| s.bg(hover_bg).border_color(hover_border))
+    })
+    .with_spring(
+        SharedString::from(format!("{id}-focus-spring")),
+        SpringAnimation::new(SPRING_FOCUS)
+            .to(focused)
+            .with_epsilon(0.005),
+        move |box_el, phase: AnimationPhase| {
+            let bg = phase.interpolate_clamped(rest_bg, focus_bg);
+            let border = phase.interpolate_clamped(rest_border, focus_border);
+            let glow_alpha = phase.interpolate_clamped(0.0_f32, max_glow);
+            box_el
+                .bg(bg)
+                .border_color(border)
+                .shadow(focus_ring_shadow(accent, glow_alpha))
+        },
+    )
+}
+
+/// Visual styling parameters for an editable text line with blinking caret & selection highlight.
+#[derive(Debug, Clone, Copy)]
+struct EditableLineStyle {
     text_col: Rgba8,
     caret_col: Rgba8,
     sel_bg: Rgba8,
     caret_h: f32,
+}
+
+/// Renders one line of editable text with a real blinking caret split at `line_caret_opt` and optional select-all highlight.
+fn render_editable_line_with_caret(
+    caret_id_prefix: &'static str,
+    line: &str,
+    line_caret_opt: Option<usize>,
+    selected_all: bool,
+    style: EditableLineStyle,
 ) -> gpui::Div {
     let mut row = div().flex().items_center().min_w(px(0.0));
     if selected_all && !line.is_empty() {
@@ -531,8 +579,8 @@ fn render_editable_line_with_caret(
             div()
                 .rounded(px(2.0))
                 .px(px(1.0))
-                .bg(to_gpui_rgba(sel_bg))
-                .text_color(to_gpui_rgba(text_col))
+                .bg(to_gpui_rgba(style.sel_bg))
+                .text_color(to_gpui_rgba(style.text_col))
                 .child(line.to_owned()),
         );
     } else if let Some(caret_off) = line_caret_opt {
@@ -543,22 +591,32 @@ fn render_editable_line_with_caret(
         let before = line.get(..safe).unwrap_or("");
         let after = line.get(safe..).unwrap_or("");
         if !before.is_empty() {
-            row = row.child(div().text_color(to_gpui_rgba(text_col)).child(before.to_owned()));
+            row = row.child(
+                div()
+                    .text_color(to_gpui_rgba(style.text_col))
+                    .child(before.to_owned()),
+            );
         }
-        row = row.child(
-            div()
-                .w(px(1.5))
-                .h(px(caret_h))
-                .flex_shrink_0()
-                .bg(to_gpui_rgba(caret_col)),
-        );
+        row = row.child(blinking_caret(
+            SharedString::from(format!("{caret_id_prefix}-caret")),
+            style.caret_h,
+            style.caret_col,
+        ));
         if !after.is_empty() {
-            row = row.child(div().text_color(to_gpui_rgba(text_col)).child(after.to_owned()));
+            row = row.child(
+                div()
+                    .text_color(to_gpui_rgba(style.text_col))
+                    .child(after.to_owned()),
+            );
         }
     } else if line.is_empty() {
-        row = row.child(div().text_color(to_gpui_rgba(text_col)).child(" "));
+        row = row.child(div().text_color(to_gpui_rgba(style.text_col)).child(" "));
     } else {
-        row = row.child(div().text_color(to_gpui_rgba(text_col)).child(line.to_owned()));
+        row = row.child(
+            div()
+                .text_color(to_gpui_rgba(style.text_col))
+                .child(line.to_owned()),
+        );
     }
     row
 }
@@ -604,12 +662,11 @@ pub fn render_text_input(
                     .child("1"),
             );
             if focused {
-                empty_row = empty_row.child(
-                    div()
-                        .w(px(1.5))
-                        .h(px(13.0))
-                        .bg(to_gpui_rgba(pal.accent_bright)),
-                );
+                empty_row = empty_row.child(blinking_caret(
+                    SharedString::from(format!("{id}-empty-caret")),
+                    13.0,
+                    pal.accent_bright,
+                ));
             }
             empty_row = empty_row.child(
                 div()
@@ -664,40 +721,48 @@ pub fn render_text_input(
                             .child(format!("{line_num:>2}")),
                     )
                     .child(render_editable_line_with_caret(
+                        id,
                         line,
                         line_caret,
                         selected_all,
-                        pal.fg_bright,
-                        pal.accent_bright,
-                        sel_bg,
-                        13.0,
+                        EditableLineStyle {
+                            text_col: pal.fg_bright,
+                            caret_col: pal.accent_bright,
+                            sel_bg,
+                            caret_h: 13.0,
+                        },
                     ));
                 lines_col = lines_col.child(row);
             }
         }
 
-        return div()
-            .id(id)
-            .w_full()
-            .flex_1()
-            .min_h(px(96.0))
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .bg(to_gpui_rgba(bg_col))
-            .border_1()
-            .border_color(to_gpui_rgba(border_col))
-            .cursor_text()
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.focused_input = Some(target);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(lines_col);
+        return apply_input_focus_spring(
+            div()
+                .id(id)
+                .w_full()
+                .flex_1()
+                .min_h(px(96.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(to_gpui_rgba(bg_col))
+                .border_1()
+                .border_color(to_gpui_rgba(border_col))
+                .cursor_text()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focused_input = Some(target);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(lines_col),
+            id,
+            focused,
+            pal,
+        );
     }
 
     let mut content = div()
@@ -712,11 +777,12 @@ pub fn render_text_input(
     if is_empty {
         if focused {
             content = content.child(
-                div()
-                    .w(px(1.5))
-                    .h(px(14.0))
-                    .mr(px(2.0))
-                    .bg(to_gpui_rgba(pal.accent_bright)),
+                blinking_caret(
+                    SharedString::from(format!("{id}-empty-caret")),
+                    14.0,
+                    pal.accent_bright,
+                )
+                .map_element(|el| el.mr(px(2.0))),
             );
         }
         content = content.child(
@@ -726,13 +792,16 @@ pub fn render_text_input(
         );
     } else {
         content = content.child(render_editable_line_with_caret(
+            id,
             &text,
             focused.then_some(caret),
             selected_all,
-            pal.fg_bright,
-            pal.accent_bright,
-            sel_bg,
-            14.0,
+            EditableLineStyle {
+                text_col: pal.fg_bright,
+                caret_col: pal.accent_bright,
+                sel_bg,
+                caret_h: 14.0,
+            },
         ));
     }
 
@@ -762,28 +831,38 @@ pub fn render_text_input(
 
     if !is_empty {
         box_el = box_el.child(
-            div()
-                .id(SharedString::from(format!("{id}-clear")))
-                .px(px(3.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_gpui_rgba(pal.fg_muted))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.inputs.clear(target);
-                        sync_numeric_input(this, target);
-                        this.focused_input = Some(target);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .child("×"),
+            interactive_icon_btn(
+                div()
+                    .id(SharedString::from(format!("{id}-clear")))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_gpui_rgba(pal.fg_muted))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.inputs.clear(target);
+                            sync_numeric_input(this, target);
+                            this.focused_input = Some(target);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child("×"),
+                false,
+                pal,
+            ),
         );
     }
 
-    box_el
+    apply_input_focus_spring(box_el, id, focused, pal)
 }
 
 /// Borderless, transparent editable text input used inside unified T3 Code composer surfaces.
@@ -850,12 +929,12 @@ pub fn render_borderless_input(
             .h(px(19.5));
         if focused {
             row = row.child(
-                div()
-                    .w(px(1.5))
-                    .h(px(14.0))
-                    .mr(px(2.0))
-                    .flex_shrink_0()
-                    .bg(to_gpui_rgba(pal.fg_bright)),
+                blinking_caret(
+                    SharedString::from(format!("{id}-empty-caret")),
+                    14.0,
+                    pal.fg_bright,
+                )
+                .map_element(|el| el.mr(px(2.0))),
             );
         }
         row = row.child(
@@ -898,13 +977,16 @@ pub fn render_borderless_input(
                         }),
                     )
                     .child(render_editable_line_with_caret(
+                        id,
                         line_str,
                         line_caret,
                         selected_all,
-                        pal.fg_bright,
-                        pal.fg_bright,
-                        sel_bg,
-                        14.0,
+                        EditableLineStyle {
+                            text_col: pal.fg_bright,
+                            caret_col: pal.fg_bright,
+                            sel_bg,
+                            caret_h: 14.0,
+                        },
                     )),
             );
         }
@@ -935,13 +1017,16 @@ pub fn render_borderless_input(
                         }),
                     )
                     .child(render_editable_line_with_caret(
+                        id,
                         line,
                         line_caret,
                         selected_all,
-                        pal.fg_bright,
-                        pal.fg_bright,
-                        sel_bg,
-                        14.0,
+                        EditableLineStyle {
+                            text_col: pal.fg_bright,
+                            caret_col: pal.fg_bright,
+                            sel_bg,
+                            caret_h: 14.0,
+                        },
                     )),
             );
         }
@@ -996,11 +1081,12 @@ pub fn render_compact_input(
     if is_empty {
         if focused {
             inner = inner.child(
-                div()
-                    .w(px(1.5))
-                    .h(px(12.0))
-                    .mr(px(2.0))
-                    .bg(to_gpui_rgba(pal.accent_bright)),
+                blinking_caret(
+                    SharedString::from(format!("{id}-empty-caret")),
+                    12.0,
+                    pal.accent_bright,
+                )
+                .map_element(|el| el.mr(px(2.0))),
             );
         }
         inner = inner.child(
@@ -1010,37 +1096,45 @@ pub fn render_compact_input(
         );
     } else {
         inner = inner.child(render_editable_line_with_caret(
+            id,
             &text,
             focused.then_some(caret),
             selected_all,
-            pal.fg_bright,
-            pal.accent_bright,
-            sel_bg,
-            12.0,
+            EditableLineStyle {
+                text_col: pal.fg_bright,
+                caret_col: pal.accent_bright,
+                sel_bg,
+                caret_h: 12.0,
+            },
         ));
     }
 
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .flex_1()
-        .h(px(26.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .bg(to_gpui_rgba(bg_col))
-        .border_1()
-        .border_color(to_gpui_rgba(border_col))
-        .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                this.focused_input = Some(target);
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .child(inner)
+    apply_input_focus_spring(
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .flex_1()
+            .h(px(26.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .bg(to_gpui_rgba(bg_col))
+            .border_1()
+            .border_color(to_gpui_rgba(border_col))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.focused_input = Some(target);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(inner),
+        id,
+        focused,
+        pal,
+    )
 }
 
 /// Processes keyboard input when an `InputTarget` is focused (plus Model Picker keyboard navigation).

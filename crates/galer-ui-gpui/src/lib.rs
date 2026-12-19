@@ -18,6 +18,7 @@
 mod chart;
 mod icons;
 pub mod input;
+pub(crate) mod motion;
 mod panels;
 pub mod popovers;
 pub mod state;
@@ -2037,19 +2038,27 @@ impl GalerWorkstationView {
         for (idx, hex) in swatches.into_iter().enumerate() {
             let did = drw.id.clone();
             let active = drw.color_hex == hex;
+            let sw_col = Rgba8::from_hex(hex);
+            let sw_hover = motion::accent_hover(sw_col);
+            let sw_active = motion::accent_active(sw_col);
             sw_row = sw_row.child(
                 div()
                     .id(SharedString::from(format!("drw-sw-{idx}")))
                     .w(px(14.0))
                     .h(px(14.0))
                     .rounded(px(99.0))
-                    .bg(to_gpui_rgba(Rgba8::from_hex(hex)))
+                    .bg(to_gpui_rgba(sw_col))
                     .border_1()
                     .border_color(to_gpui_rgba(if active {
                         pal.fg_bright
                     } else {
                         pal.border
                     }))
+                    .hover(move |s| {
+                        s.bg(to_gpui_rgba(sw_hover))
+                            .border_color(to_gpui_rgba(pal.fg_bright))
+                    })
+                    .active(move |s| s.bg(to_gpui_rgba(sw_active)))
                     .cursor_pointer()
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -2069,13 +2078,14 @@ impl GalerWorkstationView {
         for (w_idx, lw) in [1.0_f32, 2.0, 3.0].into_iter().enumerate() {
             let did = drw.id.clone();
             let active = (cur_style.line_width - lw).abs() < 0.45;
-            bar = bar.child(
+            let lw_bg = if active { pal.fg_bright } else { pal.bg };
+            bar = bar.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("drw-lw-{w_idx}")))
                     .px(px(4.5))
                     .py(px(2.0))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
+                    .bg(to_gpui_rgba(lw_bg))
                     .text_size(px(9.5))
                     .font_family(MONO_FONT)
                     .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
@@ -2092,25 +2102,28 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(format!("{}px", lw as u32)),
-            );
+                lw_bg,
+                pal,
+            ));
         }
 
         // Line styles (Solid / Dashed / Dotted)
         for (s_idx, ls) in LineStyle::ALL.into_iter().enumerate() {
             let did = drw.id.clone();
             let active = cur_style.line_style == ls;
+            let ls_bg = if active { pal.fg_bright } else { pal.bg };
             let glyph = match ls {
                 LineStyle::Solid => "—",
                 LineStyle::Dashed => "--",
                 LineStyle::Dotted => "··",
             };
-            bar = bar.child(
+            bar = bar.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("drw-ls-{s_idx}")))
                     .px(px(4.5))
                     .py(px(2.0))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
+                    .bg(to_gpui_rgba(ls_bg))
                     .text_size(px(9.5))
                     .font_family(MONO_FONT)
                     .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
@@ -2127,7 +2140,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(glyph),
-            );
+                ls_bg,
+                pal,
+            ));
         }
 
         // Inline Label input
@@ -2143,13 +2158,14 @@ impl GalerWorkstationView {
         // Lock / Unlock
         let did_lock = drw.id.clone();
         let locked = drw.locked;
-        bar = bar.child(
+        let lock_bg = if locked { pal.selected_bg } else { pal.bg };
+        bar = bar.child(motion::interactive_pill(
             div()
                 .id("drw-tb-lock")
                 .px(px(6.0))
                 .py(px(2.5))
                 .rounded(px(4.0))
-                .bg(to_gpui_rgba(if locked { pal.selected_bg } else { pal.bg }))
+                .bg(to_gpui_rgba(lock_bg))
                 .text_size(px(10.0))
                 .text_color(to_gpui_rgba(if locked {
                     pal.flare_warm
@@ -2167,11 +2183,13 @@ impl GalerWorkstationView {
                     }),
                 )
                 .child(if locked { "Locked" } else { "Lock" }),
-        );
+            lock_bg,
+            pal,
+        ));
 
         // Clone / Duplicate drawing (undoable via `drawings:duplicate`)
         let did_clone = drw.id.clone();
-        bar = bar.child(
+        bar = bar.child(motion::interactive_pill(
             div()
                 .id("drw-tb-clone")
                 .px(px(6.0))
@@ -2193,11 +2211,13 @@ impl GalerWorkstationView {
                     }),
                 )
                 .child("Clone"),
-        );
+            pal.bg,
+            pal,
+        ));
 
         // Delete drawing
         let did_del = drw.id.clone();
-        bar = bar.child(
+        bar = bar.child(motion::interactive_pill(
             div()
                 .id("drw-tb-del")
                 .px(px(6.0))
@@ -2220,13 +2240,20 @@ impl GalerWorkstationView {
                     }),
                 )
                 .child("Delete"),
-        );
+            pal.bg,
+            pal,
+        ));
 
         // Close toolbar
-        bar = bar.child(
+        bar = bar.child(motion::interactive_pill(
             div()
                 .id("drw-tb-close")
-                .px(px(4.0))
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_size(px(11.0))
                 .text_color(to_gpui_rgba(pal.fg_muted))
                 .cursor_pointer()
@@ -2240,9 +2267,22 @@ impl GalerWorkstationView {
                     }),
                 )
                 .child("×"),
-        );
+            Rgba8::rgba(0, 0, 0, 0),
+            pal,
+        ));
 
-        Some(bar.into_any_element())
+        let anim_key = motion::fnv_hash_str(&drw.id);
+        let is_dark = pal.scheme == ColorScheme::Dark;
+        Some(
+            motion::animate_enter_y_elevated(
+                ("drw-tb-enter", anim_key),
+                -6.0,
+                motion::DUR_ENTER,
+                motion::surface_shadow_lg(is_dark),
+                bar,
+            )
+            .into_any_element(),
+        )
     }
 
     /// Renders floating right-click context menu for Chart Canvas or Workspace Tab.
@@ -2252,7 +2292,21 @@ impl GalerWorkstationView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let menu = self.context_menu.clone()?;
-        let hover_bg = pal.selected_bg;
+        let is_dark = pal.scheme == ColorScheme::Dark;
+        let ctx_key = match &menu {
+            ContextMenuState::ChartCanvas {
+                x, y, cell_idx, ..
+            } => motion::fnv_hash_str(&format!(
+                "canvas:{cell_idx}:{}:{}",
+                x.round() as i32,
+                y.round() as i32
+            )),
+            ContextMenuState::WorkspaceTab { x, y, tab_id } => motion::fnv_hash_str(&format!(
+                "tab:{tab_id}:{}:{}",
+                x.round() as i32,
+                y.round() as i32
+            )),
+        };
         type ContextMenuAction =
             Box<dyn Fn(&mut GalerWorkstationView, &mut Context<GalerWorkstationView>)>;
         let row_item = |id: &'static str,
@@ -2260,24 +2314,27 @@ impl GalerWorkstationView {
                         accent: Option<Rgba8>,
                         on_click: ContextMenuAction,
                         cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(5.0))
-                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
-                .text_size(px(11.5))
-                .text_color(to_gpui_rgba(accent.unwrap_or(pal.fg_bright)))
-                .cursor_pointer()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.context_menu = None;
-                        on_click(this, cx);
-                    }),
-                )
-                .child(label)
+            motion::interactive_row(
+                div()
+                    .id(id)
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(to_gpui_rgba(accent.unwrap_or(pal.fg_bright)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            on_click(this, cx);
+                        }),
+                    )
+                    .child(label),
+                pal.surface_elev,
+                pal,
+            )
         };
 
         let panel = match menu {
@@ -2504,6 +2561,14 @@ impl GalerWorkstationView {
                     ))
             }
         };
+
+        let panel = motion::animate_enter_y_elevated(
+            ("ctx-menu-in", ctx_key),
+            -6.0,
+            motion::DUR_ENTER,
+            motion::surface_shadow_lg(is_dark),
+            panel,
+        );
 
         Some(
             div()
@@ -5231,78 +5296,90 @@ impl GalerWorkstationView {
                     ),
             )
             // Elevated `✦ Quant` toggle pill matching Vela's exact header button
-            .child(
-                div()
-                    .id("hdr-quant-toggle")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(if quant_open {
-                        pal.selected_bg
-                    } else {
-                        pal.surface_elev
-                    }))
-                    .border_1()
-                    .border_color(to_gpui_rgba(if quant_open {
-                        pal.quant_text
-                    } else {
-                        pal.border
-                    }))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_gpui_rgba(pal.fg_bright))
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        this.dispatch_command("quant:toggle", json!({ "open": !quant_open }), cx);
-                    }))
-                    .child(icon(
-                        IconKind::Sparkle,
-                        12.0,
-                        to_gpui_rgba(if quant_open { pal.quant_text } else { pal.fg_soft }),
-                    ))
-                    .child("Quant"),
-            )
-            // Calm T3-style Workflows trigger with quiet dot indicator (zero loud borders)
+            .child({
+                let quant_bg = if quant_open {
+                    pal.selected_bg
+                } else {
+                    pal.surface_elev
+                };
+                let quant_border = if quant_open {
+                    pal.quant_text
+                } else {
+                    pal.border
+                };
+                motion::interactive_outlined(
+                    div()
+                        .id("hdr-quant-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(quant_bg))
+                        .border_1()
+                        .border_color(to_gpui_rgba(quant_border))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .cursor_pointer()
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            this.dispatch_command(
+                                "quant:toggle",
+                                json!({ "open": !quant_open }),
+                                cx,
+                            );
+                        }))
+                        .child(icon(
+                            IconKind::Sparkle,
+                            12.0,
+                            to_gpui_rgba(if quant_open { pal.quant_text } else { pal.fg_soft }),
+                        ))
+                        .child("Quant"),
+                    quant_bg,
+                    quant_border,
+                    pal,
+                )
+            })
+            // Calm T3-style Workflows trigger with quiet breathing dot indicator (zero loud borders)
             .child({
                 let wf_open = self.active_popover == Some(PopoverKind::WorkflowsModal);
+                let wf_bg = if wf_open { pal.surface_elev } else { pal.bg };
                 let counts = self.orchestrator.counts();
-                let mut btn = div()
-                    .id("hdr-workflows-toggle")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(if wf_open {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    }))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_gpui_rgba(if wf_open {
-                        pal.fg_bright
-                    } else {
-                        pal.fg_soft
-                    }))
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.open_popover(PopoverKind::WorkflowsModal, None, cx);
-                    }))
-                    .child(icon(
-                        IconKind::Workflow,
-                        12.0,
-                        to_gpui_rgba(if wf_open {
+                let mut btn = motion::interactive_pill(
+                    div()
+                        .id("hdr-workflows-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(wf_bg))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgba(if wf_open {
                             pal.fg_bright
                         } else {
-                            pal.fg_muted
-                        }),
-                    ))
-                    .child("Workflows");
+                            pal.fg_soft
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.open_popover(PopoverKind::WorkflowsModal, None, cx);
+                        }))
+                        .child(icon(
+                            IconKind::Workflow,
+                            12.0,
+                            to_gpui_rgba(if wf_open {
+                                pal.fg_bright
+                            } else {
+                                pal.fg_muted
+                            }),
+                        ))
+                        .child("Workflows"),
+                    wf_bg,
+                    pal,
+                );
                 if counts.needs_you > 0 {
                     btn = btn.child(
                         div()
@@ -5310,13 +5387,11 @@ impl GalerWorkstationView {
                             .items_center()
                             .gap(px(3.0))
                             .ml(px(2.0))
-                            .child(
-                                div()
-                                    .w(px(5.0))
-                                    .h(px(5.0))
-                                    .rounded(px(99.0))
-                                    .bg(to_gpui_rgba(Rgba8::rgb(234, 179, 8))),
-                            )
+                            .child(motion::pulsing_dot(
+                                "hdr-wf-pulse",
+                                6.0,
+                                Rgba8::rgb(234, 179, 8),
+                            ))
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
@@ -5332,28 +5407,54 @@ impl GalerWorkstationView {
         // Subtle separator before workspace tabs
         bar = bar.child(div().w(px(1.0)).h(px(16.0)).bg(to_gpui_rgba(pal.chrome_line)));
 
-        // Workspace tabs cleanly integrated into header bar (right-click context menu supported)
+        // Workspace tabs cleanly integrated into header bar (right-click context menu + Zed group hover-reveal close)
         for (idx, tab) in tabs.into_iter().enumerate() {
             let is_active = tab.id == active_id;
             let open_id = tab.id.clone();
             let close_id = tab.id.clone();
             let ctx_id = tab.id.clone();
-            bar = bar.child(
+            let tab_group = SharedString::from(format!("ws-tab-{idx}"));
+            let tab_bg = if is_active { pal.surface_elev } else { pal.bg };
+            let tab_border = if is_active { pal.border } else { pal.bg };
+            let close_btn = motion::interactive_pill(
                 div()
-                    .id(SharedString::from(format!("tab-{idx}")))
+                    .id(SharedString::from(format!("tab-x-{idx}")))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if is_active { pal.surface_elev } else { pal.bg }))
-                    .border_1()
-                    .border_color(to_gpui_rgba(if is_active {
-                        pal.border
-                    } else {
-                        pal.bg
+                    .justify_center()
+                    .when(!is_active, |el| {
+                        el.invisible()
+                            .group_hover(tab_group.clone(), |s| s.visible())
+                    })
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dispatch_command(
+                            "workspace:closeTab",
+                            json!({ "workspaceId": close_id }),
+                            cx,
+                        );
                     }))
+                    .child(icon(IconKind::Close, 10.0, to_gpui_rgba(pal.fg_muted))),
+                Rgba8::rgba(0, 0, 0, 0),
+                pal,
+            );
+            bar = bar.child(motion::interactive_outlined(
+                div()
+                    .id(SharedString::from(format!("tab-{idx}")))
+                    .group(tab_group)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(24.0))
+                    .pl(px(8.0))
+                    .pr(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(to_gpui_rgba(tab_bg))
+                    .border_1()
+                    .border_color(to_gpui_rgba(tab_border))
                     .text_size(px(11.5))
                     .text_color(to_gpui_rgba(if is_active {
                         pal.fg_bright
@@ -5381,26 +5482,19 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(tab.title)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tab-x-{idx}")))
-                            .flex()
-                            .items_center()
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.dispatch_command(
-                                    "workspace:closeTab",
-                                    json!({ "workspaceId": close_id }),
-                                    cx,
-                                );
-                            }))
-                            .child(icon(IconKind::Close, 10.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
-            );
+                    .child(close_btn),
+                tab_bg,
+                tab_border,
+                pal,
+            ));
         }
 
         let live = self.live_streaming;
-        bar.child(
+        let tray_open = self.active_popover == Some(PopoverKind::TrayPopover);
+        let tray_bg = if tray_open { pal.surface_elev } else { pal.bg };
+        let palette_open = self.active_popover == Some(PopoverKind::CommandPalette);
+        let palette_bg = if palette_open { pal.surface_elev } else { pal.bg };
+        bar.child(motion::interactive_pill(
             div()
                 .id("tab-new")
                 .px(px(6.0))
@@ -5413,7 +5507,9 @@ impl GalerWorkstationView {
                     this.dispatch_command("workspace:newTab", json!({}), cx);
                 }))
                 .child("+"),
-        )
+            pal.bg,
+            pal,
+        ))
         .child(
             div()
                 .id("hdr-drag-spacer")
@@ -5436,64 +5532,73 @@ impl GalerWorkstationView {
                 LiveBadgeTone::Reconnecting | LiveBadgeTone::Simulated => pal.flare_warm,
                 LiveBadgeTone::Paused => pal.fg_muted,
             };
-            div()
-                .id("hdr-live")
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .text_size(px(11.0))
-                .font_family(MONO_FONT)
-                .text_color(to_gpui_rgba(badge_col))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.set_live_streaming(!this.live_streaming, cx);
-                }))
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(99.0))
-                        .bg(to_gpui_rgba(badge_col)),
-                )
-                .child(live_lbl)
+            let status_dot = if matches!(badge_tone, LiveBadgeTone::Live | LiveBadgeTone::Reconnecting) {
+                motion::pulsing_dot("hdr-live-pulse", 6.0, badge_col).into_any_element()
+            } else {
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(99.0))
+                    .flex_shrink_0()
+                    .bg(to_gpui_rgba(badge_col))
+                    .into_any_element()
+            };
+            motion::interactive_pill(
+                div()
+                    .id("hdr-live")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .text_size(px(11.0))
+                    .font_family(MONO_FONT)
+                    .text_color(to_gpui_rgba(badge_col))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.set_live_streaming(!this.live_streaming, cx);
+                    }))
+                    .child(status_dot)
+                    .child(live_lbl),
+                pal.bg,
+                pal,
+            )
         })
-        .child(
+        .child(motion::interactive_pill(
             div()
                 .id("hdr-tray")
                 .px(px(7.0))
                 .py(px(3.0))
                 .rounded(px(5.0))
+                .bg(to_gpui_rgba(tray_bg))
                 .text_size(px(11.5))
-                .text_color(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::TrayPopover) {
-                        pal.fg_bright
-                    } else {
-                        pal.fg_muted
-                    },
-                ))
+                .text_color(to_gpui_rgba(if tray_open {
+                    pal.fg_bright
+                } else {
+                    pal.fg_muted
+                }))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.open_popover(PopoverKind::TrayPopover, None, cx);
                 }))
                 .child("Tray"),
-        )
-        .child(
+            tray_bg,
+            pal,
+        ))
+        .child(motion::interactive_pill(
             div()
                 .id("hdr-palette")
                 .px(px(7.0))
                 .py(px(3.0))
                 .rounded(px(5.0))
+                .bg(to_gpui_rgba(palette_bg))
                 .text_size(px(11.5))
-                .text_color(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::CommandPalette) {
-                        pal.fg_bright
-                    } else {
-                        pal.fg_muted
-                    },
-                ))
+                .text_color(to_gpui_rgba(if palette_open {
+                    pal.fg_bright
+                } else {
+                    pal.fg_muted
+                }))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.open_popover(
@@ -5504,8 +5609,10 @@ impl GalerWorkstationView {
                     this.dispatch_command("chart:actions", json!({}), cx);
                 }))
                 .child("Ctrl+K"),
-        )
-        .child(
+            palette_bg,
+            pal,
+        ))
+        .child(motion::interactive_icon_btn(
             div()
                 .id("tb-theme")
                 .w(px(26.0))
@@ -5523,9 +5630,11 @@ impl GalerWorkstationView {
                     14.0,
                     to_gpui_rgba(pal.fg_muted),
                 )),
-        )
+            false,
+            pal,
+        ))
         // Bright white pill matching Vela's Sign-in button geometry, repurposed for BYO-Subscription ACP!
-        .child(
+        .child(motion::interactive_primary_btn(
             div()
                 .id("hdr-acp-connect")
                 .h(px(26.0))
@@ -5543,7 +5652,8 @@ impl GalerWorkstationView {
                     this.open_popover(PopoverKind::ConnectAgentModal, None, cx);
                 }))
                 .child(format!("ACP · {ready_agents} Ready")),
-        )
+            pal.fg_bright,
+        ))
         // Compact T3-style GitHub Auto-Update pill (shown ONLY when Available/Downloading/ReadyToInstall)
         .children({
             let pill_spec: Option<(String, Rgba8, Rgba8)> = match &self.update_status {
@@ -5584,34 +5694,42 @@ impl GalerWorkstationView {
                 _ => None,
             };
             pill_spec.map(|(lbl, bg_c, fg_c)| {
-                div()
-                    .id("hdr-update-pill")
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(bg_c))
-                    .border_1()
-                    .border_color(to_gpui_rgba(fg_c))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .font_family(MONO_FONT)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgba(fg_c))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_popover(PopoverKind::UpdatePopover, None, cx);
-                        }),
-                    )
-                    .child(lbl)
+                let pill = motion::interactive_outlined(
+                    div()
+                        .id("hdr-update-pill")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(bg_c))
+                        .border_1()
+                        .border_color(to_gpui_rgba(fg_c))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(fg_c))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_popover(PopoverKind::UpdatePopover, None, cx);
+                            }),
+                        )
+                        .child(lbl),
+                    bg_c,
+                    fg_c,
+                    pal,
+                );
+                motion::animate_enter_y("hdr-update-enter", -4.0, Duration::from_millis(150), pill)
             })
         })
         .when(!cfg!(target_os = "macos"), |el| {
+            let win_active = motion::active_tint(pal.bg, pal);
+            let close_active = motion::accent_active(Rgba8::from_hex(0xE5484D));
             el.child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
                 // Native top-right window controls (Minimize, Maximize, Close — Windows/Linux)
                 .child(
@@ -5619,7 +5737,7 @@ impl GalerWorkstationView {
                         .flex()
                         .items_center()
                         .gap(px(2.0))
-                        .child(
+                        .child(motion::tactile_active(
                             div()
                                 .id("win-ctrl-min")
                                 .w(px(28.0))
@@ -5643,8 +5761,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("−"),
-                        )
-                        .child(
+                            win_active,
+                        ))
+                        .child(motion::tactile_active(
                             div()
                                 .id("win-ctrl-max")
                                 .w(px(28.0))
@@ -5668,8 +5787,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("□"),
-                        )
-                        .child(
+                            win_active,
+                        ))
+                        .child(motion::tactile_active(
                             div()
                                 .id("win-ctrl-close")
                                 .w(px(28.0))
@@ -5693,7 +5813,8 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("×"),
-                        ),
+                            close_active,
+                        )),
                 )
         })
     }
@@ -5727,6 +5848,52 @@ impl GalerWorkstationView {
         };
         let sep = || div().w(px(1.0)).h(px(18.0)).bg(to_gpui_rgba(pal.chrome_line));
 
+        let sym_bg = if self.active_popover == Some(PopoverKind::SymbolSearch) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let cmp_bg = if self.active_popover == Some(PopoverKind::CompareSymbol) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let tf_menu_bg = if self.active_popover == Some(PopoverKind::TimeframeMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let style_bg = if self.active_popover == Some(PopoverKind::ChartStyleMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let layout_bg = if self.active_popover == Some(PopoverKind::LayoutMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let ind_bg = if self.active_popover == Some(PopoverKind::IndicatorsModal) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let fav_ind_bg = if self.active_popover == Some(PopoverKind::FavoriteIndicatorsMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let tpl_bg = if self.active_popover == Some(PopoverKind::IndicatorTemplatesMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+        let ws_bg = if self.active_popover == Some(PopoverKind::WorkspacesMenu) {
+            pal.surface_elev
+        } else {
+            pal.bg
+        };
+
         let mut bar = div()
             .flex()
             .items_center()
@@ -5740,7 +5907,7 @@ impl GalerWorkstationView {
             .border_b_1()
             .border_color(to_gpui_rgba(pal.chrome_line))
             // 1. Searchable Symbol modal (`Search BTCUSDT`)
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("tb-symbol-search")
                     .flex()
@@ -5749,13 +5916,7 @@ impl GalerWorkstationView {
                     .h(px(28.0))
                     .px(px(8.0))
                     .rounded(px(6.0))
-                    .bg(to_gpui_rgba(
-                        if self.active_popover == Some(PopoverKind::SymbolSearch) {
-                            pal.surface_elev
-                        } else {
-                            pal.bg
-                        },
-                    ))
+                    .bg(to_gpui_rgba(sym_bg))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_rgba(pal.fg_bright))
@@ -5769,21 +5930,17 @@ impl GalerWorkstationView {
                     }))
                     .child(icon(IconKind::Search, 14.0, to_gpui_rgba(pal.fg_muted)))
                     .child(sym_short),
-            )
+                sym_bg,
+                pal,
+            ))
             // 2. Compare / add symbol (`PlusCircle`) -> CompareSymbol modal
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("tb-compare")
                     .w(px(26.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
-                    .bg(to_gpui_rgba(
-                        if self.active_popover == Some(PopoverKind::CompareSymbol) {
-                            pal.surface_elev
-                        } else {
-                            pal.bg
-                        },
-                    ))
+                    .bg(to_gpui_rgba(cmp_bg))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5796,7 +5953,9 @@ impl GalerWorkstationView {
                         );
                     }))
                     .child(icon(IconKind::PlusCircle, 15.0, to_gpui_rgba(pal.fg_muted))),
-            )
+                cmp_bg,
+                pal,
+            ))
             .child(sep());
 
         // 3. Pinned Timeframes inline + Custom Timeframe dropdown (`▾`)
@@ -5804,7 +5963,8 @@ impl GalerWorkstationView {
             let lbl = tf.label();
             let lbl_c = lbl.clone();
             let selected = tf == active_tf;
-            bar = bar.child(
+            let tf_bg = if selected { pal.surface_elev } else { pal.bg };
+            bar = bar.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("tb-tf-{lbl}")))
                     .flex()
@@ -5812,7 +5972,7 @@ impl GalerWorkstationView {
                     .h(px(26.0))
                     .px(px(6.0))
                     .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if selected { pal.surface_elev } else { pal.bg }))
+                    .bg(to_gpui_rgba(tf_bg))
                     .text_size(px(12.0))
                     .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(to_gpui_rgba(if selected { pal.fg_bright } else { pal.fg_muted }))
@@ -5825,10 +5985,12 @@ impl GalerWorkstationView {
                         );
                     }))
                     .child(lbl),
-            );
+                tf_bg,
+                pal,
+            ));
         }
 
-        bar.child(
+        bar.child(motion::interactive_pill(
             div()
                 .id("tb-tf-menu")
                 .flex()
@@ -5837,13 +5999,7 @@ impl GalerWorkstationView {
                 .h(px(26.0))
                 .px(px(5.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::TimeframeMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(tf_menu_bg))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.open_popover(
@@ -5853,9 +6009,11 @@ impl GalerWorkstationView {
                     );
                 }))
                 .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted))),
-        )
+            tf_menu_bg,
+            pal,
+        ))
         .child(sep())
-        .child(
+        .child(motion::interactive_pill(
             // 4. Price style dropdown (all 12 Vela chart styles)
             div()
                 .id("tb-style")
@@ -5865,13 +6023,7 @@ impl GalerWorkstationView {
                 .h(px(26.0))
                 .px(px(7.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::ChartStyleMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(style_bg))
                 .text_size(px(11.5))
                 .text_color(to_gpui_rgba(pal.fg_soft))
                 .cursor_pointer()
@@ -5881,9 +6033,11 @@ impl GalerWorkstationView {
                 .child(icon(IconKind::Candles, 15.0, to_gpui_rgba(pal.fg_bright)))
                 .child(active_style.label())
                 .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted))),
-        )
+            style_bg,
+            pal,
+        ))
         .child(sep())
-        .child(
+        .child(motion::interactive_pill(
             // 5. Layout grid + 6 Sync switches popover
             div()
                 .id("tb-layout")
@@ -5893,13 +6047,7 @@ impl GalerWorkstationView {
                 .h(px(26.0))
                 .px(px(7.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::LayoutMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(layout_bg))
                 .text_size(px(11.5))
                 .text_color(to_gpui_rgba(pal.fg_soft))
                 .cursor_pointer()
@@ -5909,9 +6057,11 @@ impl GalerWorkstationView {
                 .child(icon(IconKind::LayoutGrid, 14.0, to_gpui_rgba(pal.fg_soft)))
                 .child(active_layout.id())
                 .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted))),
-        )
+            layout_bg,
+            pal,
+        ))
         .child(sep())
-        .child(
+        .child(motion::interactive_pill(
             // 6. Indicators Library modal
             div()
                 .id("tb-indicators")
@@ -5921,13 +6071,7 @@ impl GalerWorkstationView {
                 .h(px(26.0))
                 .px(px(6.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::IndicatorsModal) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(ind_bg))
                 .text_size(px(11.5))
                 .text_color(to_gpui_rgba(pal.fg_soft))
                 .cursor_pointer()
@@ -5939,21 +6083,17 @@ impl GalerWorkstationView {
                     );
                 }))
                 .child(icon(IconKind::Indicators, 15.0, to_gpui_rgba(pal.fg_soft))),
-        )
-        .child(
+            ind_bg,
+            pal,
+        ))
+        .child(motion::interactive_pill(
             // Favorite indicators quick dropdown
             div()
                 .id("tb-fav-indicators")
                 .w(px(20.0))
                 .h(px(26.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::FavoriteIndicatorsMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(fav_ind_bg))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -5962,21 +6102,17 @@ impl GalerWorkstationView {
                     this.open_popover(PopoverKind::FavoriteIndicatorsMenu, None, cx);
                 }))
                 .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted))),
-        )
-        .child(
+            fav_ind_bg,
+            pal,
+        ))
+        .child(motion::interactive_pill(
             // Bookmark / saved indicator templates dropdown
             div()
                 .id("tb-bookmark")
                 .w(px(26.0))
                 .h(px(26.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::IndicatorTemplatesMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(tpl_bg))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -5985,8 +6121,10 @@ impl GalerWorkstationView {
                     this.open_popover(PopoverKind::IndicatorTemplatesMenu, None, cx);
                 }))
                 .child(icon(IconKind::Bookmark, 14.0, to_gpui_rgba(pal.fg_muted))),
-        )
-        .child(
+            tpl_bg,
+            pal,
+        ))
+        .child(motion::interactive_icon_btn(
             // 7. Interactive Bar Replay toggle
             div()
                 .id("tb-replay")
@@ -6014,9 +6152,11 @@ impl GalerWorkstationView {
                         pal.fg_muted
                     }),
                 )),
-        )
+            replay_active,
+            pal,
+        ))
         .child(sep())
-        .child(
+        .child(motion::interactive_icon_btn(
             // 8. Undo / Redo
             div()
                 .id("tb-undo")
@@ -6039,8 +6179,10 @@ impl GalerWorkstationView {
                         pal.fg_muted
                     }),
                 )),
-        )
-        .child(
+            false,
+            pal,
+        ))
+        .child(motion::interactive_icon_btn(
             div()
                 .id("tb-redo")
                 .w(px(26.0))
@@ -6062,8 +6204,10 @@ impl GalerWorkstationView {
                         pal.fg_muted
                     }),
                 )),
-        )
-        .child(
+            false,
+            pal,
+        ))
+        .child(motion::interactive_pill(
             // Workspaces popover
             div()
                 .id("tb-monitor")
@@ -6073,21 +6217,17 @@ impl GalerWorkstationView {
                 .h(px(26.0))
                 .px(px(6.0))
                 .rounded(px(5.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::WorkspacesMenu) {
-                        pal.surface_elev
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(ws_bg))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.open_popover(PopoverKind::WorkspacesMenu, None, cx);
                 }))
                 .child(icon(IconKind::Monitor, 14.0, to_gpui_rgba(pal.fg_muted)))
                 .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted))),
-        )
-        .child(
+            ws_bg,
+            pal,
+        ))
+        .child(motion::interactive_icon_btn(
             // Fullscreen / chart focus toggle
             div()
                 .id("tb-fullscreen")
@@ -6111,10 +6251,12 @@ impl GalerWorkstationView {
                     }
                 }))
                 .child(icon(IconKind::Fullscreen, 14.0, to_gpui_rgba(pal.fg_muted))),
-        )
+            false,
+            pal,
+        ))
         .child(div().flex_1())
-        // 9. Right-aligned `+ Trade` bordered pill matching `.lux-broker-button`
-        .child(
+        // 9. Right-aligned `+ Trade` primary button matching `.lux-broker-button`
+        .child(motion::interactive_primary_btn(
             div()
                 .id("tb-trade")
                 .h(px(28.0))
@@ -6133,7 +6275,8 @@ impl GalerWorkstationView {
                     this.dispatch_command("trading:open", json!({ "tab": "order" }), cx);
                 }))
                 .child("+ Trade"),
-        )
+            pal.surface_elev,
+        ))
     }
 
     /// Left `48px` Drawing Rail matching Vela's 7 tool groups + `— more` flyouts, Capture, Measure,
@@ -6151,50 +6294,70 @@ impl GalerWorkstationView {
         let mode = self.engine.workspace.drawing_mode;
         let collapsed = self.engine.workspace.drawing_rail_collapsed;
 
-        if collapsed {
-            return div()
-                .id("left-drawing-rail-collapsed")
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .items_center()
-                .justify_end()
-                .w(px(24.0))
-                .h_full()
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .pb(px(10.0))
-                .bg(to_gpui_rgba(pal.bg))
-                .border_r_1()
-                .border_color(to_gpui_rgba(pal.chrome_line))
-                .child(
-                    div()
-                        .id("dtb-expand")
-                        .cursor_pointer()
-                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.dispatch_command("drawings:toggleRail", json!({}), cx);
-                        }))
-                        .child(icon(IconKind::ExpandRight, 14.0, to_gpui_rgba(pal.fg_muted))),
-                );
-        }
-
-        let ptr_active = armed.is_none() && mode.is_none();
-        let mut rail = div()
+        let target_w = if collapsed { 24.0 } else { 48.0 };
+        let rail_shell = div()
             .id("left-drawing-rail")
             .flex()
             .flex_col()
             .flex_shrink_0()
             .items_center()
-            .w(px(48.0))
             .h_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .bg(to_gpui_rgba(pal.bg))
+            .border_r_1()
+            .border_color(to_gpui_rgba(pal.chrome_line));
+
+        if collapsed {
+            let expand_btn = motion::interactive_icon_btn(
+                div()
+                    .id("dtb-expand")
+                    .w(px(20.0))
+                    .h(px(26.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.dispatch_command("drawings:toggleRail", json!({}), cx);
+                    }))
+                    .child(icon(IconKind::ExpandRight, 14.0, to_gpui_rgba(pal.fg_muted))),
+                false,
+                pal,
+            );
+            let rail = rail_shell.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .w_full()
+                    .flex_1()
+                    .pb(px(10.0))
+                    .child(expand_btn),
+            );
+            return motion::spring_width_container(
+                "left-drawing-rail-spring",
+                target_w,
+                target_w,
+                rail,
+            );
+        }
+
+        let ptr_active = armed.is_none() && mode.is_none();
+        let mut rail_inner = div()
+            .id("left-drawing-rail-scroll")
+            .flex()
+            .flex_col()
+            .items_center()
+            .w(px(48.0))
+            .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
             .py(px(7.0))
             .gap(px(4.0))
-            .bg(to_gpui_rgba(pal.bg))
-            .border_r_1()
-            .border_color(to_gpui_rgba(pal.chrome_line))
-            .child(
+            .child(motion::interactive_icon_btn(
                 div()
                     .id("tool-pointer")
                     .w(px(34.0))
@@ -6218,7 +6381,9 @@ impl GalerWorkstationView {
                         16.0,
                         to_gpui_rgba(if ptr_active { pal.bg } else { pal.fg_muted }),
                     )),
-            );
+                ptr_active,
+                pal,
+            ));
 
         let catalog = drawing_catalog();
         let groups: [&str; 7] = [
@@ -6230,6 +6395,7 @@ impl GalerWorkstationView {
             "Text",
             "Icons",
         ];
+        let more_active = motion::active_tint(pal.bg, pal);
 
         for group_name in groups {
             let group_armed_id = armed.as_deref().and_then(|aid| {
@@ -6246,8 +6412,67 @@ impl GalerWorkstationView {
             let grp_owned = group_name.to_owned();
             let grp_owned_parent = group_name.to_owned();
             let display_ik = drawing_tool_icon(&arm_tid);
+            let grp_bg = if is_armed {
+                pal.fg_bright
+            } else if flyout_open {
+                pal.surface_elev
+            } else {
+                pal.bg
+            };
+            // Inactive parent arms its remembered child tool; clicking an already-active
+            // parent toggles its child tools flyout anchored right beside this row.
+            let parent_el = div()
+                .id(SharedString::from(format!("tool-grp-{group_name}")))
+                .w(px(29.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(to_gpui_rgba(grp_bg))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let anchor_y = (f32::from(ev.position.y) - 14.0).clamp(78.0, 340.0);
+                        if is_armed {
+                            this.drawing_flyout_anchor_y = Some(anchor_y);
+                            this.open_popover(
+                                PopoverKind::DrawingGroupFlyout(grp_owned_parent.clone()),
+                                Some(InputTarget::DrawingFlyoutSearch),
+                                cx,
+                            );
+                        } else {
+                            if matches!(
+                                this.active_popover,
+                                Some(PopoverKind::DrawingGroupFlyout(_))
+                            ) {
+                                this.active_popover = None;
+                                this.drawing_flyout_anchor_y = None;
+                                this.focused_input = None;
+                                this.inputs.clear(InputTarget::DrawingFlyoutSearch);
+                            }
+                            this.pending_drawing = None;
+                            this.pending_brush = None;
+                            this.pending_multi_points = None;
+                            this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
+                            this.dispatch_command("chart:setTool", json!({ "type": arm_tid }), cx);
+                        }
+                    }),
+                )
+                .child(icon(
+                    display_ik,
+                    15.0,
+                    to_gpui_rgba(if is_armed { pal.bg } else { pal.fg_muted }),
+                ));
+            let parent_btn = if is_armed {
+                motion::interactive_icon_btn(parent_el, true, pal)
+            } else {
+                motion::interactive_pill(parent_el, grp_bg, pal)
+            };
 
-            rail = rail.child(
+            rail_inner = rail_inner.child(
                 div()
                     .flex()
                     .items_center()
@@ -6255,73 +6480,8 @@ impl GalerWorkstationView {
                     .h(px(28.0))
                     .pl(px(4.0))
                     .gap(px(1.0))
-                    .child(
-                        // Inactive parent arms its remembered child tool; clicking an already-active
-                        // parent toggles its child tools flyout anchored right beside this row.
-                        div()
-                            .id(SharedString::from(format!("tool-grp-{group_name}")))
-                            .w(px(29.0))
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.0))
-                            .bg(to_gpui_rgba(if is_armed {
-                                pal.fg_bright
-                            } else if flyout_open {
-                                pal.surface_elev
-                            } else {
-                                pal.bg
-                            }))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let anchor_y =
-                                        (f32::from(ev.position.y) - 14.0).clamp(78.0, 340.0);
-                                    if is_armed {
-                                        this.drawing_flyout_anchor_y = Some(anchor_y);
-                                        this.open_popover(
-                                            PopoverKind::DrawingGroupFlyout(
-                                                grp_owned_parent.clone(),
-                                            ),
-                                            Some(InputTarget::DrawingFlyoutSearch),
-                                            cx,
-                                        );
-                                    } else {
-                                        if matches!(
-                                            this.active_popover,
-                                            Some(PopoverKind::DrawingGroupFlyout(_))
-                                        ) {
-                                            this.active_popover = None;
-                                            this.drawing_flyout_anchor_y = None;
-                                            this.focused_input = None;
-                                            this.inputs.clear(InputTarget::DrawingFlyoutSearch);
-                                        }
-                                        this.pending_drawing = None;
-                                        this.pending_brush = None;
-                                        this.pending_multi_points = None;
-                                        this.dispatch_command(
-                                            "chart:setMode",
-                                            json!({ "mode": null }),
-                                            cx,
-                                        );
-                                        this.dispatch_command(
-                                            "chart:setTool",
-                                            json!({ "type": arm_tid }),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            )
-                            .child(icon(
-                                display_ik,
-                                15.0,
-                                to_gpui_rgba(if is_armed { pal.bg } else { pal.fg_muted }),
-                            )),
-                    )
-                    .child(
+                    .child(parent_btn)
+                    .child(motion::tactile_active(
                         // Right-side `›` flyout opener anchored directly beside this parent row
                         div()
                             .id(SharedString::from(format!("tool-more-{group_name}")))
@@ -6359,7 +6519,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("›"),
-                    ),
+                        more_active,
+                    )),
             );
         }
 
@@ -6378,377 +6539,414 @@ impl GalerWorkstationView {
         } else {
             json!("eraser")
         };
+        let cap_active = mode == Some(DrawingMode::Capture);
+        let meas_active = mode == Some(DrawingMode::Measure);
+        let erase_active = mode == Some(DrawingMode::Eraser);
+        let snap_active =
+            snap != SnapMode::Off || self.active_popover == Some(PopoverKind::MagnetMenu);
 
-        rail.child(
-            div()
-                .w(px(22.0))
-                .h(px(1.0))
-                .my(px(2.0))
-                .bg(to_gpui_rgba(pal.border_faint)),
-        )
-        .child(
-            // Capture area for Quant (drag chart region -> analyze in ACP Quant)
-            div()
-                .id("tool-quant-capture")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if mode == Some(DrawingMode::Capture) {
-                    pal.selected_bg
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.pending_drawing = None;
-                    this.capture_rect = None;
-                    this.capture_dragging = false;
-                    this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
-                    this.dispatch_command("chart:setMode", json!({ "mode": next_capture }), cx);
-                }))
-                .child(icon(
-                    IconKind::CaptureFrame,
-                    15.0,
-                    to_gpui_rgba(if mode == Some(DrawingMode::Capture) {
-                        pal.quant_text
+        let rail_inner = rail_inner
+            .child(
+                div()
+                    .w(px(22.0))
+                    .h(px(1.0))
+                    .my(px(2.0))
+                    .bg(to_gpui_rgba(pal.border_faint)),
+            )
+            .child(motion::interactive_icon_btn(
+                // Capture area for Quant (drag chart region -> analyze in ACP Quant)
+                div()
+                    .id("tool-quant-capture")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if cap_active {
+                        pal.selected_bg
                     } else {
-                        pal.fg_muted
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .id("tool-measure")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if mode == Some(DrawingMode::Measure) {
-                    pal.fg_bright
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.pending_drawing = None;
-                    this.zoom_in_mode = false;
-                    this.zoom_box_rect = None;
-                    if mode == Some(DrawingMode::Measure) {
-                        this.measure_overlay = None;
-                    }
-                    this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
-                    this.dispatch_command("chart:setMode", json!({ "mode": next_measure }), cx);
-                }))
-                .child(icon(
-                    IconKind::Measure,
-                    16.0,
-                    to_gpui_rgba(if mode == Some(DrawingMode::Measure) {
                         pal.bg
-                    } else {
-                        pal.fg_muted
-                    }),
-                )),
-        )
-        .child(
-            // TradingView Magnifier Zoom-In (drag selection box on chart to zoom into bar range)
-            div()
-                .id("tool-zoom-in")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if self.zoom_in_mode {
-                    pal.fg_bright
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    let next = !this.zoom_in_mode;
-                    this.zoom_in_mode = next;
-                    this.zoom_box_rect = None;
-                    this.pending_drawing = None;
-                    if next {
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.pending_drawing = None;
+                        this.capture_rect = None;
+                        this.capture_dragging = false;
                         this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
-                        this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
-                        this.status_banner =
-                            "Zoom In: drag a box on the chart to zoom into that range".to_owned();
-                    } else {
-                        this.status_banner = "Exited Zoom In mode".to_owned();
-                    }
-                    cx.notify();
-                }))
-                .child(icon(
-                    IconKind::Search,
-                    14.5,
-                    to_gpui_rgba(if self.zoom_in_mode {
-                        pal.bg
-                    } else {
-                        pal.fg_muted
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .id("tool-eraser")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if mode == Some(DrawingMode::Eraser) {
-                    pal.fg_bright
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.pending_drawing = None;
-                    this.zoom_in_mode = false;
-                    this.zoom_box_rect = None;
-                    this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
-                    this.dispatch_command("chart:setMode", json!({ "mode": next_erase }), cx);
-                }))
-                .child(icon(
-                    IconKind::Eraser,
-                    16.0,
-                    to_gpui_rgba(if mode == Some(DrawingMode::Eraser) {
-                        pal.bg
-                    } else {
-                        pal.fg_muted
-                    }),
-                )),
-        )
-        .child(
-            // TradingView Magnet Mode: Left-click cycles Off -> Weak -> Strong -> Off; Right-click opens submenu
-            div()
-                .id("tool-snap")
-                .relative()
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(
-                    if snap == SnapMode::Strong {
-                        Rgba8::rgba(255, 192, 96, 44)
-                    } else if snap == SnapMode::Weak
-                        || self.active_popover == Some(PopoverKind::MagnetMenu)
-                    {
-                        pal.surface_elev
+                        this.dispatch_command("chart:setMode", json!({ "mode": next_capture }), cx);
+                    }))
+                    .child(icon(
+                        IconKind::CaptureFrame,
+                        15.0,
+                        to_gpui_rgba(if cap_active {
+                            pal.quant_text
+                        } else {
+                            pal.fg_muted
+                        }),
+                    )),
+                cap_active,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                div()
+                    .id("tool-measure")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if meas_active {
+                        pal.fg_bright
                     } else {
                         pal.bg
-                    },
-                ))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    let next_mode = match snap {
-                        SnapMode::Off => "weak",
-                        SnapMode::Weak => "strong",
-                        SnapMode::Strong => "off",
-                    };
-                    this.dispatch_command("chart:setSnap", json!({ "mode": next_mode }), cx);
-                }))
-                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.open_popover(PopoverKind::MagnetMenu, None, cx);
-                }))
-                .child(icon(
-                    IconKind::Magnet,
-                    16.0,
-                    to_gpui_rgba(match snap {
-                        SnapMode::Strong => pal.flare_warm,
-                        SnapMode::Weak => pal.accent_bright,
-                        SnapMode::Off => pal.fg_muted,
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.pending_drawing = None;
+                        this.zoom_in_mode = false;
+                        this.zoom_box_rect = None;
+                        if mode == Some(DrawingMode::Measure) {
+                            this.measure_overlay = None;
+                        }
+                        this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
+                        this.dispatch_command("chart:setMode", json!({ "mode": next_measure }), cx);
+                    }))
+                    .child(icon(
+                        IconKind::Measure,
+                        16.0,
+                        to_gpui_rgba(if meas_active { pal.bg } else { pal.fg_muted }),
+                    )),
+                meas_active,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                // TradingView Magnifier Zoom-In (drag selection box on chart to zoom into bar range)
+                div()
+                    .id("tool-zoom-in")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if self.zoom_in_mode {
+                        pal.fg_bright
+                    } else {
+                        pal.bg
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let next = !this.zoom_in_mode;
+                        this.zoom_in_mode = next;
+                        this.zoom_box_rect = None;
+                        this.pending_drawing = None;
+                        if next {
+                            this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
+                            this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
+                            this.status_banner =
+                                "Zoom In: drag a box on the chart to zoom into that range"
+                                    .to_owned();
+                        } else {
+                            this.status_banner = "Exited Zoom In mode".to_owned();
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        IconKind::Search,
+                        14.5,
+                        to_gpui_rgba(if self.zoom_in_mode {
+                            pal.bg
+                        } else {
+                            pal.fg_muted
+                        }),
+                    )),
+                self.zoom_in_mode,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                div()
+                    .id("tool-eraser")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if erase_active {
+                        pal.fg_bright
+                    } else {
+                        pal.bg
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.pending_drawing = None;
+                        this.zoom_in_mode = false;
+                        this.zoom_box_rect = None;
+                        this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
+                        this.dispatch_command("chart:setMode", json!({ "mode": next_erase }), cx);
+                    }))
+                    .child(icon(
+                        IconKind::Eraser,
+                        16.0,
+                        to_gpui_rgba(if erase_active { pal.bg } else { pal.fg_muted }),
+                    )),
+                erase_active,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                // TradingView Magnet Mode: Left-click cycles Off -> Weak -> Strong -> Off; Right-click opens submenu
+                div()
+                    .id("tool-snap")
+                    .relative()
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(
+                        if snap == SnapMode::Strong {
+                            Rgba8::rgba(255, 192, 96, 44)
+                        } else if snap == SnapMode::Weak
+                            || self.active_popover == Some(PopoverKind::MagnetMenu)
+                        {
+                            pal.surface_elev
+                        } else {
+                            pal.bg
+                        },
+                    ))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let next_mode = match snap {
+                            SnapMode::Off => "weak",
+                            SnapMode::Weak => "strong",
+                            SnapMode::Strong => "off",
+                        };
+                        this.dispatch_command("chart:setSnap", json!({ "mode": next_mode }), cx);
+                    }))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_popover(PopoverKind::MagnetMenu, None, cx);
+                    }))
+                    .child(icon(
+                        IconKind::Magnet,
+                        16.0,
+                        to_gpui_rgba(match snap {
+                            SnapMode::Strong => pal.flare_warm,
+                            SnapMode::Weak => pal.accent_bright,
+                            SnapMode::Off => pal.fg_muted,
+                        }),
+                    ))
+                    .when(snap != SnapMode::Off, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(3.0))
+                                .bottom(px(2.0))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded(px(99.0))
+                                .bg(to_gpui_rgba(if snap == SnapMode::Strong {
+                                    pal.flare_warm
+                                } else {
+                                    pal.accent_bright
+                                })),
+                        )
                     }),
-                ))
-                .when(snap != SnapMode::Off, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .right(px(3.0))
-                            .bottom(px(2.0))
-                            .w(px(5.0))
-                            .h(px(5.0))
-                            .rounded(px(99.0))
-                            .bg(to_gpui_rgba(if snap == SnapMode::Strong {
+                snap_active,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                div()
+                    .id("tool-stay")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if stay { pal.surface_elev } else { pal.bg }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.dispatch_command("chart:setStay", json!({ "on": !stay }), cx);
+                    }))
+                    .child(icon(
+                        IconKind::Stay,
+                        15.0,
+                        to_gpui_rgba(if stay { pal.fg_bright } else { pal.fg_muted }),
+                    )),
+                stay,
+                pal,
+            ))
+            .child({
+                // Lock All Drawings toggle on active chart (`drawings:lockAll`)
+                let locked_all = self.engine.are_all_drawings_locked();
+                motion::interactive_icon_btn(
+                    div()
+                        .id("tool-lock-all")
+                        .w(px(34.0))
+                        .h(px(27.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .bg(to_gpui_rgba(if locked_all {
+                            pal.surface_elev
+                        } else {
+                            pal.bg
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dispatch_command(
+                                    "drawings:lockAll",
+                                    json!({ "locked": !locked_all }),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(icon(
+                            IconKind::Lock,
+                            14.5,
+                            to_gpui_rgba(if locked_all {
                                 pal.flare_warm
                             } else {
+                                pal.fg_muted
+                            }),
+                        )),
+                    locked_all,
+                    pal,
+                )
+            })
+            .child({
+                // Hide All Drawings toggle on active chart (`drawings:hideAll`)
+                let hidden_all = self.engine.are_drawings_hidden();
+                motion::interactive_icon_btn(
+                    div()
+                        .id("tool-hide-all")
+                        .w(px(34.0))
+                        .h(px(27.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .bg(to_gpui_rgba(if hidden_all {
+                            pal.surface_elev
+                        } else {
+                            pal.bg
+                        }))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dispatch_command(
+                                    "drawings:hideAll",
+                                    json!({ "hidden": !hidden_all }),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(icon(
+                            if hidden_all {
+                                IconKind::EyeOff
+                            } else {
+                                IconKind::Eye
+                            },
+                            14.5,
+                            to_gpui_rgba(if hidden_all {
                                 pal.accent_bright
-                            })),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .id("tool-stay")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if stay { pal.surface_elev } else { pal.bg }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.dispatch_command("chart:setStay", json!({ "on": !stay }), cx);
-                }))
-                .child(icon(
-                    IconKind::Stay,
-                    15.0,
-                    to_gpui_rgba(if stay { pal.fg_bright } else { pal.fg_muted }),
-                )),
-        )
-        .child({
-            // Lock All Drawings toggle on active chart (`drawings:lockAll`)
-            let locked_all = self.engine.are_all_drawings_locked();
-            div()
-                .id("tool-lock-all")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if locked_all {
-                    pal.surface_elev
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
+                            } else {
+                                pal.fg_muted
+                            }),
+                        )),
+                    hidden_all,
+                    pal,
+                )
+            })
+            .child(motion::interactive_icon_btn(
+                // Sync drawings across all charts
+                div()
+                    .id("tool-sync-drawings")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if sync_all { pal.surface_elev } else { pal.bg }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.dispatch_command(
-                            "drawings:lockAll",
-                            json!({ "locked": !locked_all }),
+                            "chart:updateSettings",
+                            json!({ "key": "syncDrawings", "value": !sync_all }),
                             cx,
                         );
-                    }),
-                )
-                .child(icon(
-                    IconKind::Lock,
-                    14.5,
-                    to_gpui_rgba(if locked_all {
-                        pal.flare_warm
-                    } else {
-                        pal.fg_muted
-                    }),
-                ))
-        })
-        .child({
-            // Hide All Drawings toggle on active chart (`drawings:hideAll`)
-            let hidden_all = self.engine.are_drawings_hidden();
-            div()
-                .id("tool-hide-all")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if hidden_all {
-                    pal.surface_elev
-                } else {
-                    pal.bg
-                }))
-                .cursor_pointer()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
+                    }))
+                    .child(icon(
+                        IconKind::SyncArrows,
+                        14.0,
+                        to_gpui_rgba(if sync_all { pal.accent_bright } else { pal.fg_muted }),
+                    )),
+                sync_all,
+                pal,
+            ))
+            .child(div().flex_1())
+            .child(motion::interactive_icon_btn(
+                div()
+                    .id("tool-favbar")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(if fav_bar { pal.surface_elev } else { pal.bg }))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.dispatch_command(
-                            "drawings:hideAll",
-                            json!({ "hidden": !hidden_all }),
+                            "chart:setFavoritesBar",
+                            json!({ "on": !fav_bar }),
                             cx,
                         );
-                    }),
-                )
-                .child(icon(
-                    if hidden_all {
-                        IconKind::EyeOff
-                    } else {
-                        IconKind::Eye
-                    },
-                    14.5,
-                    to_gpui_rgba(if hidden_all {
-                        pal.accent_bright
-                    } else {
-                        pal.fg_muted
-                    }),
-                ))
-        })
-        .child(
-            // Sync drawings across all charts
-            div()
-                .id("tool-sync-drawings")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if sync_all { pal.surface_elev } else { pal.bg }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.dispatch_command(
-                        "chart:updateSettings",
-                        json!({ "key": "syncDrawings", "value": !sync_all }),
-                        cx,
-                    );
-                }))
-                .child(icon(
-                    IconKind::SyncArrows,
-                    14.0,
-                    to_gpui_rgba(if sync_all { pal.accent_bright } else { pal.fg_muted }),
-                )),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .id("tool-favbar")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .bg(to_gpui_rgba(if fav_bar { pal.surface_elev } else { pal.bg }))
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                    this.dispatch_command("chart:setFavoritesBar", json!({ "on": !fav_bar }), cx);
-                }))
-                .child(icon(
-                    IconKind::Star,
-                    15.0,
-                    to_gpui_rgba(if fav_bar { pal.flare_warm } else { pal.fg_muted }),
-                )),
-        )
-        .child(
-            div()
-                .id("dtb-collapse")
-                .w(px(34.0))
-                .h(px(27.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.dispatch_command("drawings:toggleRail", json!({}), cx);
-                }))
-                .child(icon(IconKind::CollapseLeft, 14.0, to_gpui_rgba(pal.fg_muted))),
+                    }))
+                    .child(icon(
+                        IconKind::Star,
+                        15.0,
+                        to_gpui_rgba(if fav_bar { pal.flare_warm } else { pal.fg_muted }),
+                    )),
+                fav_bar,
+                pal,
+            ))
+            .child(motion::interactive_icon_btn(
+                div()
+                    .id("dtb-collapse")
+                    .w(px(34.0))
+                    .h(px(27.0))
+                    .rounded(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.dispatch_command("drawings:toggleRail", json!({}), cx);
+                    }))
+                    .child(icon(IconKind::CollapseLeft, 14.0, to_gpui_rgba(pal.fg_muted))),
+                false,
+                pal,
+            ));
+
+        motion::spring_width_container(
+            "left-drawing-rail-spring",
+            target_w,
+            target_w,
+            rail_shell.child(rail_inner),
         )
     }
 
@@ -7068,7 +7266,7 @@ impl GalerWorkstationView {
                     let ch_price = ch.price;
                     let ch_y_frac = ch.y_frac.clamp(0.02, 0.96);
                     price_axis = price_axis
-                        .child(
+                        .child(motion::interactive_primary_btn(
                             div()
                                 .id(SharedString::from(format!("price-axis-plus-{idx}")))
                                 .absolute()
@@ -7100,7 +7298,8 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("+"),
-                        )
+                            pal.accent_bright,
+                        ))
                         .child(
                             div()
                                 .absolute()
@@ -7330,9 +7529,15 @@ impl GalerWorkstationView {
                                         }))
                                         .child(slug.clone()),
                                 )
-                                .child(
+                                .child(motion::interactive_pill(
                                     div()
                                         .id(SharedString::from(format!("hud-ind-cfg-{idx}-{i_idx}")))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -7346,10 +7551,18 @@ impl GalerWorkstationView {
                                             10.0,
                                             to_gpui_rgba(pal.fg_muted),
                                         )),
-                                )
-                                .child(
+                                    Rgba8::rgba(0, 0, 0, 0),
+                                    pal,
+                                ))
+                                .child(motion::interactive_pill(
                                     div()
                                         .id(SharedString::from(format!("hud-ind-vis-{idx}-{i_idx}")))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -7367,10 +7580,18 @@ impl GalerWorkstationView {
                                             10.0,
                                             to_gpui_rgba(pal.fg_muted),
                                         )),
-                                )
-                                .child(
+                                    Rgba8::rgba(0, 0, 0, 0),
+                                    pal,
+                                ))
+                                .child(motion::interactive_pill(
                                     div()
                                         .id(SharedString::from(format!("hud-ind-rm-{idx}-{i_idx}")))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -7383,8 +7604,14 @@ impl GalerWorkstationView {
                                                 );
                                             }),
                                         )
-                                        .child(icon(IconKind::Close, 9.0, to_gpui_rgba(pal.fg_muted))),
-                                ),
+                                        .child(icon(
+                                            IconKind::Close,
+                                            9.0,
+                                            to_gpui_rgba(pal.fg_muted),
+                                        )),
+                                    Rgba8::rgba(0, 0, 0, 0),
+                                    pal,
+                                )),
                         );
                     }
 
@@ -7413,9 +7640,15 @@ impl GalerWorkstationView {
                                         .text_color(to_gpui_rgba(pal.fg_bright))
                                         .child(cmp_short),
                                 )
-                                .child(
+                                .child(motion::interactive_pill(
                                     div()
                                         .id(SharedString::from(format!("hud-cmp-rm-{idx}-{c_idx}")))
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -7428,8 +7661,14 @@ impl GalerWorkstationView {
                                                 );
                                             }),
                                         )
-                                        .child(icon(IconKind::Close, 9.0, to_gpui_rgba(pal.fg_muted))),
-                                ),
+                                        .child(icon(
+                                            IconKind::Close,
+                                            9.0,
+                                            to_gpui_rgba(pal.fg_muted),
+                                        )),
+                                    Rgba8::rgba(0, 0, 0, 0),
+                                    pal,
+                                )),
                         );
                     }
                     statusline = statusline.child(ind_row);
@@ -8031,48 +8270,65 @@ impl GalerWorkstationView {
 
         // Quiet T3-style dismissible toast pill when a live price triggers an alert rule
         if let Some(toast) = self.engine.fired_alert_toasts.last().cloned() {
+            let toast_key = motion::fnv_hash_str(&toast.message);
+            let is_dark = pal.scheme == ColorScheme::Dark;
+            let toast_dismiss = motion::interactive_pill(
+                div()
+                    .id("toast-dismiss")
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(to_gpui_rgba(pal.fg_muted))
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dispatch_command(
+                            "market:syncLive",
+                            json!({ "clearToasts": true }),
+                            cx,
+                        );
+                    }))
+                    .child("×"),
+                Rgba8::rgba(0, 0, 0, 0),
+                pal,
+            );
+            let toast_card = div()
+                .id(("alert-toast-card", toast_key))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .text_size(px(11.0))
+                .child(motion::pulsing_dot("alert-toast-dot", 6.0, pal.up))
+                .child(
+                    div()
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .child(format!("Alert · {}", toast.message)),
+                )
+                .child(toast_dismiss);
             container = container.child(
                 div()
                     .absolute()
                     .right(px(90.0))
                     .bottom(px(12.0))
+                    .h(px(32.0))
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(pal.surface_elev))
-                    .border_1()
-                    .border_color(to_gpui_rgba(pal.border_strong))
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded(px(99.0))
-                            .bg(to_gpui_rgba(pal.up)),
-                    )
-                    .child(
-                        div()
-                            .text_color(to_gpui_rgba(pal.fg_bright))
-                            .child(format!("Alert · {}", toast.message)),
-                    )
-                    .child(
-                        div()
-                            .id("toast-dismiss")
-                            .pl(px(4.0))
-                            .text_color(to_gpui_rgba(pal.fg_muted))
-                            .cursor_pointer()
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.dispatch_command(
-                                    "market:syncLive",
-                                    json!({ "clearToasts": true }),
-                                    cx,
-                                );
-                            }))
-                            .child("×"),
-                    ),
+                    .items_start()
+                    .child(motion::animate_enter_y_elevated(
+                        ("alert-toast-in", toast_key),
+                        8.0,
+                        motion::DUR_ENTER,
+                        motion::surface_shadow_lg(is_dark),
+                        toast_card,
+                    )),
             );
         }
 

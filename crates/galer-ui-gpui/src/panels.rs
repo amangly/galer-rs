@@ -11,6 +11,7 @@ use crate::input::{
     apply_composer_autocomplete, composer_autocomplete_items, render_borderless_input,
     render_compact_input, render_text_input, submit_input,
 };
+use crate::motion;
 use crate::state::{
     AlertConditionKind, ComposerAutocompleteKind, InputTarget, PopoverKind, QuantPanelView,
     StrategyTesterTab,
@@ -26,8 +27,9 @@ use galer_theme::{Rgba8, ThemePalette};
 use galer_types::{AssetClass, Bar, ColorScheme, InstrumentId, OrderKind};
 use galer_workspace::{BottomTab, InspectorTab, OrderBookSubTab, WatchlistFilter};
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, FontWeight, IntoElement, MouseButton, Pixels,
-    SharedString, Window, canvas, div, prelude::*, px, relative,
+    Animation, AnimationExt, AnimationPhase, AnyElement, Bounds, ClipboardItem, Context,
+    FontWeight, IntoElement, MouseButton, Pixels, SharedString, SpringAnimation, Window, canvas,
+    div, prelude::*, px, relative,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -491,57 +493,18 @@ fn render_metric_pill(metric: &ToolMetricBadge, pal: ThemePalette) -> AnyElement
         .into_any_element()
 }
 
-/// Pure-GPU silky sweeping shimmer track modeled after T3 Code's `ActivityShimmerOverlay`
-/// and `live-tool-shine` (zero external assets, smooth cosine-bell light band).
-fn render_shimmer_sweep_bar(phase: f32, height_px: f32, pal: ThemePalette) -> AnyElement {
-    let is_dark = pal.scheme == ColorScheme::Dark;
-    let base_col = if is_dark {
-        Rgba8::rgba(255, 255, 255, 16)
+fn t3_shimmer_colors(pal: ThemePalette) -> (Rgba8, Rgba8) {
+    if pal.scheme == ColorScheme::Dark {
+        (
+            Rgba8::rgba(255, 255, 255, 16),
+            Rgba8::rgba(147, 197, 253, 180),
+        )
     } else {
-        Rgba8::rgba(15, 23, 42, 18)
-    };
-    let peak_rgb = if is_dark {
-        (147_u8, 197_u8, 253_u8) // calm T3 sky-silver shimmer peak
-    } else {
-        (59_u8, 130_u8, 246_u8)
-    };
-    canvas(
-        move |bounds, _window, _cx| bounds,
-        move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
-            let x0 = f32::from(bounds.origin.x);
-            let y0 = f32::from(bounds.origin.y);
-            let w = f32::from(bounds.size.width).max(1.0);
-            let h = f32::from(bounds.size.height).max(1.0);
-            window.paint_quad(gpui::fill(bounds, to_gpui_rgba(base_col)));
-
-            let steps: usize = 20;
-            let seg_w = w / (steps as f32);
-            let center = (phase.rem_euclid(1.0)) * 1.4 - 0.2;
-            let half_band = 0.24_f32;
-            for i in 0..steps {
-                let frac = ((i as f32) + 0.5) / (steps as f32);
-                let dist = (frac - center).abs();
-                if dist < half_band {
-                    let norm = dist / half_band;
-                    let intensity = 0.5 * (1.0 + (norm * std::f32::consts::PI).cos());
-                    let alpha = (intensity * if is_dark { 155.0 } else { 130.0 }).clamp(0.0, 255.0) as u8;
-                    let q = Bounds::new(
-                        gpui::point(px(x0 + (i as f32) * seg_w), px(y0)),
-                        gpui::size(px(seg_w + 0.5), px(h)),
-                    );
-                    window.paint_quad(gpui::fill(
-                        q,
-                        to_gpui_rgba(Rgba8::rgba(peak_rgb.0, peak_rgb.1, peak_rgb.2, alpha)),
-                    ));
-                }
-            }
-        },
-    )
-    .w_full()
-    .h(px(height_px))
-    .rounded(px(99.0))
-    .overflow_hidden()
-    .into_any_element()
+        (
+            Rgba8::rgba(15, 23, 42, 18),
+            Rgba8::rgba(59, 130, 246, 155),
+        )
+    }
 }
 
 fn render_tool_preview_table(table: &ToolPreviewTable, pal: ThemePalette) -> AnyElement {
@@ -636,7 +599,6 @@ fn render_tool_call_card(
     tc: &TurnToolCall,
     tc_key: String,
     expanded: bool,
-    shimmer_phase: f32,
     pal: ThemePalette,
     cx: &mut Context<GalerWorkstationView>,
 ) -> AnyElement {
@@ -647,6 +609,7 @@ fn render_tool_call_card(
     };
     let (cat_bg, cat_fg) = tool_category_colors(tc.category, pal);
     let dot_col = tool_status_dot_color(tc, pal);
+    let is_live_tool = tc.status == "running" || tc.status == "pending";
     let toggle_key = tc_key.clone();
 
     let mut left_cluster = div()
@@ -721,46 +684,58 @@ fn render_tool_call_card(
                 .child(format!("{}ms", tc.elapsed_ms)),
         );
     }
-    right_cluster = right_cluster.child(
-        div()
-            .w(px(5.5))
-            .h(px(5.5))
-            .flex_shrink_0()
-            .rounded(px(99.0))
-            .bg(to_gpui_rgba(dot_col)),
-    );
-
-    let mut header = div()
-        .id(SharedString::from(format!("quant-tc-hdr-{tc_key}")))
-        .flex()
-        .flex_col()
-        .gap(px(3.5))
-        .w_full()
-        .px(px(5.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(to_gpui_rgba(if expanded { pal.surface_elev } else { pal.bg }))
-        .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                if !this.expanded_tool_calls.remove(&toggle_key) {
-                    this.expanded_tool_calls.insert(toggle_key.clone());
-                }
-                cx.notify();
-            }),
-        )
-        .child(
+    if is_live_tool {
+        right_cluster = right_cluster.child(motion::pulsing_dot(
+            SharedString::from(format!("quant-tc-dot-{tc_key}")),
+            5.5,
+            dot_col,
+        ));
+    } else {
+        right_cluster = right_cluster.child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .w_full()
-                .child(left_cluster)
-                .child(right_cluster),
+                .w(px(5.5))
+                .h(px(5.5))
+                .flex_shrink_0()
+                .rounded(px(99.0))
+                .bg(to_gpui_rgba(dot_col)),
         );
+    }
+
+    let hdr_base_bg = if expanded { pal.surface_elev } else { pal.bg };
+    let mut header = motion::tactile_active(
+        div()
+            .id(SharedString::from(format!("quant-tc-hdr-{tc_key}")))
+            .flex()
+            .flex_col()
+            .gap(px(3.5))
+            .w_full()
+            .px(px(5.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(to_gpui_rgba(hdr_base_bg))
+            .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_tool_calls.remove(&toggle_key) {
+                        this.expanded_tool_calls.insert(toggle_key.clone());
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(left_cluster)
+                    .child(right_cluster),
+            ),
+        motion::active_tint(hdr_base_bg, pal),
+    );
 
     if !tc.key_metrics.is_empty() {
         let mut metrics_row = div()
@@ -775,13 +750,16 @@ fn render_tool_call_card(
         header = header.child(metrics_row);
     }
 
-    let is_live_tool = tc.status == "running" || tc.status == "pending";
     if is_live_tool {
+        let (shimmer_base, shimmer_hi) = t3_shimmer_colors(pal);
         header = header.child(
-            div()
-                .pl(px(13.0))
-                .pt(px(2.0))
-                .child(render_shimmer_sweep_bar(shimmer_phase, 2.5, pal)),
+            div().pl(px(13.0)).pt(px(2.0)).child(motion::shimmer_text_bar(
+                SharedString::from(format!("quant-tc-shimmer-{tc_key}")),
+                0.0,
+                2.5,
+                shimmer_base,
+                shimmer_hi,
+            )),
         );
     }
 
@@ -923,7 +901,12 @@ fn render_tool_call_card(
             );
         }
 
-        card = card.child(detail_box);
+        card = card.child(motion::animate_enter_y(
+            SharedString::from(format!("quant-tc-body-{tc_key}")),
+            4.0,
+            motion::DUR_FAST,
+            detail_box,
+        ));
     }
 
     card.into_any_element()
@@ -1085,18 +1068,20 @@ fn render_chat_quiz_card(
             } else {
                 Rgba8::rgba(accent.r, accent.g, accent.b, 140)
             };
-            row = row
-                .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(to_gpui_rgba(hover_bg))
-                        .border_color(to_gpui_rgba(hover_bdr))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.answer_chat_quiz(&tid_click, entry_idx, &key_click, cx);
-                    }),
-                );
+            row = motion::tactile_active(
+                row.cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(to_gpui_rgba(hover_bg))
+                            .border_color(to_gpui_rgba(hover_bdr))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.answer_chat_quiz(&tid_click, entry_idx, &key_click, cx);
+                        }),
+                    ),
+                motion::active_tint(row_bg, pal),
+            );
         }
 
         let badge_text = if picked_this {
@@ -1748,7 +1733,7 @@ fn render_markdown_message(
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .child(lang_lbl),
                                 )
-                                .child(
+                                .child(motion::tactile_active(
                                     div()
                                         .id(SharedString::from(format!("md-copy-{msg_id}-{b_idx}")))
                                         .flex()
@@ -1775,7 +1760,8 @@ fn render_markdown_message(
                                         )
                                         .child(icon(IconKind::Copy, 10.0, to_gpui_rgba(pal.fg_muted)))
                                         .child("Copy"),
-                                ),
+                                    motion::active_tint(pal.bg, pal),
+                                )),
                         )
                         .child(code_lines),
                 );
@@ -1916,14 +1902,22 @@ fn render_workflow_progress_track(
     let mut row = div().flex().items_center().w_full().h(px(10.0));
     for slot in 0..SLOTS {
         if active_idx == Some(slot) {
-            row = row.child(
-                div()
-                    .w(px(6.5))
-                    .h(px(6.5))
-                    .flex_shrink_0()
-                    .rounded(px(99.0))
-                    .bg(to_gpui_rgba(active_col)),
-            );
+            if has_active && !has_failed {
+                row = row.child(motion::pulsing_dot(
+                    SharedString::from(format!("wf-step-dot-{}", run.run_id)),
+                    6.5,
+                    active_col,
+                ));
+            } else {
+                row = row.child(
+                    div()
+                        .w(px(6.5))
+                        .h(px(6.5))
+                        .flex_shrink_0()
+                        .rounded(px(99.0))
+                        .bg(to_gpui_rgba(active_col)),
+                );
+            }
         } else if slot < filled {
             row = row.child(
                 div()
@@ -2074,13 +2068,29 @@ impl GalerWorkstationView {
     ) -> impl IntoElement + use<> {
         let header = self.render_quant_header(pal, cx);
         let show_breadcrumb = self.quant_panel_view == QuantPanelView::Chat;
+        let view_key: u64 = match self.quant_panel_view {
+            QuantPanelView::Chat => 1,
+            QuantPanelView::Swarm => 2,
+            QuantPanelView::Workflows => 3,
+        };
         let body: AnyElement = match self.quant_panel_view {
             QuantPanelView::Chat => self.render_quant_chat_subview(pal, cx),
             QuantPanelView::Swarm => self.render_quant_swarm_subview(pal, cx),
             QuantPanelView::Workflows => self.render_quant_workflows_subview(pal, cx),
         };
 
-        let mut panel = div()
+        let mut content_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden();
+        if show_breadcrumb {
+            content_col = content_col.child(self.render_quant_thread_breadcrumb(pal, cx));
+        }
+        content_col = content_col.child(body);
+
+        let inner = div()
             .flex()
             .flex_col()
             .w(px(312.0))
@@ -2088,16 +2098,28 @@ impl GalerWorkstationView {
             .h_full()
             .min_h(px(0.0))
             .overflow_hidden()
-            .bg(to_gpui_rgba(pal.bg))
-            .border_r_1()
-            .border_color(to_gpui_rgba(pal.chrome_line))
-            .child(header);
+            .child(header)
+            .child(motion::animate_fade(
+                ("quant-subview-fade", view_key),
+                motion::DUR_FAST,
+                content_col,
+            ));
 
-        if show_breadcrumb {
-            panel = panel.child(self.render_quant_thread_breadcrumb(pal, cx));
-        }
-
-        panel.child(body)
+        motion::spring_width_container(
+            "quant-col-spring",
+            0.0,
+            312.0,
+            div()
+                .flex()
+                .flex_shrink_0()
+                .h_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .bg(to_gpui_rgba(pal.bg))
+                .border_r_1()
+                .border_color(to_gpui_rgba(pal.chrome_line))
+                .child(inner),
+        )
     }
 
     fn render_quant_header(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -2112,50 +2134,49 @@ impl GalerWorkstationView {
                         show_dot: bool,
                         cx: &mut Context<Self>| {
             let selected = active_view == target;
-            let mut el = div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .py(px(4.0))
-                .text_size(px(12.0))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(to_gpui_rgba(if selected {
-                    pal.fg_bright
-                } else {
-                    pal.fg_muted
-                }))
-                .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.quant_panel_view = target;
-                        cx.notify();
-                    }),
-                )
-                .child(label);
+            let mut el = motion::tactile_active(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(4.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(to_gpui_rgba(if selected {
+                        pal.fg_bright
+                    } else {
+                        pal.fg_muted
+                    }))
+                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.quant_panel_view = target;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+                motion::active_tint(pal.bg, pal),
+            );
 
             if show_dot {
-                el = el.child(
-                    div()
-                        .w(px(5.0))
-                        .h(px(5.0))
-                        .flex_shrink_0()
-                        .rounded(px(99.0))
-                        .bg(to_gpui_rgba(amber_dot)),
-                );
+                el = el.child(motion::pulsing_dot("quant-tab-runs-dot", 5.0, amber_dot));
             }
             el
         };
 
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .h(px(36.0))
@@ -2167,7 +2188,7 @@ impl GalerWorkstationView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(8.0))
                     .min_w(px(0.0))
                     .child(text_tab("quant-tab-chat", QuantPanelView::Chat, "Chat", false, cx))
                     .child(text_tab(
@@ -2191,7 +2212,7 @@ impl GalerWorkstationView {
                     .items_center()
                     .gap(px(2.0))
                     .flex_shrink_0()
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-new-thread-btn")
                             .w(px(24.0))
@@ -2215,8 +2236,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("+"),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-workflows-btn")
                             .w(px(24.0))
@@ -2234,8 +2256,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Workflow, 12.5, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-hide-btn")
                             .w(px(24.0))
@@ -2257,7 +2280,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Close, 11.5, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        motion::active_tint(pal.bg, pal),
+                    )),
             )
             .into_any_element()
     }
@@ -2279,20 +2303,25 @@ impl GalerWorkstationView {
 
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .h(px(28.0))
-            .px(px(12.0))
+            .px(px(10.0))
             .gap(px(8.0))
             .border_b_1()
             .border_color(to_gpui_rgba(hairline))
             .bg(to_gpui_rgba(pal.bg))
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("quant-active-thread-crumb")
+                    .group("quant-crumb")
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .cursor_pointer()
@@ -2308,7 +2337,9 @@ impl GalerWorkstationView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_gpui_rgba(pal.fg))
-                            .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                            .group_hover("quant-crumb", move |s| {
+                                s.text_color(to_gpui_rgba(pal.fg_bright))
+                            })
                             .whitespace_nowrap()
                             .child(thread_name),
                     )
@@ -2325,15 +2356,23 @@ impl GalerWorkstationView {
                             .whitespace_nowrap()
                             .child(sym),
                     ),
-            )
-            .child(
+                pal.bg,
+                pal,
+            ))
+            .child(motion::tactile_active(
                 div()
                     .id("quant-spawn-swarm-btn")
                     .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_gpui_rgba(pal.fg_muted))
-                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                    .hover(move |s| {
+                        s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                    })
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_mouse_down(
@@ -2344,7 +2383,8 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("+ Swarm"),
-            )
+                motion::active_tint(pal.bg, pal),
+            ))
             .into_any_element()
     }
 
@@ -2390,7 +2430,7 @@ impl GalerWorkstationView {
                     let p_owned = prompt_str.to_owned();
                     let surf = pal.surface_elev;
                     let bdr = hairline;
-                    chips = chips.child(
+                    chips = chips.child(motion::tactile_active(
                         div()
                             .id(cid)
                             .px(px(8.0))
@@ -2403,6 +2443,7 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg))
                             .hover(move |s| {
                                 s.bg(to_gpui_rgba(surf))
+                                    .border_color(to_gpui_rgba(pal.border_strong))
                                     .text_color(to_gpui_rgba(pal.fg_bright))
                             })
                             .cursor_pointer()
@@ -2413,7 +2454,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(label),
-                    );
+                        motion::active_tint(pal.surface, pal),
+                    ));
                 }
 
                 feed = feed.child(
@@ -2504,24 +2546,35 @@ impl GalerWorkstationView {
                             .text_size(px(11.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .when(has_tools, |el| {
-                                el.cursor_pointer()
-                                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.collapsed_work_groups.contains(&wg_key_click) {
-                                                this.collapsed_work_groups.remove(&wg_key_click);
-                                                this.expanded_work_groups
-                                                    .insert(wg_key_click.clone());
-                                            } else {
-                                                this.expanded_work_groups.remove(&wg_key_click);
-                                                this.collapsed_work_groups
-                                                    .insert(wg_key_click.clone());
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
+                                motion::tactile_active(
+                                    el.px(px(4.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.collapsed_work_groups.contains(&wg_key_click)
+                                                {
+                                                    this.collapsed_work_groups
+                                                        .remove(&wg_key_click);
+                                                    this.expanded_work_groups
+                                                        .insert(wg_key_click.clone());
+                                                } else {
+                                                    this.expanded_work_groups.remove(&wg_key_click);
+                                                    this.collapsed_work_groups
+                                                        .insert(wg_key_click.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    motion::active_tint(pal.bg, pal),
+                                )
                             })
                             .child(worked_hdr_label)
                             .when(!entry.model_badge.is_empty(), |el| {
@@ -2550,12 +2603,15 @@ impl GalerWorkstationView {
                         .bg(to_gpui_rgba(pal.surface))
                         .border_1()
                         .border_color(to_gpui_rgba(hairline))
-                        .child(
+                        .child(motion::tactile_active(
                             div()
                                 .id(SharedString::from(format!("quant-think-tog-{idx}")))
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .px(px(2.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
@@ -2584,30 +2640,37 @@ impl GalerWorkstationView {
                                         .text_color(to_gpui_rgba(pal.border_strong))
                                         .child(format!("{} chars", thought.len())),
                                 ),
-                        );
+                            motion::active_tint(pal.surface, pal),
+                        ));
                     if think_expanded {
-                        think_box = think_box.child(
+                        think_box = think_box.child(motion::animate_enter_y(
+                            SharedString::from(format!("quant-think-body-{think_key}")),
+                            4.0,
+                            motion::DUR_FAST,
                             div()
                                 .text_size(px(10.8))
                                 .text_color(to_gpui_rgba(pal.fg_soft))
                                 .child(thought.clone()),
-                        );
+                        ));
                     }
                     turn = turn.child(think_box);
                 }
 
                 // Collapsible work-group tool cards
                 if has_tools && wg_expanded {
-                    let phase = ((self.shimmer_tick % 20) as f32) / 20.0;
                     let mut tool_rows = div().flex().flex_col().gap(px(4.0));
                     for (tc_idx, tc) in entry.tool_calls.iter().enumerate() {
                         let tc_key = format!("{active_tid}-{idx}-{tc_idx}");
                         let expanded = self.expanded_tool_calls.contains(&tc_key);
-                        tool_rows = tool_rows.child(render_tool_call_card(
-                            tc, tc_key, expanded, phase, pal, cx,
-                        ));
+                        tool_rows =
+                            tool_rows.child(render_tool_call_card(tc, tc_key, expanded, pal, cx));
                     }
-                    turn = turn.child(tool_rows);
+                    turn = turn.child(motion::animate_enter_y(
+                        SharedString::from(format!("quant-wg-body-{wg_key}")),
+                        4.0,
+                        motion::DUR_FAST,
+                        tool_rows,
+                    ));
                 }
 
                 // Native GPUI Markdown block renderer for assistant response
@@ -2626,7 +2689,7 @@ impl GalerWorkstationView {
                         .items_center()
                         .gap(px(8.0))
                         .pt(px(1.0))
-                        .child(
+                        .child(motion::tactile_active(
                             div()
                                 .id(SharedString::from(format!("msg-copy-{idx}")))
                                 .flex()
@@ -2635,7 +2698,10 @@ impl GalerWorkstationView {
                                 .px(px(4.0))
                                 .py(px(1.5))
                                 .rounded(px(4.0))
-                                .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
+                                .hover(move |s| {
+                                    s.bg(to_gpui_rgba(pal.surface_elev))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                })
                                 .text_size(px(10.0))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .cursor_pointer()
@@ -2653,8 +2719,9 @@ impl GalerWorkstationView {
                                 )
                                 .child(icon(IconKind::Copy, 10.0, to_gpui_rgba(pal.fg_muted)))
                                 .child("Copy"),
-                        )
-                        .child(
+                            motion::active_tint(pal.bg, pal),
+                        ))
+                        .child(motion::tactile_active(
                             div()
                                 .id(SharedString::from(format!("msg-regen-{idx}")))
                                 .px(px(4.0))
@@ -2675,8 +2742,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("↻ Retry"),
-                        )
-                        .child(
+                            motion::active_tint(pal.bg, pal),
+                        ))
+                        .child(motion::tactile_active(
                             div()
                                 .id(SharedString::from(format!("msg-fork-{idx}")))
                                 .px(px(4.0))
@@ -2697,7 +2765,8 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("⑂ Fork"),
-                        ),
+                            motion::active_tint(pal.bg, pal),
+                        )),
                 );
 
                 if let Some(ref quiz) = entry.quiz {
@@ -2712,20 +2781,25 @@ impl GalerWorkstationView {
 
                 if let Some(ref summary) = entry.child_swarm_summary {
                     let swarm_label = format!("{} · View workflow ›", compact_swarm_summary(summary));
-                    turn = turn.child(
+                    turn = turn.child(motion::tactile_active(
                         div()
                             .id(SharedString::from(format!("quant-child-swarm-link-{idx}")))
                             .flex()
                             .items_center()
                             .w_full()
+                            .px(px(4.0))
                             .py(px(6.0))
                             .mt(px(2.0))
+                            .rounded(px(4.0))
                             .border_t_1()
                             .border_b_1()
                             .border_color(to_gpui_rgba(hairline))
                             .text_size(px(11.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
-                            .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                            .hover(move |s| {
+                                s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2735,7 +2809,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(swarm_label),
-                    );
+                        motion::active_tint(pal.bg, pal),
+                    ));
                 }
 
                 feed = feed.child(turn);
@@ -2758,7 +2833,7 @@ impl GalerWorkstationView {
             .child(feed);
 
         if show_scroll_bottom {
-            feed_wrap = feed_wrap.child(
+            let scroll_pill = motion::interactive_outlined(
                 div()
                     .id("quant-scroll-to-bottom")
                     .absolute()
@@ -2785,7 +2860,17 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("Scroll to bottom ↓"),
+                pal.surface_elev,
+                pal.border_strong,
+                pal,
             );
+            feed_wrap = feed_wrap.child(motion::animate_enter_y_elevated(
+                "quant-scroll-bottom-in",
+                6.0,
+                motion::DUR_FAST,
+                motion::surface_shadow_md(pal.scheme == ColorScheme::Dark),
+                scroll_pill,
+            ));
         }
 
         let approval_card = active_thread.and_then(|t| {
@@ -2845,14 +2930,11 @@ impl GalerWorkstationView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hairline = t3_hairline(pal);
-        let phase = ((self.shimmer_tick % 20) as f32) / 20.0;
         let elapsed_secs = self
             .working_started_at
             .map_or(0, |started| started.elapsed().as_secs());
-        let pulse_wave = 0.55 + 0.45 * ((self.shimmer_tick as f32) * 0.45).sin().abs();
-        let dot_alpha = (pulse_wave * 245.0).clamp(80.0, 255.0) as u8;
         let accent = t3_calm_blue(pal);
-        let pulsing_dot = Rgba8::rgba(accent.r, accent.g, accent.b, dot_alpha);
+        let (shimmer_base, shimmer_hi) = t3_shimmer_colors(pal);
 
         let prov_label = self
             .orchestrator
@@ -2882,6 +2964,19 @@ impl GalerWorkstationView {
             })
             .unwrap_or_else(|| format!("Streaming from {prov_label} ({model_lbl})…"));
 
+        let animated_title = div()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(to_gpui_rgba(pal.fg_bright))
+            .child(working_title)
+            .with_animation(
+                "quant-working-title-wave",
+                Animation::new(motion::DUR_SHIMMER)
+                    .repeat_synced()
+                    .with_easing(|t| motion::breathing_pulse(t, 0.62)),
+                |el, alpha| el.opacity(alpha.clamp(0.0, 1.0)),
+            );
+
         let mut block = div()
             .flex()
             .flex_col()
@@ -2903,20 +2998,8 @@ impl GalerWorkstationView {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(99.0))
-                                    .bg(to_gpui_rgba(pulsing_dot)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_gpui_rgba(pal.fg_bright))
-                                    .child(working_title),
-                            ),
+                            .child(motion::pulsing_dot("quant-working-pulse-dot", 7.0, accent))
+                            .child(animated_title),
                     )
                     .child(
                         div()
@@ -2936,7 +3019,13 @@ impl GalerWorkstationView {
                             ),
                     ),
             )
-            .child(render_shimmer_sweep_bar(phase, 2.5, pal))
+            .child(motion::shimmer_text_bar(
+                "quant-working-shimmer-bar",
+                0.0,
+                2.5,
+                shimmer_base,
+                shimmer_hi,
+            ))
             .child(
                 div()
                     .px(px(8.0))
@@ -2963,11 +3052,28 @@ impl GalerWorkstationView {
 
         if !self.streaming_tools.is_empty() {
             let mut tools_list = div().flex().flex_col().gap(px(3.0));
-            for (name, ok_opt, summary) in self.streaming_tools.iter().rev().take(4).rev() {
+            for (st_idx, (name, ok_opt, summary)) in
+                self.streaming_tools.iter().rev().take(4).rev().enumerate()
+            {
                 let dot_c = match ok_opt {
                     None => accent,
                     Some(true) => t3_soft_emerald(pal),
                     Some(false) => t3_soft_rose(pal),
+                };
+                let dot_el: AnyElement = if ok_opt.is_none() {
+                    motion::pulsing_dot(
+                        SharedString::from(format!("quant-stream-tool-dot-{st_idx}")),
+                        5.0,
+                        dot_c,
+                    )
+                    .into_any_element()
+                } else {
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded(px(99.0))
+                        .bg(to_gpui_rgba(dot_c))
+                        .into_any_element()
                 };
                 tools_list = tools_list.child(
                     div()
@@ -2982,13 +3088,7 @@ impl GalerWorkstationView {
                         .border_color(to_gpui_rgba(hairline))
                         .font_family(crate::MONO_FONT)
                         .text_size(px(10.0))
-                        .child(
-                            div()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded(px(99.0))
-                                .bg(to_gpui_rgba(dot_c)),
-                        )
+                        .child(dot_el)
                         .child(div().text_color(to_gpui_rgba(pal.fg_bright)).child(name.clone()))
                         .child(
                             div()
@@ -3041,7 +3141,8 @@ impl GalerWorkstationView {
             ));
         }
 
-        block.into_any_element()
+        motion::animate_enter_y("quant-live-working-enter", 4.0, motion::DUR_FAST, block)
+            .into_any_element()
     }
 
     fn render_provider_subagent_bar(
@@ -3134,7 +3235,7 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child("Runs on its own"),
                     )
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-subagent-open-parent")
                             .px(px(8.0))
@@ -3148,6 +3249,7 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg))
                             .hover(move |s| {
                                 s.bg(to_gpui_rgba(pal.selected_bg))
+                                    .border_color(to_gpui_rgba(pal.border_strong))
                                     .text_color(to_gpui_rgba(pal.fg_bright))
                             })
                             .cursor_pointer()
@@ -3161,7 +3263,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("← Open parent"),
-                    ),
+                        motion::active_tint(pal.bg, pal),
+                    )),
             )
             .into_any_element()
     }
@@ -3221,14 +3324,18 @@ impl GalerWorkstationView {
                             .min_w(px(0.0))
                             .flex_1()
                             .overflow_hidden()
-                            .child(
+                            .child(if running > 0 {
+                                motion::pulsing_dot("quant-bg-work-dot", 6.0, summary_dot)
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .flex_shrink_0()
                                     .rounded(px(99.0))
-                                    .bg(to_gpui_rgba(summary_dot)),
-                            )
+                                    .bg(to_gpui_rgba(summary_dot))
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -3239,13 +3346,16 @@ impl GalerWorkstationView {
                                     .child(format!("{total} TradingAgents Specialists")),
                             ),
                     )
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-subagents-details-toggle")
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_size(px(10.5))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
@@ -3264,7 +3374,8 @@ impl GalerWorkstationView {
                             } else {
                                 "Details ▸"
                             }),
-                    ),
+                        motion::active_tint(pal.surface_elev, pal),
+                    )),
             );
 
         if self.show_subagent_details {
@@ -3288,7 +3399,7 @@ impl GalerWorkstationView {
                 } else {
                     child.role.clone()
                 };
-                rows = rows.child(
+                rows = rows.child(motion::tactile_active(
                     div()
                         .id(SharedString::from(format!("quant-subagent-row-{sub_idx}")))
                         .flex()
@@ -3347,9 +3458,15 @@ impl GalerWorkstationView {
                                         .child("›"),
                                 ),
                         ),
-                );
+                    motion::active_tint(pal.surface_elev, pal),
+                ));
             }
-            banner = banner.child(rows);
+            banner = banner.child(motion::animate_enter_y(
+                "quant-subagents-body",
+                4.0,
+                motion::DUR_FAST,
+                rows,
+            ));
         }
 
         banner.into_any_element()
@@ -3372,7 +3489,7 @@ impl GalerWorkstationView {
         };
         let rose_fg = t3_soft_rose(pal);
 
-        div()
+        let card = div()
             .p(px(11.0))
             .rounded(px(10.0))
             .bg(to_gpui_rgba(pal.surface_elev))
@@ -3410,7 +3527,7 @@ impl GalerWorkstationView {
                     .flex_col()
                     .gap(px(5.0))
                     .pt(px(6.0))
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-appr-approve")
                             .w_full()
@@ -3442,8 +3559,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Allow once"),
-                    )
-                    .child(
+                        motion::accent_active(Rgba8::rgb(59, 130, 246)),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-appr-always")
                             .w_full()
@@ -3475,8 +3593,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Allow session"),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-appr-decline")
                             .w_full()
@@ -3506,9 +3625,17 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Decline"),
-                    ),
-            )
-            .into_any_element()
+                        Rgba8::rgba(239, 68, 68, 72),
+                    )),
+            );
+
+        motion::animate_enter_y(
+            SharedString::from(format!("quant-appr-card-{thread_id}")),
+            6.0,
+            motion::DUR_NORMAL,
+            card,
+        )
+        .into_any_element()
     }
 
     fn render_quant_composer(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -3555,10 +3682,12 @@ impl GalerWorkstationView {
                                     .child(truncate_chars(att, 26)),
                             ),
                     )
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("quant-att-clear")
                             .flex_shrink_0()
+                            .px(px(3.0))
+                            .rounded(px(4.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
                             .cursor_pointer()
@@ -3570,7 +3699,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("×"),
-                    ),
+                        motion::active_tint(pal.bg, pal),
+                    )),
             );
         }
 
@@ -3634,34 +3764,37 @@ impl GalerWorkstationView {
             pal.fg_muted
         };
 
-        let mut model_trigger = div()
-            .id("quant-model-btn")
-            .flex()
-            .items_center()
-            .gap(px(4.5))
-            .px(px(5.0))
-            .py(px(3.0))
-            .rounded(px(6.0))
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .hover(move |s| s.bg(to_gpui_rgba(pal.selected_bg)))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    toggle_popover(this, PopoverKind::QuantModelMenu, cx);
-                }),
-            )
-            .child(provider_logo(&active_prov_id, 13.0, pal))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_gpui_rgba(pal.fg))
-                    .child(model_short),
-            )
-            .child(render_effort_indicator(effort, pal));
+        let mut model_trigger = motion::tactile_active(
+            div()
+                .id("quant-model-btn")
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .px(px(5.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .hover(move |s| s.bg(to_gpui_rgba(pal.selected_bg)))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        toggle_popover(this, PopoverKind::QuantModelMenu, cx);
+                    }),
+                )
+                .child(provider_logo(&active_prov_id, 13.0, pal))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgba(pal.fg))
+                        .child(model_short),
+                )
+                .child(render_effort_indicator(effort, pal)),
+            motion::active_tint(pal.surface_elev, pal),
+        );
 
         if service_tier.eq_ignore_ascii_case("ultrafast") {
             let bolt_col = to_gpui_rgba(t3_soft_amber(pal));
@@ -3767,12 +3900,13 @@ impl GalerWorkstationView {
                 .border_color(to_gpui_rgba(pal.border_strong));
             for (idx, item) in ac_items.into_iter().enumerate() {
                 let is_sel = idx == ac_selected;
+                let row_bg = if is_sel { pal.selected_bg } else { pal.bg };
                 let badge_col = match item.kind {
                     ComposerAutocompleteKind::Slash => pal.quant_text,
                     ComposerAutocompleteKind::Mention => t3_calm_blue(pal),
                 };
                 let item_clone = item.clone();
-                popup = popup.child(
+                popup = popup.child(motion::interactive_row(
                     div()
                         .id(SharedString::from(format!("quant-ac-{idx}")))
                         .flex()
@@ -3782,11 +3916,7 @@ impl GalerWorkstationView {
                         .px(px(7.0))
                         .py(px(4.5))
                         .rounded(px(6.0))
-                        .bg(to_gpui_rgba(if is_sel {
-                            pal.selected_bg
-                        } else {
-                            pal.bg
-                        }))
+                        .bg(to_gpui_rgba(row_bg))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -3815,9 +3945,17 @@ impl GalerWorkstationView {
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child(item.detail),
                         ),
-                );
+                    row_bg,
+                    pal,
+                ));
             }
-            outer = outer.child(popup);
+            outer = outer.child(motion::animate_enter_y_elevated(
+                "quant-ac-popup-in",
+                6.0,
+                motion::DUR_FAST,
+                motion::surface_shadow_lg(is_dark),
+                popup,
+            ));
         }
 
         // Queued prompts indicator strip (when user sends while a turn is working)
@@ -3856,9 +3994,11 @@ impl GalerWorkstationView {
                                 .text_color(to_gpui_rgba(pal.fg_soft))
                                 .child(truncate_chars(&qp, 34)),
                         )
-                        .child(
+                        .child(motion::tactile_active(
                             div()
                                 .id(SharedString::from(format!("quant-q-rm-{q_idx}")))
+                                .px(px(3.0))
+                                .rounded(px(4.0))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
                                 .cursor_pointer()
@@ -3876,11 +4016,17 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("×"),
-                        ),
+                            motion::active_tint(pal.surface, pal),
+                        )),
                 );
             }
             outer = outer.child(q_box);
         }
+
+        let composer_focused = self.focused_input == Some(InputTarget::QuantPrompt);
+        let focus_accent = t3_calm_blue(pal);
+        let base_border = to_gpui_rgba(pal.border);
+        let focus_border = to_gpui_rgba(focus_accent);
 
         let composer_el = composer
             .child(render_borderless_input(
@@ -3904,7 +4050,7 @@ impl GalerWorkstationView {
                             .items_center()
                             .gap(px(2.0))
                             .flex_shrink_0()
-                            .child(
+                            .child(motion::tactile_active(
                                 div()
                                     .id("quant-attach-btn")
                                     .w(px(24.0))
@@ -3931,8 +4077,9 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child("+"),
-                            )
-                            .child(
+                                motion::active_tint(pal.surface_elev, pal),
+                            ))
+                            .child(motion::tactile_active(
                                 div()
                                     .id("quant-perm-btn")
                                     .w(px(24.0))
@@ -3954,7 +4101,8 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(icon(IconKind::Shield, 13.0, to_gpui_rgba(shield_col))),
-                            )
+                                motion::active_tint(pal.surface_elev, pal),
+                            ))
                             .child(
                                 div()
                                     .px(px(4.0))
@@ -3973,7 +4121,7 @@ impl GalerWorkstationView {
                             .min_w(px(0.0))
                             .child(model_trigger)
                             .when(is_working && has_prompt, |el| {
-                                el.child(
+                                el.child(motion::interactive_outlined(
                                     div()
                                         .id("quant-queue-btn")
                                         .px(px(6.0))
@@ -3995,9 +4143,12 @@ impl GalerWorkstationView {
                                             }),
                                         )
                                         .child("Queue"),
-                                )
+                                    pal.bg,
+                                    pal.border,
+                                    pal,
+                                ))
                             })
-                            .child(
+                            .child(motion::interactive_primary_btn(
                                 div()
                                     .id("quant-send-btn")
                                     .w(px(26.0))
@@ -4028,8 +4179,22 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(if is_working { "■" } else { "↑" }),
-                            ),
+                                send_bg,
+                            )),
                     ),
+            )
+            .with_spring(
+                "quant-composer-focus-spring",
+                SpringAnimation::new(motion::SPRING_FOCUS)
+                    .to(composer_focused)
+                    .with_epsilon(0.004),
+                move |el, phase: AnimationPhase| {
+                    let border_col = phase.interpolate_clamped(base_border, focus_border);
+                    let glow_alpha =
+                        phase.interpolate_clamped(0.0_f32, if is_dark { 0.30 } else { 0.22 });
+                    el.border_color(border_col)
+                        .shadow(motion::focus_ring_shadow(focus_accent, glow_alpha))
+                },
             );
 
         outer.child(composer_el).into_any_element()
@@ -4070,13 +4235,19 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("threads-new-btn")
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_gpui_rgba(pal.fg_muted))
-                            .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                            .hover(move |s| {
+                                s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4085,14 +4256,21 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("+ New"),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("swarm-spawn-3-btn")
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_gpui_rgba(pal.fg_muted))
-                            .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                            .hover(move |s| {
+                                s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4102,7 +4280,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("+ Swarm"),
-                    ),
+                        motion::active_tint(pal.bg, pal),
+                    )),
             );
 
         let thread_query = self
@@ -4133,17 +4312,18 @@ impl GalerWorkstationView {
             ))
             .when(archived_count > 0 || self.show_archived_threads, |el| {
                 let showing_arch = self.show_archived_threads;
-                el.child(
+                let arch_bg = if showing_arch {
+                    pal.selected_bg
+                } else {
+                    pal.surface_elev
+                };
+                el.child(motion::interactive_pill(
                     div()
                         .id("threads-toggle-archived")
                         .px(px(6.0))
                         .h(px(24.0))
                         .rounded(px(5.0))
-                        .bg(to_gpui_rgba(if showing_arch {
-                            pal.selected_bg
-                        } else {
-                            pal.surface_elev
-                        }))
+                        .bg(to_gpui_rgba(arch_bg))
                         .flex()
                         .items_center()
                         .text_size(px(9.5))
@@ -4161,7 +4341,9 @@ impl GalerWorkstationView {
                             }),
                         )
                         .child(format!("Arch ({archived_count})")),
-                )
+                    arch_bg,
+                    pal,
+                ))
             });
 
         let mut list = div()
@@ -4260,11 +4442,20 @@ impl GalerWorkstationView {
                     .child("✓ Done")
                     .into_any_element()
             } else if thread.status == ThreadStatus::Working {
+                let blue = t3_calm_blue(pal);
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_gpui_rgba(t3_calm_blue(pal)))
+                    .text_color(to_gpui_rgba(blue))
                     .whitespace_nowrap()
+                    .child(motion::pulsing_dot(
+                        SharedString::from(format!("thr-working-dot-{}", thread.id)),
+                        5.0,
+                        blue,
+                    ))
                     .child("Working")
                     .into_any_element()
             } else {
@@ -4285,15 +4476,18 @@ impl GalerWorkstationView {
                 short_provider_name(&thread.provider_id),
                 short_model_label(&self.orchestrator, thread)
             );
+            let thr_row_bg = if is_active { pal.surface_elev } else { pal.bg };
+            let thr_group = SharedString::from(format!("quant-thr-row-{idx}"));
 
-            list = list.child(
+            list = list.child(motion::tactile_active(
                 div()
                     .id(SharedString::from(format!("swarm-open-thr-{idx}")))
+                    .group(thr_group.clone())
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(to_gpui_rgba(if is_active { pal.surface_elev } else { pal.bg }))
+                    .bg(to_gpui_rgba(thr_row_bg))
                     .hover(move |s| s.bg(to_gpui_rgba(pal.surface_elev)))
                     .flex()
                     .flex_col()
@@ -4394,7 +4588,10 @@ impl GalerWorkstationView {
                                     .items_center()
                                     .gap(px(4.0))
                                     .flex_shrink_0()
-                                    .child(
+                                    .when(!is_active, |el| {
+                                        el.invisible().group_hover(thr_group, |s| s.visible())
+                                    })
+                                    .child(motion::tactile_active(
                                         div()
                                             .id(SharedString::from(format!("thr-pin-{idx}")))
                                             .px(px(3.0))
@@ -4419,8 +4616,9 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("★"),
-                                    )
-                                    .child(
+                                        motion::active_tint(pal.bg, pal),
+                                    ))
+                                    .child(motion::tactile_active(
                                         div()
                                             .id(SharedString::from(format!("thr-ren-{idx}")))
                                             .px(px(3.0))
@@ -4448,8 +4646,9 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("✎"),
-                                    )
-                                    .child(
+                                        motion::active_tint(pal.bg, pal),
+                                    ))
+                                    .child(motion::tactile_active(
                                         div()
                                             .id(SharedString::from(format!("thr-arch-{idx}")))
                                             .px(px(3.0))
@@ -4473,9 +4672,10 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child(if is_archived { "↩" } else { "▤" }),
-                                    )
+                                        motion::active_tint(pal.bg, pal),
+                                    ))
                                     .when(total_threads_count > 1, |el| {
-                                        el.child(
+                                        el.child(motion::tactile_active(
                                             div()
                                                 .id(SharedString::from(format!("thr-del-{idx}")))
                                                 .px(px(3.0))
@@ -4495,11 +4695,13 @@ impl GalerWorkstationView {
                                                     }),
                                                 )
                                                 .child("×"),
-                                        )
+                                            motion::active_tint(pal.bg, pal),
+                                        ))
                                     }),
                             ),
                     ),
-            );
+                motion::active_tint(thr_row_bg, pal),
+            ));
         }
 
         let footer = div()
@@ -4510,16 +4712,21 @@ impl GalerWorkstationView {
             .py(px(8.0))
             .border_t_1()
             .border_color(to_gpui_rgba(hairline))
-            .child(
+            .child(motion::tactile_active(
                 div()
                     .id("threads-settled-row")
                     .flex()
                     .items_center()
                     .justify_between()
-                    .py(px(2.0))
+                    .px(px(4.0))
+                    .py(px(2.5))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(to_gpui_rgba(pal.fg_muted))
-                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                    .hover(move |s| {
+                        s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4530,13 +4737,14 @@ impl GalerWorkstationView {
                     )
                     .child("Settled")
                     .child(format!("{done_count}  ›")),
-            )
+                motion::active_tint(pal.bg, pal),
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child(motion::tactile_active(
                         div()
                             .id("threads-agents-btn")
                             .w(px(24.0))
@@ -4554,8 +4762,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Agents, 13.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("swarm-open-workflows-btn")
                             .w(px(24.0))
@@ -4573,8 +4782,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Workflow, 13.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        motion::active_tint(pal.bg, pal),
+                    ))
+                    .child(motion::tactile_active(
                         div()
                             .id("threads-options-btn")
                             .w(px(24.0))
@@ -4592,7 +4802,8 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::MoreDots, 13.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        motion::active_tint(pal.bg, pal),
+                    )),
             );
 
         div()
@@ -4638,12 +4849,18 @@ impl GalerWorkstationView {
                         format!("Runs · {}", counts.total)
                     }),
             )
-            .child(
+            .child(motion::tactile_active(
                 div()
                     .id("runs-expand-inbox-btn")
+                    .px(px(4.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
                     .text_size(px(11.0))
                     .text_color(to_gpui_rgba(pal.fg_muted))
-                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                    .hover(move |s| {
+                        s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                            .text_color(to_gpui_rgba(pal.fg_bright))
+                    })
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_mouse_down(
@@ -4654,7 +4871,8 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("Open Workflows ›"),
-            );
+                motion::active_tint(pal.bg, pal),
+            ));
 
         let mut list = div()
             .id("quant-workflows-runs-list")
@@ -4678,13 +4896,16 @@ impl GalerWorkstationView {
                 .flex()
                 .flex_col()
                 .gap(px(7.0))
-                .child(
+                .child(motion::interactive_row(
                     div()
                         .id(SharedString::from(format!("runs-card-hdr-{r_idx}")))
                         .flex()
                         .items_start()
                         .justify_between()
                         .gap(px(8.0))
+                        .px(px(4.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -4734,7 +4955,9 @@ impl GalerWorkstationView {
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child(run.updated_at.clone()),
                         ),
-                )
+                    pal.bg,
+                    pal,
+                ))
                 .child(render_workflow_progress_track(run, pal))
                 .child(
                     div()
@@ -4770,18 +4993,24 @@ impl GalerWorkstationView {
                     .or_else(|| q.choices.last())
                     .filter(|c| allow_choice.is_none_or(|a| a.id != c.id));
 
-                let mut actions_left = div().flex().items_center().gap(px(12.0));
+                let mut actions_left = div().flex().items_center().gap(px(8.0));
                 if let Some(ch) = allow_choice {
                     let run_id_ans = run.run_id.clone();
                     let q_name_ans = q.name.clone();
                     let choice_id_ans = ch.id.clone();
-                    actions_left = actions_left.child(
+                    actions_left = actions_left.child(motion::tactile_active(
                         div()
                             .id(SharedString::from(format!("runs-q-{r_idx}-allow")))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_rgba(blue))
-                            .hover(|s| s.text_color(to_gpui_rgba(Rgba8::rgb(96, 165, 250))))
+                            .hover(move |s| {
+                                s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                    .text_color(to_gpui_rgba(Rgba8::rgb(96, 165, 250)))
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -4798,16 +5027,20 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Allow once"),
-                    );
+                        motion::active_tint(pal.bg, pal),
+                    ));
                 }
 
                 if let Some(ch) = dismiss_choice {
                     let run_id_ans = run.run_id.clone();
                     let q_name_ans = q.name.clone();
                     let choice_id_ans = ch.id.clone();
-                    actions_left = actions_left.child(
+                    actions_left = actions_left.child(motion::interactive_pill(
                         div()
                             .id(SharedString::from(format!("runs-q-{r_idx}-dismiss")))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_gpui_rgba(rose))
@@ -4827,7 +5060,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Dismiss"),
-                    );
+                        pal.bg,
+                        pal,
+                    ));
                 }
 
                 let run_id_modal = run.run_id.clone();
@@ -4846,12 +5081,18 @@ impl GalerWorkstationView {
                             .gap(px(8.0))
                             .pt(px(2.0))
                             .child(actions_left)
-                            .child(
+                            .child(motion::tactile_active(
                                 div()
                                     .id(SharedString::from(format!("runs-open-wf-{r_idx}")))
+                                    .px(px(4.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
                                     .text_size(px(10.5))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
-                                    .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                                    .hover(move |s| {
+                                        s.bg(to_gpui_rgba(motion::hover_tint(pal.bg, pal)))
+                                            .text_color(to_gpui_rgba(pal.fg_bright))
+                                    })
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -4864,7 +5105,8 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child("Open Workflows ›"),
-                            ),
+                                motion::active_tint(pal.bg, pal),
+                            )),
                     );
             } else if let Some(ref detail) = run.detail {
                 row = row.child(
@@ -4915,27 +5157,74 @@ impl GalerWorkstationView {
             } else {
                 to_gpui_rgba(pal.fg_muted)
             };
-            div()
-                .id(id)
+            motion::interactive_icon_btn(
+                div()
+                    .id(id)
+                    .w(px(34.0))
+                    .h(px(32.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(bg)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dispatch_command(
+                                "inspector:set",
+                                json!({ "tab": tab_key, "toggle": true }),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(icon(kind, 16.0, fg)),
+                selected,
+                pal,
+            )
+        };
+
+        let trading_rail_btn = {
+            let base_btn = div()
+                .id("rail-trading-panel")
                 .w(px(34.0))
                 .h(px(32.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(8.0))
-                .bg(bg)
+                .bg(to_gpui_rgba(if bot_open {
+                    pal.fg_bright
+                } else {
+                    pal.surface_elev
+                }))
+                .border_1()
+                .border_color(to_gpui_rgba(if bot_open {
+                    pal.fg_bright
+                } else {
+                    pal.border
+                }))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.dispatch_command(
-                            "inspector:set",
-                            json!({ "tab": tab_key, "toggle": true }),
+                            "bottom:set",
+                            json!({ "open": !bot_open }),
                             cx,
                         );
                     }),
                 )
-                .child(icon(kind, 16.0, fg))
+                .child(icon(
+                    IconKind::BottomDrawer,
+                    16.0,
+                    to_gpui_rgba(if bot_open { pal.bg } else { pal.fg_bright }),
+                ));
+            if bot_open {
+                motion::interactive_icon_btn(base_btn, true, pal)
+            } else {
+                motion::interactive_outlined(base_btn, pal.surface_elev, pal.border, pal)
+            }
         };
 
         div()
@@ -4961,7 +5250,7 @@ impl GalerWorkstationView {
                     .justify_center()
                     .border_b_1()
                     .border_color(to_gpui_rgba(pal.chrome_line))
-                    .child(
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("rail-screenshot")
                             .w(px(34.0))
@@ -4978,7 +5267,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Camera, 16.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        false,
+                        pal,
+                    )),
             )
             .child(
                 div()
@@ -5077,44 +5368,8 @@ impl GalerWorkstationView {
                     .gap(px(5.0))
                     .border_t_1()
                     .border_color(to_gpui_rgba(pal.chrome_line))
-                    .child(
-                        div()
-                            .id("rail-trading-panel")
-                            .w(px(34.0))
-                            .h(px(32.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.0))
-                            .bg(to_gpui_rgba(if bot_open {
-                                pal.fg_bright
-                            } else {
-                                pal.surface_elev
-                            }))
-                            .border_1()
-                            .border_color(to_gpui_rgba(if bot_open {
-                                pal.fg_bright
-                            } else {
-                                pal.border
-                            }))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_command(
-                                        "bottom:set",
-                                        json!({ "open": !bot_open }),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(icon(
-                                IconKind::BottomDrawer,
-                                16.0,
-                                to_gpui_rgba(if bot_open { pal.bg } else { pal.fg_bright }),
-                            )),
-                    )
-                    .child(
+                    .child(trading_rail_btn)
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("rail-settings")
                             .w(px(34.0))
@@ -5146,7 +5401,9 @@ impl GalerWorkstationView {
                                 16.0,
                                 to_gpui_rgba(if settings_open { pal.bg } else { pal.fg_muted }),
                             )),
-                    ),
+                        settings_open,
+                        pal,
+                    )),
             )
     }
 
@@ -5157,10 +5414,21 @@ impl GalerWorkstationView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tab = self.engine.workspace.inspector_tab;
-        let width = if tab == InspectorTab::PineEditor && self.pine_maximized {
+        let dock_w = if tab == InspectorTab::PineEditor && self.pine_maximized {
             460.0
         } else {
             296.0
+        };
+        let tab_key: u64 = match tab {
+            InspectorTab::OrderBook => 1,
+            InspectorTab::Watchlist => 2,
+            InspectorTab::OrderPanel => 3,
+            InspectorTab::Alerts => 4,
+            InspectorTab::Journal => 5,
+            InspectorTab::PineEditor => 6,
+            InspectorTab::ObjectTree => 7,
+            InspectorTab::DataWindow => 8,
+            InspectorTab::Tables => 9,
         };
         let body = match tab {
             InspectorTab::OrderBook => self.render_orderbook_panel(pal, cx).into_any_element(),
@@ -5174,18 +5442,36 @@ impl GalerWorkstationView {
             InspectorTab::Tables => self.render_tables_panel(pal, cx).into_any_element(),
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(px(width))
-            .h_full()
-            .min_h(px(0.0))
-            .overflow_hidden()
-            .bg(to_gpui_rgba(pal.bg))
-            .border_l_1()
-            .border_color(to_gpui_rgba(pal.chrome_line))
-            .child(body)
+        let inner = motion::animate_fade(
+            ("right-dock-tab", tab_key),
+            motion::DUR_FAST,
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w(px(296.0))
+                .h_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(body),
+        );
+
+        motion::spring_width_container(
+            "right-dock-spring",
+            0.0,
+            dock_w,
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .h_full()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .bg(to_gpui_rgba(pal.bg))
+                .border_l_1()
+                .border_color(to_gpui_rgba(pal.chrome_line))
+                .child(inner),
+        )
     }
 
     /// Full Vela Order Book (`Book | DOM | Trades`) with real venue filter, real tick grouping,
@@ -5221,7 +5507,7 @@ impl GalerWorkstationView {
             .px(px(9.0))
             .border_b_1()
             .border_color(to_gpui_rgba(pal.chrome_line))
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("ob-venue-btn")
                     .flex()
@@ -5253,13 +5539,15 @@ impl GalerWorkstationView {
                     )
                     .child(icon(IconKind::ChevronDown, 10.0, to_gpui_rgba(pal.fg_muted)))
                     .child(icon(IconKind::InfoCircle, 11.0, to_gpui_rgba(pal.fg_muted))),
-            )
+                pal.bg,
+                pal,
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .child(
+                    .child(motion::interactive_outlined(
                         div()
                             .id("ob-tick-btn")
                             .flex()
@@ -5283,8 +5571,11 @@ impl GalerWorkstationView {
                             )
                             .child(format_tick_chip(cfg.tick_group))
                             .child(icon(IconKind::ChevronDown, 9.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        pal.surface_elev,
+                        pal.border_faint,
+                        pal,
+                    ))
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("ob-sliders-btn")
                             .w(px(22.0))
@@ -5301,12 +5592,15 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Sliders, 13.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        false,
+                        pal,
+                    ))
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("ob-close")
                             .w(px(20.0))
                             .h(px(20.0))
+                            .rounded(px(4.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5318,7 +5612,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        false,
+                        pal,
+                    )),
             );
 
         // `Book | DOM | Trades` tabs
@@ -5334,7 +5630,7 @@ impl GalerWorkstationView {
             ("trades", "Trades", OrderBookSubTab::Trades),
         ] {
             let active = sub == variant;
-            subtabs = subtabs.child(
+            subtabs = subtabs.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("ob-tab-{key}")))
                     .flex_1()
@@ -5355,7 +5651,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(lbl),
-            );
+                pal.bg,
+                pal,
+            ));
         }
 
         let col_header = match sub {
@@ -5438,7 +5736,7 @@ impl GalerWorkstationView {
                     for (idx, (px_val, qty, total, venue_nm)) in ask_rows.into_iter().enumerate() {
                         let metric = if cfg.cumulative_bars { total } else { qty };
                         let bar_w = ((metric / max_ask_metric) * 246.0).clamp(6.0, 246.0) as f32;
-                        rows_col = rows_col.child(
+                        rows_col = rows_col.child(motion::interactive_row(
                             div()
                                 .id(SharedString::from(format!("ob-ask-{idx}")))
                                 .relative()
@@ -5496,7 +5794,9 @@ impl GalerWorkstationView {
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .child(format_qty(total, px_val, cfg.size_in_quote)),
                                 ),
-                        );
+                            pal.bg,
+                            pal,
+                        ));
                     }
 
                     // Mid-Price & Spread Banner
@@ -5551,7 +5851,7 @@ impl GalerWorkstationView {
                         let bar_w = ((metric / max_bid_metric) * 246.0).clamp(6.0, 246.0) as f32;
                         let px_val = lvl.price;
                         let venue_nm = lvl.venue.clone();
-                        rows_col = rows_col.child(
+                        rows_col = rows_col.child(motion::interactive_row(
                             div()
                                 .id(SharedString::from(format!("ob-bid-{idx}")))
                                 .relative()
@@ -5609,7 +5909,9 @@ impl GalerWorkstationView {
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .child(format_qty(bid_cum, px_val, cfg.size_in_quote)),
                                 ),
-                        );
+                            pal.bg,
+                            pal,
+                        ));
                     }
                 }
             }
@@ -5629,7 +5931,7 @@ impl GalerWorkstationView {
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child("Click level to fill & plan route"),
                         )
-                        .child(
+                        .child(motion::interactive_pill(
                             div()
                                 .id("dom-reset-btn")
                                 .px(px(6.0))
@@ -5651,7 +5953,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("Reset"),
-                        ),
+                            pal.surface_elev,
+                            pal,
+                        )),
                 );
                 if let Some(bv) = &book_view {
                     let tick_grp = cfg.tick_group;
@@ -5665,7 +5969,7 @@ impl GalerWorkstationView {
                         let sold = dom_d.sold_qty;
                         let bought = dom_d.bought_qty;
                         let delta = dom_d.net_delta();
-                        rows_col = rows_col.child(
+                        rows_col = rows_col.child(motion::interactive_row(
                             div()
                                 .id(SharedString::from(format!("dom-ask-{idx}")))
                                 .flex()
@@ -5722,7 +6026,9 @@ impl GalerWorkstationView {
                                         }))
                                         .child(format!("{delta:+.2}")),
                                 ),
-                        );
+                            pal.bg,
+                            pal,
+                        ));
                     }
                     rows_col = rows_col.child(
                         div()
@@ -5764,7 +6070,7 @@ impl GalerWorkstationView {
                         let sold = dom_d.sold_qty;
                         let bought = dom_d.bought_qty;
                         let delta = dom_d.net_delta();
-                        rows_col = rows_col.child(
+                        rows_col = rows_col.child(motion::interactive_row(
                             div()
                                 .id(SharedString::from(format!("dom-bid-{idx}")))
                                 .flex()
@@ -5823,7 +6129,9 @@ impl GalerWorkstationView {
                                         }))
                                         .child(format!("{delta:+.2}")),
                                 ),
-                        );
+                            pal.bg,
+                            pal,
+                        ));
                     }
                 }
             }
@@ -5906,6 +6214,51 @@ impl GalerWorkstationView {
                 };
 
                 // Trades top bar: Pause toggle + 1m Buy/Sell % + total quote volume
+                let pause_btn_base = div()
+                    .id("trades-pause-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(if paused {
+                        pal.warning
+                    } else {
+                        pal.surface_elev
+                    }))
+                    .text_color(to_gpui_rgba(if paused {
+                        pal.bg
+                    } else {
+                        pal.fg_bright
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.trades_paused = !paused;
+                            this.dispatch_command(
+                                "orderbook:config",
+                                json!({ "tapePaused": !paused }),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(icon(
+                        if paused {
+                            IconKind::Play
+                        } else {
+                            IconKind::Pause
+                        },
+                        9.0,
+                        to_gpui_rgba(if paused { pal.bg } else { pal.fg_soft }),
+                    ))
+                    .child(if paused { "Paused" } else { "Pause" });
+                let pause_btn = if paused {
+                    motion::interactive_primary_btn(pause_btn_base, pal.warning)
+                } else {
+                    motion::interactive_pill(pause_btn_base, pal.surface_elev, pal)
+                };
                 rows_col = rows_col.child(
                     div()
                         .flex()
@@ -5916,48 +6269,7 @@ impl GalerWorkstationView {
                         .border_b_1()
                         .border_color(to_gpui_rgba(pal.border_faint))
                         .text_size(px(10.0))
-                        .child(
-                            div()
-                                .id("trades-pause-btn")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(to_gpui_rgba(if paused {
-                                    pal.warning
-                                } else {
-                                    pal.surface_elev
-                                }))
-                                .text_color(to_gpui_rgba(if paused {
-                                    pal.bg
-                                } else {
-                                    pal.fg_bright
-                                }))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.trades_paused = !paused;
-                                        this.dispatch_command(
-                                            "orderbook:config",
-                                            json!({ "tapePaused": !paused }),
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(icon(
-                                    if paused {
-                                        IconKind::Play
-                                    } else {
-                                        IconKind::Pause
-                                    },
-                                    9.0,
-                                    to_gpui_rgba(if paused { pal.bg } else { pal.fg_soft }),
-                                ))
-                                .child(if paused { "Paused" } else { "Pause" }),
-                        )
+                        .child(pause_btn)
                         .child(
                             div()
                                 .text_color(to_gpui_rgba(pal.up_text))
@@ -6078,6 +6390,12 @@ impl GalerWorkstationView {
                     .child(format!("{sell_pct:.0}% S")),
             );
 
+        let ob_sub_key: u64 = match sub {
+            OrderBookSubTab::Book => 1,
+            OrderBookSubTab::Dom => 2,
+            OrderBookSubTab::Trades => 3,
+        };
+
         div()
             .flex()
             .flex_col()
@@ -6085,7 +6403,11 @@ impl GalerWorkstationView {
             .child(top_bar)
             .child(subtabs)
             .child(col_header)
-            .child(rows_col)
+            .child(motion::animate_fade(
+                ("ob-subtab-fade", ob_sub_key),
+                motion::DUR_FAST,
+                rows_col,
+            ))
             .child(imbalance_foot)
     }
 
@@ -6128,23 +6450,25 @@ impl GalerWorkstationView {
         for (w_idx, wl) in self.engine.workspace.watchlists.iter().enumerate() {
             let is_cur = wl.id == active_wl_id;
             let sel_id = wl.id.clone();
-            wl_tabs_row = wl_tabs_row.child(
+            let tab_bg = if is_cur {
+                pal.selected_bg
+            } else {
+                pal.surface_elev
+            };
+            let tab_bdr = if is_cur {
+                pal.accent_bright
+            } else {
+                pal.border_faint
+            };
+            wl_tabs_row = wl_tabs_row.child(motion::interactive_outlined(
                 div()
                     .id(SharedString::from(format!("wl-tab-{w_idx}")))
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if is_cur {
-                        pal.selected_bg
-                    } else {
-                        pal.surface_elev
-                    }))
+                    .bg(to_gpui_rgba(tab_bg))
                     .border_1()
-                    .border_color(to_gpui_rgba(if is_cur {
-                        pal.accent_bright
-                    } else {
-                        pal.border_faint
-                    }))
+                    .border_color(to_gpui_rgba(tab_bdr))
                     .text_size(px(9.5))
                     .font_weight(if is_cur {
                         FontWeight::SEMIBOLD
@@ -6169,7 +6493,10 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(wl.name.clone()),
-            );
+                tab_bg,
+                tab_bdr,
+                pal,
+            ));
         }
         wl_tabs_row = wl_tabs_row.child(div().w(px(74.0)).child(render_compact_input(
             self,
@@ -6180,7 +6507,7 @@ impl GalerWorkstationView {
             cx,
         )));
         if self.engine.workspace.watchlists.len() > 1 {
-            wl_tabs_row = wl_tabs_row.child(
+            wl_tabs_row = wl_tabs_row.child(motion::interactive_outlined(
                 div()
                     .id("wl-del-active")
                     .px(px(5.0))
@@ -6199,7 +6526,10 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("Del"),
-            );
+                pal.bg,
+                pal.border_faint,
+                pal,
+            ));
         }
 
         #[derive(Clone)]
@@ -6280,7 +6610,7 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child(motion::interactive_outlined(
                         div()
                             .id("wl-view-btn")
                             .flex()
@@ -6303,10 +6633,19 @@ impl GalerWorkstationView {
                             )
                             .child("View")
                             .child(icon(IconKind::ChevronDown, 9.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        pal.surface_elev,
+                        pal.border_faint,
+                        pal,
+                    ))
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("wl-close")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -6315,7 +6654,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        false,
+                        pal,
+                    )),
             );
 
         // Search + inline `+ Symbol` row
@@ -6341,7 +6682,7 @@ impl GalerWorkstationView {
                 pal,
                 cx,
             ))
-            .child(
+            .child(motion::interactive_primary_btn(
                 div()
                     .id("wl-add-btn")
                     .w(px(26.0))
@@ -6362,7 +6703,8 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("+"),
-            );
+                pal.fg_bright,
+            ));
 
         // `All | Gainers | Losers` segmented filter
         let mut seg = div()
@@ -6378,17 +6720,18 @@ impl GalerWorkstationView {
             ("losers", "Losers", WatchlistFilter::Losers),
         ] {
             let active = filter == f_enum;
-            seg = seg.child(
+            let seg_bg = if active {
+                pal.selected_bg
+            } else {
+                pal.surface_elev
+            };
+            seg = seg.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("wl-f-{key}")))
                     .flex_1()
                     .py(px(3.0))
                     .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if active {
-                        pal.selected_bg
-                    } else {
-                        pal.surface_elev
-                    }))
+                    .bg(to_gpui_rgba(seg_bg))
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(if active { pal.fg_bright } else { pal.fg_muted }))
                     .flex()
@@ -6401,7 +6744,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(lbl),
-            );
+                seg_bg,
+                pal,
+            ));
         }
 
         // Clickable column sort headers (`Symbol | Last | Day %`)
@@ -6414,9 +6759,12 @@ impl GalerWorkstationView {
             .border_b_1()
             .border_color(to_gpui_rgba(pal.border_faint))
             .text_size(px(10.0))
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("wl-hdr-sym")
+                    .px(px(4.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
                     .text_color(to_gpui_rgba(if wl_cfg.sort_by == "symbol" {
                         pal.fg_bright
                     } else {
@@ -6438,15 +6786,20 @@ impl GalerWorkstationView {
                     } else {
                         "Symbol"
                     }),
-            )
+                pal.bg,
+                pal,
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
-                    .child(
+                    .gap(px(10.0))
+                    .child(motion::interactive_pill(
                         div()
                             .id("wl-hdr-last")
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_color(to_gpui_rgba(if wl_cfg.sort_by == "price" {
                                 pal.fg_bright
                             } else {
@@ -6470,10 +6823,15 @@ impl GalerWorkstationView {
                             } else {
                                 "Last"
                             }),
-                    )
-                    .child(
+                        pal.bg,
+                        pal,
+                    ))
+                    .child(motion::interactive_pill(
                         div()
                             .id("wl-hdr-chg")
+                            .px(px(4.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_color(to_gpui_rgba(if wl_cfg.sort_by == "change" {
                                 pal.fg_bright
                             } else {
@@ -6495,7 +6853,9 @@ impl GalerWorkstationView {
                             } else {
                                 "Day %"
                             }),
-                    ),
+                        pal.bg,
+                        pal,
+                    )),
             );
 
         let mut list = div()
@@ -6535,136 +6895,155 @@ impl GalerWorkstationView {
                 format_price(it.last)
             };
 
-            div()
-                .id(SharedString::from(format!("wl-row-{idx}")))
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .bg(to_gpui_rgba(if is_active { pal.selected_bg } else { pal.bg }))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch_command("chart:setSymbol", json!({ "symbol": sym_str }), cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("wl-flag-{idx}")))
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(99.0))
-                                .bg(to_gpui_rgba(flag_col))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.dispatch_command(
-                                            "watchlists:setFlag",
-                                            json!({
-                                                "symbol": sym_flag,
-                                                "flag": next_flag
-                                            }),
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("wl-pin-{idx}")))
-                                .text_size(px(10.5))
-                                .text_color(to_gpui_rgba(if is_pinned {
-                                    pal.flare_warm
-                                } else {
-                                    pal.fg_muted
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.dispatch_command(
-                                            "tray:pin",
-                                            json!({ "id": sym_pin, "pinned": !is_pinned }),
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(if is_pinned { "★" } else { "☆" }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(to_gpui_rgba(pal.fg_bright))
-                                        .child(it.ticker.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.0))
-                                        .text_color(to_gpui_rgba(pal.fg_muted))
-                                        .child(it.venue.clone()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .font_family(crate::MONO_FONT)
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(to_gpui_rgba(pal.fg_bright))
-                                        .child(primary_val),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(to_gpui_rgba(pct_col))
-                                        .child(format!("{:+.2}%", it.pct)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("wl-rem-{idx}")))
-                                .px(px(2.0))
-                                .text_size(px(10.5))
-                                .text_color(to_gpui_rgba(pal.fg_muted))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.dispatch_command(
-                                            "watchlist:config",
-                                            json!({ "removeSymbol": sym_rem }),
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child("×"),
-                        ),
-                )
+            let row_bg = if is_active { pal.selected_bg } else { pal.bg };
+            let wl_grp = SharedString::from(format!("wl-row-grp-{idx}"));
+
+            motion::interactive_row(
+                div()
+                    .id(SharedString::from(format!("wl-row-{idx}")))
+                    .group(wl_grp.clone())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(to_gpui_rgba(row_bg))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.dispatch_command("chart:setSymbol", json!({ "symbol": sym_str }), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(motion::interactive_primary_btn(
+                                div()
+                                    .id(SharedString::from(format!("wl-flag-{idx}")))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(99.0))
+                                    .bg(to_gpui_rgba(flag_col))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.dispatch_command(
+                                                "watchlists:setFlag",
+                                                json!({
+                                                    "symbol": sym_flag,
+                                                    "flag": next_flag
+                                                }),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                flag_col,
+                            ))
+                            .child(motion::interactive_pill(
+                                div()
+                                    .id(SharedString::from(format!("wl-pin-{idx}")))
+                                    .px(px(2.0))
+                                    .rounded(px(3.0))
+                                    .text_size(px(10.5))
+                                    .text_color(to_gpui_rgba(if is_pinned {
+                                        pal.flare_warm
+                                    } else {
+                                        pal.fg_muted
+                                    }))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.dispatch_command(
+                                                "tray:pin",
+                                                json!({ "id": sym_pin, "pinned": !is_pinned }),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_pinned { "★" } else { "☆" }),
+                                row_bg,
+                                pal,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(to_gpui_rgba(pal.fg_bright))
+                                            .child(it.ticker.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(to_gpui_rgba(pal.fg_muted))
+                                            .child(it.venue.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .font_family(crate::MONO_FONT)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(to_gpui_rgba(pal.fg_bright))
+                                            .child(primary_val),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(to_gpui_rgba(pct_col))
+                                            .child(format!("{:+.2}%", it.pct)),
+                                    ),
+                            )
+                            .child(motion::interactive_pill(
+                                div()
+                                    .id(SharedString::from(format!("wl-rem-{idx}")))
+                                    .px(px(3.0))
+                                    .rounded(px(3.0))
+                                    .text_size(px(10.5))
+                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                    .invisible()
+                                    .group_hover(wl_grp, |s| s.visible())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.dispatch_command(
+                                                "watchlist:config",
+                                                json!({ "removeSymbol": sym_rem }),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("×"),
+                                row_bg,
+                                pal,
+                            )),
+                    ),
+                row_bg,
+                pal,
+            )
         };
 
         let mut row_idx = 0_usize;
@@ -7025,63 +7404,70 @@ impl GalerWorkstationView {
                     ),
             );
 
+        let buy_tab_base = div()
+            .id("ord-side-buy")
+            .flex_1()
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(to_gpui_rgba(if side_buy { pal.up } else { pal.surface_elev }))
+            .flex()
+            .justify_center()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(to_gpui_rgba(if side_buy {
+                Rgba8::rgb(255, 255, 255)
+            } else {
+                pal.fg_soft
+            }))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.order_ticket.side_buy = true;
+                    this.clear_cached_route_plan();
+                    cx.notify();
+                }),
+            )
+            .child("BUY");
+        let sell_tab_base = div()
+            .id("ord-side-sell")
+            .flex_1()
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(to_gpui_rgba(if !side_buy { pal.down } else { pal.surface_elev }))
+            .flex()
+            .justify_center()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(to_gpui_rgba(if !side_buy {
+                Rgba8::rgb(255, 255, 255)
+            } else {
+                pal.fg_soft
+            }))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.order_ticket.side_buy = false;
+                    this.clear_cached_route_plan();
+                    cx.notify();
+                }),
+            )
+            .child("SELL");
+
         let side_tabs = div()
             .flex()
             .gap(px(5.0))
-            .child(
-                div()
-                    .id("ord-side-buy")
-                    .flex_1()
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(if side_buy { pal.up } else { pal.surface_elev }))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgba(if side_buy {
-                        Rgba8::rgb(255, 255, 255)
-                    } else {
-                        pal.fg_soft
-                    }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.order_ticket.side_buy = true;
-                            this.clear_cached_route_plan();
-                            cx.notify();
-                        }),
-                    )
-                    .child("BUY"),
-            )
-            .child(
-                div()
-                    .id("ord-side-sell")
-                    .flex_1()
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(to_gpui_rgba(if !side_buy { pal.down } else { pal.surface_elev }))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgba(if !side_buy {
-                        Rgba8::rgb(255, 255, 255)
-                    } else {
-                        pal.fg_soft
-                    }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.order_ticket.side_buy = false;
-                            this.clear_cached_route_plan();
-                            cx.notify();
-                        }),
-                    )
-                    .child("SELL"),
-            );
+            .child(if side_buy {
+                motion::interactive_primary_btn(buy_tab_base, pal.up)
+            } else {
+                motion::interactive_pill(buy_tab_base, pal.surface_elev, pal)
+            })
+            .child(if !side_buy {
+                motion::interactive_primary_btn(sell_tab_base, pal.down)
+            } else {
+                motion::interactive_pill(sell_tab_base, pal.surface_elev, pal)
+            });
 
         let stop_limit_on = self.order_ticket.stop_limit_mode;
         let trailing_on = self.order_ticket.trailing_stop_mode;
@@ -7099,20 +7485,22 @@ impl GalerWorkstationView {
         ];
         for (idx, (lbl, k, sl_m, tr_m)) in pro_types.into_iter().enumerate() {
             let sel = kind == k && stop_limit_on == sl_m && trailing_on == tr_m;
-            kind_tabs = kind_tabs.child(
+            let k_bg = if sel { pal.selected_bg } else { pal.bg };
+            let k_bdr = if sel {
+                pal.border_strong
+            } else {
+                pal.border_faint
+            };
+            kind_tabs = kind_tabs.child(motion::interactive_outlined(
                 div()
                     .id(SharedString::from(format!("ord-k-{idx}")))
                     .flex_1()
                     .min_w(px(46.0))
                     .py(px(3.5))
                     .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
+                    .bg(to_gpui_rgba(k_bg))
                     .border_1()
-                    .border_color(to_gpui_rgba(if sel {
-                        pal.border_strong
-                    } else {
-                        pal.border_faint
-                    }))
+                    .border_color(to_gpui_rgba(k_bdr))
                     .flex()
                     .justify_center()
                     .text_size(px(9.5))
@@ -7129,37 +7517,55 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(lbl),
-            );
+                k_bg,
+                k_bdr,
+                pal,
+            ));
         }
 
         let mut tif_flags_row = div().flex().items_center().justify_between().gap(px(4.0));
         let mut tif_pills = div().flex().items_center().gap(px(3.0));
         for (t_idx, tif_lbl) in ["GTC", "IOC", "FOK"].into_iter().enumerate() {
             let sel = tif_active.eq_ignore_ascii_case(tif_lbl);
-            tif_pills = tif_pills.child(
-                div()
-                    .id(SharedString::from(format!("ord-tif-{t_idx}")))
-                    .px(px(5.5))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.bg }))
-                    .border_1()
-                    .border_color(to_gpui_rgba(pal.border_faint))
-                    .font_family(crate::MONO_FONT)
-                    .text_size(px(9.0))
-                    .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_muted }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.order_ticket.tif = tif_lbl.to_owned();
-                            this.clear_cached_route_plan();
-                            cx.notify();
-                        }),
-                    )
-                    .child(tif_lbl),
-            );
+            let tif_el = div()
+                .id(SharedString::from(format!("ord-tif-{t_idx}")))
+                .px(px(5.5))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.bg }))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_faint))
+                .font_family(crate::MONO_FONT)
+                .text_size(px(9.0))
+                .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_muted }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.order_ticket.tif = tif_lbl.to_owned();
+                        this.clear_cached_route_plan();
+                        cx.notify();
+                    }),
+                )
+                .child(tif_lbl);
+            tif_pills = tif_pills.child(if sel {
+                motion::interactive_primary_btn(tif_el, pal.fg_bright)
+            } else {
+                motion::interactive_outlined(tif_el, pal.bg, pal.border_faint, pal)
+            });
         }
+        let ro_bg = if reduce_only { pal.selected_bg } else { pal.bg };
+        let ro_bdr = if reduce_only {
+            pal.accent_bright
+        } else {
+            pal.border_faint
+        };
+        let po_bg = if post_only { pal.selected_bg } else { pal.bg };
+        let po_bdr = if post_only {
+            pal.accent_bright
+        } else {
+            pal.border_faint
+        };
         tif_flags_row = tif_flags_row
             .child(tif_pills)
             .child(
@@ -7167,23 +7573,15 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(3.0))
-                    .child(
+                    .child(motion::interactive_outlined(
                         div()
                             .id("ord-reduce-only")
                             .px(px(5.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(to_gpui_rgba(if reduce_only {
-                                pal.selected_bg
-                            } else {
-                                pal.bg
-                            }))
+                            .bg(to_gpui_rgba(ro_bg))
                             .border_1()
-                            .border_color(to_gpui_rgba(if reduce_only {
-                                pal.accent_bright
-                            } else {
-                                pal.border_faint
-                            }))
+                            .border_color(to_gpui_rgba(ro_bdr))
                             .text_size(px(9.0))
                             .text_color(to_gpui_rgba(if reduce_only {
                                 pal.fg_bright
@@ -7200,24 +7598,19 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("RO"),
-                    )
-                    .child(
+                        ro_bg,
+                        ro_bdr,
+                        pal,
+                    ))
+                    .child(motion::interactive_outlined(
                         div()
                             .id("ord-post-only")
                             .px(px(5.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(to_gpui_rgba(if post_only {
-                                pal.selected_bg
-                            } else {
-                                pal.bg
-                            }))
+                            .bg(to_gpui_rgba(po_bg))
                             .border_1()
-                            .border_color(to_gpui_rgba(if post_only {
-                                pal.accent_bright
-                            } else {
-                                pal.border_faint
-                            }))
+                            .border_color(to_gpui_rgba(po_bdr))
                             .text_size(px(9.0))
                             .text_color(to_gpui_rgba(if post_only {
                                 pal.fg_bright
@@ -7234,40 +7627,46 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("PO"),
-                    ),
+                        po_bg,
+                        po_bdr,
+                        pal,
+                    )),
             );
 
         let mut qty_row = div().flex().gap(px(4.0));
         for (idx, preset) in [0.1_f64, 0.25, 0.5, 1.0, 2.0].into_iter().enumerate() {
             let active = (qty - preset).abs() < 1e-6;
-            qty_row = qty_row.child(
-                div()
-                    .id(SharedString::from(format!("ord-qty-{idx}")))
-                    .flex_1()
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if active {
-                        pal.fg_bright
-                    } else {
-                        pal.surface_elev
-                    }))
-                    .font_family(crate::MONO_FONT)
-                    .text_size(px(10.0))
-                    .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_soft }))
-                    .flex()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.order_qty = preset;
-                            this.inputs.set(InputTarget::OrderQty, format!("{preset}"));
-                            this.clear_cached_route_plan();
-                            cx.notify();
-                        }),
-                    )
-                    .child(format!("{preset}")),
-            );
+            let qty_el = div()
+                .id(SharedString::from(format!("ord-qty-{idx}")))
+                .flex_1()
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(to_gpui_rgba(if active {
+                    pal.fg_bright
+                } else {
+                    pal.surface_elev
+                }))
+                .font_family(crate::MONO_FONT)
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_soft }))
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.order_qty = preset;
+                        this.inputs.set(InputTarget::OrderQty, format!("{preset}"));
+                        this.clear_cached_route_plan();
+                        cx.notify();
+                    }),
+                )
+                .child(format!("{preset}"));
+            qty_row = qty_row.child(if active {
+                motion::interactive_primary_btn(qty_el, pal.fg_bright)
+            } else {
+                motion::interactive_pill(qty_el, pal.surface_elev, pal)
+            });
         }
 
         let mut body = div()
@@ -7429,7 +7828,7 @@ impl GalerWorkstationView {
                 div()
                     .flex()
                     .gap(px(6.0))
-                    .child(
+                    .child(motion::interactive_outlined(
                         div()
                             .id("router-plan-btn")
                             .flex_1()
@@ -7468,8 +7867,11 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Plan Route"),
-                    )
-                    .child(
+                        pal.surface_elev,
+                        pal.border_strong,
+                        pal,
+                    ))
+                    .child(motion::interactive_primary_btn(
                         div()
                             .id("router-exec-paper")
                             .flex_1()
@@ -7583,7 +7985,8 @@ impl GalerWorkstationView {
                                     (OrderKind::Stop, false) => "Place Stop SELL",
                                 }
                             }),
-                    ),
+                        if side_buy { pal.up } else { pal.down },
+                    )),
             );
 
         if let Some(plan) = self.cached_route_plan_matches(side_buy, qty) {
@@ -7689,25 +8092,28 @@ impl GalerWorkstationView {
         let mut cond_pills = div().flex().flex_wrap().gap(px(4.0));
         for (idx, c) in AlertConditionKind::ALL.into_iter().enumerate() {
             let sel = self.alert_condition == c;
-            cond_pills = cond_pills.child(
-                div()
-                    .id(SharedString::from(format!("alr-cond-{idx}")))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.surface_elev }))
-                    .text_size(px(10.0))
-                    .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_soft }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.alert_condition = c;
-                            cx.notify();
-                        }),
-                    )
-                    .child(c.label()),
-            );
+            let pill_base = div()
+                .id(SharedString::from(format!("alr-cond-{idx}")))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.surface_elev }))
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_soft }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.alert_condition = c;
+                        cx.notify();
+                    }),
+                )
+                .child(c.label());
+            cond_pills = cond_pills.child(if sel {
+                motion::interactive_primary_btn(pill_base, pal.fg_bright)
+            } else {
+                motion::interactive_pill(pill_base, pal.surface_elev, pal)
+            });
         }
 
         let mut body = div()
@@ -7742,7 +8148,7 @@ impl GalerWorkstationView {
                 div()
                     .flex()
                     .gap(px(6.0))
-                    .child(
+                    .child(motion::interactive_primary_btn(
                         div()
                             .id("alert-add")
                             .flex_1()
@@ -7762,8 +8168,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Create Alert"),
-                    )
-                    .child(
+                        pal.fg_bright,
+                    ))
+                    .child(motion::interactive_outlined(
                         div()
                             .id("alert-eval")
                             .flex_1()
@@ -7784,7 +8191,10 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Evaluate"),
-                    ),
+                        pal.surface_elev,
+                        pal.border,
+                        pal,
+                    )),
             )
             .child(
                 div()
@@ -7798,22 +8208,45 @@ impl GalerWorkstationView {
             let rid_tog = rule.id.clone();
             let rid_del = rule.id.clone();
             let active = rule.active;
+            let status_dot: AnyElement = if active {
+                motion::pulsing_dot(
+                    SharedString::from(format!("alr-dot-{}", rule.id)),
+                    7.0,
+                    pal.up,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(99.0))
+                    .bg(to_gpui_rgba(pal.fg_muted))
+                    .into_any_element()
+            };
             body = body.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .p(px(7.0))
+                    .gap(px(6.0))
+                    .p(px(5.0))
                     .rounded(px(6.0))
                     .bg(to_gpui_rgba(pal.surface_elev))
                     .border_1()
                     .border_color(to_gpui_rgba(pal.border_faint))
-                    .child(
+                    .child(motion::interactive_row(
                         div()
                             .id(SharedString::from(format!("alr-tog-{idx}")))
                             .flex()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .items_center()
+                            .justify_between()
                             .gap(px(6.0))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -7832,38 +8265,60 @@ impl GalerWorkstationView {
                             )
                             .child(
                                 div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(99.0))
-                                    .bg(to_gpui_rgba(if active { pal.up } else { pal.fg_muted })),
-                            )
-                            .child(
-                                div()
                                     .flex()
-                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_dot)
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(to_gpui_rgba(pal.fg_bright))
-                                            .child(rule.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(crate::MONO_FONT)
-                                            .text_size(px(9.5))
-                                            .text_color(to_gpui_rgba(pal.fg_muted))
-                                            .child(format!(
-                                                "{} · {:?}",
-                                                rule.instrument.symbol_part(),
-                                                rule.condition
-                                            )),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(rule.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(crate::MONO_FONT)
+                                                    .text_size(px(9.5))
+                                                    .text_color(to_gpui_rgba(pal.fg_muted))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(format!(
+                                                        "{} · {:?}",
+                                                        rule.instrument.symbol_part(),
+                                                        rule.condition
+                                                    )),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(
+                            )
+                            .child(motion::spring_toggle_visual(
+                                SharedString::from(format!("alr-sw-{}", rule.id)),
+                                active,
+                                28.0,
+                                16.0,
+                                12.0,
+                                pal.up,
+                                pal.border_strong,
+                                Rgba8::rgb(255, 255, 255),
+                            )),
+                        pal.surface_elev,
+                        pal,
+                    ))
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id(SharedString::from(format!("alr-del-{idx}")))
-                            .p(px(3.0))
+                            .p(px(4.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -7876,7 +8331,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Trash, 12.0, to_gpui_rgba(pal.fg_muted))),
-                    ),
+                        false,
+                        pal,
+                    )),
             );
         }
 
@@ -7922,25 +8379,28 @@ impl GalerWorkstationView {
         let mut tag_row = div().flex().flex_wrap().gap(px(4.0));
         for (idx, tag) in tags.into_iter().enumerate() {
             let sel = self.journal_tag == tag;
-            tag_row = tag_row.child(
-                div()
-                    .id(SharedString::from(format!("jrn-tag-{idx}")))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.surface_elev }))
-                    .text_size(px(10.0))
-                    .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_soft }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.journal_tag = tag.to_owned();
-                            cx.notify();
-                        }),
-                    )
-                    .child(tag),
-            );
+            let tag_el = div()
+                .id(SharedString::from(format!("jrn-tag-{idx}")))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.surface_elev }))
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_soft }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.journal_tag = tag.to_owned();
+                        cx.notify();
+                    }),
+                )
+                .child(tag);
+            tag_row = tag_row.child(if sel {
+                motion::interactive_primary_btn(tag_el, pal.fg_bright)
+            } else {
+                motion::interactive_pill(tag_el, pal.surface_elev, pal)
+            });
         }
 
         let mut body = div()
@@ -7959,7 +8419,7 @@ impl GalerWorkstationView {
                 false,
                 cx,
             ))
-            .child(
+            .child(motion::interactive_primary_btn(
                 div()
                     .id("jrn-save-btn")
                     .py(px(6.0))
@@ -7978,7 +8438,8 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child("Save Note"),
-            )
+                pal.fg_bright,
+            ))
             .child(
                 div()
                     .text_size(px(10.0))
@@ -8025,12 +8486,21 @@ impl GalerWorkstationView {
                                             .text_color(to_gpui_rgba(pal.fg_muted))
                                             .child(entry.symbol.clone()),
                                     )
-                                    .child(
+                                    .child(motion::tactile_active(
                                         div()
                                             .id(SharedString::from(format!("jrn-del-{j_idx}")))
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
                                             .text_size(px(10.0))
                                             .text_color(to_gpui_rgba(pal.fg_muted))
-                                            .hover(move |s| s.text_color(to_gpui_rgba(pal.down)))
+                                            .hover(move |s| {
+                                                s.bg(to_gpui_rgba(motion::hover_tint(
+                                                    pal.surface_elev,
+                                                    pal,
+                                                )))
+                                                .text_color(to_gpui_rgba(pal.down))
+                                            })
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -8044,7 +8514,8 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("×"),
-                                    ),
+                                        motion::active_tint(pal.surface_elev, pal),
+                                    )),
                             ),
                     )
                     .child(
@@ -8114,7 +8585,7 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(
+                    .child(motion::interactive_primary_btn(
                         div()
                             .id("pine-run-bt")
                             .px(px(8.0))
@@ -8162,8 +8633,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Run"),
-                    )
-                    .child(
+                        pal.fg_bright,
+                    ))
+                    .child(motion::interactive_outlined(
                         div()
                             .id("pine-save")
                             .px(px(7.0))
@@ -8195,8 +8667,11 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Save"),
-                    )
-                    .child(
+                        pal.surface_elev,
+                        pal.border,
+                        pal,
+                    ))
+                    .child(motion::interactive_pill(
                         div()
                             .id("pine-new")
                             .px(px(6.0))
@@ -8218,14 +8693,16 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("+ New"),
-                    ),
+                        pal.surface_elev,
+                        pal,
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("pine-copy")
                             .w(px(22.0))
@@ -8247,8 +8724,10 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child(icon(IconKind::Copy, 12.0, to_gpui_rgba(pal.fg_muted))),
-                    )
-                    .child(
+                        false,
+                        pal,
+                    ))
+                    .child(motion::interactive_icon_btn(
                         div()
                             .id("pine-max")
                             .w(px(22.0))
@@ -8275,7 +8754,9 @@ impl GalerWorkstationView {
                                     pal.fg_muted
                                 }),
                             )),
-                    ),
+                        max_on,
+                        pal,
+                    )),
             );
 
         let mut logs_section = div()
@@ -8284,7 +8765,7 @@ impl GalerWorkstationView {
             .bg(to_gpui_rgba(pal.surface_elev))
             .flex()
             .flex_col()
-            .child(
+            .child(motion::interactive_row(
                 div()
                     .id("pine-logs-toggle")
                     .flex()
@@ -8313,7 +8794,9 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child(if logs_open { "▾" } else { "▸" }),
                     ),
-            );
+                pal.surface_elev,
+                pal,
+            ));
 
         if logs_open {
             let mut log_rows = div()
@@ -8331,7 +8814,12 @@ impl GalerWorkstationView {
                         .child(line.clone()),
                 );
             }
-            logs_section = logs_section.child(log_rows);
+            logs_section = logs_section.child(motion::animate_enter_y(
+                "pine-logs-body",
+                4.0,
+                motion::DUR_FAST,
+                log_rows,
+            ));
         }
 
         div()
@@ -8456,10 +8944,16 @@ impl GalerWorkstationView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
+                            .gap(px(4.0))
+                            .child(motion::interactive_icon_btn(
                                 div()
                                     .id(SharedString::from(format!("ot-ind-eye-{idx}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8484,10 +8978,18 @@ impl GalerWorkstationView {
                                             pal.fg_soft
                                         }),
                                     )),
-                            )
-                            .child(
+                                false,
+                                pal,
+                            ))
+                            .child(motion::interactive_icon_btn(
                                 div()
                                     .id(SharedString::from(format!("ot-ind-del-{idx}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8500,7 +9002,9 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(icon(IconKind::Trash, 12.0, to_gpui_rgba(pal.fg_muted))),
-                            ),
+                                false,
+                                pal,
+                            )),
                     ),
             );
         }
@@ -8544,9 +9048,15 @@ impl GalerWorkstationView {
                                         .child(cmp.symbol.symbol_part().to_owned()),
                                 ),
                         )
-                        .child(
+                        .child(motion::interactive_icon_btn(
                             div()
                                 .id(SharedString::from(format!("ot-cmp-del-{idx}")))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_size(px(11.0))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .cursor_pointer()
@@ -8561,7 +9071,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child("×"),
-                        ),
+                            false,
+                            pal,
+                        )),
                 );
             }
         }
@@ -8580,9 +9092,12 @@ impl GalerWorkstationView {
                         .child(format!("Drawings ({})", self.engine.drawings.objects.len())),
                 )
                 .when(!drawing_ids.is_empty(), |el| {
-                    el.child(
+                    el.child(motion::interactive_pill(
                         div()
                             .id("ot-clear-all-drw")
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
                             .text_size(px(10.0))
                             .text_color(to_gpui_rgba(pal.down))
                             .cursor_pointer()
@@ -8599,7 +9114,9 @@ impl GalerWorkstationView {
                                 }),
                             )
                             .child("Clear all"),
-                    )
+                        pal.bg,
+                        pal,
+                    ))
                 }),
         );
 
@@ -8628,10 +9145,16 @@ impl GalerWorkstationView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
+                            .gap(px(4.0))
+                            .child(motion::interactive_icon_btn(
                                 div()
                                     .id(SharedString::from(format!("ot-drw-lock-{idx}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8657,10 +9180,18 @@ impl GalerWorkstationView {
                                             pal.fg_muted
                                         }),
                                     )),
-                            )
-                            .child(
+                                false,
+                                pal,
+                            ))
+                            .child(motion::interactive_icon_btn(
                                 div()
                                     .id(SharedString::from(format!("ot-drw-del-{idx}")))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -8673,7 +9204,9 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child(icon(IconKind::Trash, 12.0, to_gpui_rgba(pal.fg_muted))),
-                            ),
+                                false,
+                                pal,
+                            )),
                     ),
             );
         }
@@ -8800,15 +9333,18 @@ impl GalerWorkstationView {
             .font_family(crate::MONO_FONT)
             .overflow_hidden();
 
-        for (k, v, col_opt) in rows {
+        for (r_idx, (k, v, col_opt)) in rows.into_iter().enumerate() {
+            let hover_bg = motion::hover_tint(pal.surface_elev, pal);
             body = body.child(
                 div()
+                    .id(SharedString::from(format!("dw-row-{r_idx}")))
                     .flex()
                     .justify_between()
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(to_gpui_rgba(pal.surface_elev))
+                    .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
                     .text_size(px(10.5))
                     .child(div().text_color(to_gpui_rgba(pal.fg_muted)).child(k))
                     .child(
@@ -8960,7 +9496,7 @@ impl GalerWorkstationView {
                 pal.fg_muted
             };
 
-            body = body.child(
+            body = body.child(motion::interactive_row(
                 div()
                     .id(SharedString::from(format!("tbl-row-{idx}")))
                     .flex()
@@ -9015,7 +9551,9 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(sig_col))
                             .child(format!("{rsi_val:.0}")),
                     ),
-            );
+                pal.surface_elev,
+                pal,
+            ));
         }
 
         div()
@@ -9034,6 +9572,7 @@ impl GalerWorkstationView {
     ) -> impl IntoElement + use<> {
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .h(px(39.0))
@@ -9047,11 +9586,12 @@ impl GalerWorkstationView {
                     .text_color(to_gpui_rgba(pal.fg_bright))
                     .child(title),
             )
-            .child(
+            .child(motion::interactive_icon_btn(
                 div()
                     .id("dock-close")
                     .w(px(22.0))
                     .h(px(22.0))
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -9063,7 +9603,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
-            )
+                false,
+                pal,
+            ))
     }
 
     /// Bottom Range & UTC Clock Bar (`36px` tall).
@@ -9103,6 +9645,7 @@ impl GalerWorkstationView {
             tz_label
         );
 
+        let agents_bg = if quant_open { pal.selected_bg } else { pal.bg };
         let mut bar = div()
             .flex()
             .items_center()
@@ -9115,7 +9658,7 @@ impl GalerWorkstationView {
             .bg(to_gpui_rgba(pal.bg))
             .border_t_1()
             .border_color(to_gpui_rgba(pal.chrome_line))
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("bot-agents-btn")
                     .flex()
@@ -9124,7 +9667,7 @@ impl GalerWorkstationView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if quant_open { pal.selected_bg } else { pal.bg }))
+                    .bg(to_gpui_rgba(agents_bg))
                     .text_size(px(11.5))
                     .text_color(to_gpui_rgba(if quant_open {
                         pal.quant_text
@@ -9148,17 +9691,20 @@ impl GalerWorkstationView {
                         }),
                     ))
                     .child("Agents"),
-            );
+                agents_bg,
+                pal,
+            ));
 
         for preset in ["1D", "7D", "1M", "3M", "6M", "YTD", "1Y", "5Y", "ALL"] {
             let selected = active_range == preset;
-            bar = bar.child(
+            let rng_bg = if selected { pal.selected_bg } else { pal.bg };
+            bar = bar.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("rng-{preset}")))
                     .px(px(6.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if selected { pal.selected_bg } else { pal.bg }))
+                    .bg(to_gpui_rgba(rng_bg))
                     .text_size(px(11.5))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
@@ -9178,27 +9724,33 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(preset),
-            );
+                rng_bg,
+                pal,
+            ));
         }
 
-        bar = bar.child(
+        let goto_bg = if self.active_popover == Some(PopoverKind::GoToDateModal) {
+            pal.selected_bg
+        } else {
+            pal.bg
+        };
+        let goto_hover_bg = motion::hover_tint(goto_bg, pal);
+        bar = bar.child(motion::tactile_active(
             div()
                 .id("bot-goto-date-btn")
                 .px(px(7.0))
                 .py(px(3.0))
                 .rounded(px(4.0))
-                .bg(to_gpui_rgba(
-                    if self.active_popover == Some(PopoverKind::GoToDateModal) {
-                        pal.selected_bg
-                    } else {
-                        pal.bg
-                    },
-                ))
+                .bg(to_gpui_rgba(goto_bg))
                 .border_1()
                 .border_color(to_gpui_rgba(pal.border_faint))
                 .text_size(px(11.0))
                 .text_color(to_gpui_rgba(pal.fg_soft))
-                .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                .hover(move |s| {
+                    s.bg(to_gpui_rgba(goto_hover_bg))
+                        .border_color(to_gpui_rgba(pal.border_strong))
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -9212,19 +9764,21 @@ impl GalerWorkstationView {
                     }),
                 )
                 .child("Go to…"),
-        );
+            motion::active_tint(goto_bg, pal),
+        ));
 
         let active_scale_mode = self.active_cell_scale_mode();
         let mut scale_strip = div().flex().items_center().gap(px(3.0));
         for (s_idx, mode) in PriceScaleMode::ALL.into_iter().enumerate() {
             let sel = mode == active_scale_mode;
-            scale_strip = scale_strip.child(
+            let scale_bg = if sel { pal.selected_bg } else { pal.bg };
+            scale_strip = scale_strip.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("scale-mode-{s_idx}")))
                     .px(px(5.5))
                     .py(px(2.5))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
+                    .bg(to_gpui_rgba(scale_bg))
                     .border_1()
                     .border_color(to_gpui_rgba(if sel {
                         pal.border_strong
@@ -9267,25 +9821,26 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(mode.short_label()),
-            );
+                scale_bg,
+                pal,
+            ));
         }
 
+        let tz_bg = if self.active_popover == Some(PopoverKind::TimezoneMenu) {
+            pal.selected_bg
+        } else {
+            pal.bg
+        };
         bar.child(div().flex_1())
             .child(scale_strip)
             .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.chrome_line)))
-            .child(
+            .child(motion::interactive_pill(
                 div()
                     .id("bot-tz-btn")
                     .px(px(6.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
-                    .bg(to_gpui_rgba(
-                        if self.active_popover == Some(PopoverKind::TimezoneMenu) {
-                            pal.selected_bg
-                        } else {
-                            pal.bg
-                        },
-                    ))
+                    .bg(to_gpui_rgba(tz_bg))
                     .font_family(crate::MONO_FONT)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -9299,7 +9854,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(clock),
-            )
+                tz_bg,
+                pal,
+            ))
     }
 
     /// Collapsible Bottom Trading & Strategy Backtester Drawer with `$100k` Paper Account Summary.
@@ -9313,6 +9870,7 @@ impl GalerWorkstationView {
 
         let mut header = div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .h(px(32.0))
             .px(px(10.0))
@@ -9328,13 +9886,14 @@ impl GalerWorkstationView {
             ("console", "Account Summary & Ledger", BottomTab::Console),
         ] {
             let selected = active_tab == tab_enum;
-            header = header.child(
+            let tab_bg = if selected { pal.selected_bg } else { pal.bg };
+            header = header.child(motion::interactive_pill(
                 div()
                     .id(SharedString::from(format!("bot-{key}")))
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(5.0))
-                    .bg(to_gpui_rgba(if selected { pal.selected_bg } else { pal.bg }))
+                    .bg(to_gpui_rgba(tab_bg))
                     .text_size(px(11.0))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
@@ -9358,7 +9917,9 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(label),
-            );
+                tab_bg,
+                pal,
+            ));
         }
 
         header = header
@@ -9385,10 +9946,15 @@ impl GalerWorkstationView {
                             .child(format!("uPnL {:+.2}", acct.unrealized_pnl)),
                     ),
             )
-            .child(
+            .child(motion::interactive_icon_btn(
                 div()
                     .id("bot-close")
-                    .px(px(6.0))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -9397,11 +9963,18 @@ impl GalerWorkstationView {
                         }),
                     )
                     .child(icon(IconKind::Close, 12.0, to_gpui_rgba(pal.fg_muted))),
-            );
+                false,
+                pal,
+            ));
 
         let content = match active_tab {
             BottomTab::Backtest => {
                 let active_bt_tab = self.strategy_tester_tab;
+                let bt_sub_key: u64 = match active_bt_tab {
+                    StrategyTesterTab::Overview => 1,
+                    StrategyTesterTab::Performance => 2,
+                    StrategyTesterTab::Trades => 3,
+                };
                 let mut box_el = div().flex().flex_col().gap(px(5.0)).h_full().overflow_hidden();
                 if let Some(bt) = &self.engine.last_backtest {
                     let title_lbl = if bt.script_title.is_empty() {
@@ -9412,13 +9985,14 @@ impl GalerWorkstationView {
                     let mut sub_tabs = div().flex().items_center().gap(px(4.0));
                     for (t_idx, st) in StrategyTesterTab::ALL.into_iter().enumerate() {
                         let sel = st == active_bt_tab;
-                        sub_tabs = sub_tabs.child(
+                        let st_bg = if sel { pal.selected_bg } else { pal.bg };
+                        sub_tabs = sub_tabs.child(motion::interactive_pill(
                             div()
                                 .id(SharedString::from(format!("bt-subtab-{t_idx}")))
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
-                                .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.bg }))
+                                .bg(to_gpui_rgba(st_bg))
                                 .text_size(px(10.0))
                                 .font_weight(if sel {
                                     FontWeight::SEMIBOLD
@@ -9439,7 +10013,9 @@ impl GalerWorkstationView {
                                     }),
                                 )
                                 .child(st.label()),
-                        );
+                            st_bg,
+                            pal,
+                        ));
                     }
                     let summary = format!(
                         "{title_lbl} ({} bars) · PnL ${:+.2} ({:+.2}%) · B&H {:+.1}% · Win {:.1}% ({}W/{}L) · Sharpe {:.2}",
@@ -9476,7 +10052,7 @@ impl GalerWorkstationView {
                                             .child(summary),
                                     ),
                             )
-                            .child(
+                            .child(motion::interactive_primary_btn(
                                 div()
                                     .id("bt-rerun")
                                     .flex_shrink_0()
@@ -9499,10 +10075,11 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child("Re-run"),
-                            ),
+                                pal.fg_bright,
+                            )),
                     );
 
-                    match active_bt_tab {
+                    let sub_body: AnyElement = match active_bt_tab {
                         StrategyTesterTab::Overview => {
                             let eq_data = EquityPaintData {
                                 equity: bt.equity.clone(),
@@ -9552,23 +10129,22 @@ impl GalerWorkstationView {
                                         .child(format!("{:+.2}", t.delta)),
                                 );
                             }
-                            box_el = box_el.child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .child(
-                                        div()
-                                            .w(px(340.0))
-                                            .h_full()
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(to_gpui_rgba(pal.border_faint))
-                                            .child(eq_canvas),
-                                    )
-                                    .child(trades_col),
-                            );
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .child(
+                                    div()
+                                        .w(px(340.0))
+                                        .h_full()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(to_gpui_rgba(pal.border_faint))
+                                        .child(eq_canvas),
+                                )
+                                .child(trades_col)
+                                .into_any_element()
                         }
                         StrategyTesterTab::Performance => {
                             let pf_val = bt
@@ -9682,7 +10258,7 @@ impl GalerWorkstationView {
                                         ),
                                 );
                             }
-                            box_el = box_el.child(grid);
+                            grid.into_any_element()
                         }
                         StrategyTesterTab::Trades => {
                             let mut all_trades = div()
@@ -9755,9 +10331,20 @@ impl GalerWorkstationView {
                                     );
                                 }
                             }
-                            box_el = box_el.child(all_trades);
+                            all_trades.into_any_element()
                         }
-                    }
+                    };
+                    box_el = box_el.child(motion::animate_fade(
+                        ("bt-subtab-fade", bt_sub_key),
+                        motion::DUR_FAST,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(sub_body),
+                    ));
                 }
                 box_el.into_any_element()
             }
@@ -9842,7 +10429,7 @@ impl GalerWorkstationView {
                                                 u_pnl, pos.realized_pnl
                                             )),
                                     )
-                                    .child(
+                                    .child(motion::interactive_outlined(
                                         div()
                                             .id(SharedString::from(format!("pos-half-{p_idx}")))
                                             .px(px(5.5))
@@ -9865,8 +10452,11 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("50%"),
-                                    )
-                                    .child(
+                                        pal.bg,
+                                        pal.border,
+                                        pal,
+                                    ))
+                                    .child(motion::interactive_outlined(
                                         div()
                                             .id(SharedString::from(format!("pos-rev-{p_idx}")))
                                             .px(px(5.5))
@@ -9889,8 +10479,11 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("Reverse"),
-                                    )
-                                    .child(
+                                        pal.bg,
+                                        pal.border,
+                                        pal,
+                                    ))
+                                    .child(motion::interactive_primary_btn(
                                         div()
                                             .id(SharedString::from(format!("pos-close-{p_idx}")))
                                             .px(px(6.0))
@@ -9911,7 +10504,8 @@ impl GalerWorkstationView {
                                                 }),
                                             )
                                             .child("Close"),
-                                    ),
+                                        pal.down,
+                                    )),
                             ),
                     );
                 }
@@ -9942,7 +10536,7 @@ impl GalerWorkstationView {
                                         format_price(ord.trigger_price)
                                     )),
                             )
-                            .child(
+                            .child(motion::interactive_outlined(
                                 div()
                                     .id(SharedString::from(format!("ord-cancel-{o_idx}")))
                                     .px(px(6.0))
@@ -9965,7 +10559,10 @@ impl GalerWorkstationView {
                                         }),
                                     )
                                     .child("Cancel"),
-                            ),
+                                pal.bg,
+                                pal.border_strong,
+                                pal,
+                            )),
                     );
                 }
                 for r in self.engine.router.receipts.iter().rev().take(40) {
@@ -10058,12 +10655,35 @@ impl GalerWorkstationView {
             }
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .bg(to_gpui_rgba(pal.bg))
-            .child(header)
-            .child(div().h(px(154.0)).p(px(8.0)).overflow_hidden().child(content))
+        let bottom_tab_key: u64 = match active_tab {
+            BottomTab::Orders => 1,
+            BottomTab::Backtest => 2,
+            BottomTab::Console => 3,
+        };
+        let drawer_h = 186.0_f32;
+        motion::spring_height_container(
+            "bottom-drawer-spring",
+            0.0,
+            drawer_h,
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .w_full()
+                .overflow_hidden()
+                .bg(to_gpui_rgba(pal.bg))
+                .child(header)
+                .child(motion::animate_fade(
+                    ("bot-drawer-tab", bottom_tab_key),
+                    motion::DUR_FAST,
+                    div()
+                        .h(px(154.0))
+                        .flex_shrink_0()
+                        .p(px(8.0))
+                        .overflow_hidden()
+                        .child(content),
+                )),
+        )
     }
 
     /// Delegates active popovers & legacy modal flags to `popovers.rs`.
