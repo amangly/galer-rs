@@ -1,7 +1,38 @@
-use galer_liquidity::LiquidityAggregator;
+pub mod shadow;
+
+pub use shadow::{
+    MAX_SHADOW_RECORDS, ShadowCloseReason, ShadowLedger, ShadowScorecard, ShadowSignalInput,
+    ShadowTradeRecord, ShadowTradeStatus, ShadowVariant, ShadowVariantMetrics, wilson_ci_95_pct,
+};
+
+use galer_liquidity::{LiquidityAggregator, default_venue_maker_taker_fees};
 use galer_types::{ExecutionMode, GalerError, GalerResult, InstrumentId, OrderKind, Side, VenueId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn default_starting_equity() -> f64 {
+    100_000.0
+}
+
+fn default_daily_loss_limit_pct() -> f64 {
+    2.5
+}
+
+fn default_max_dd_veto_pct() -> f64 {
+    12.0
+}
+
+fn default_max_consecutive_losses() -> u32 {
+    4
+}
+
+fn default_max_gross_heat_pct() -> f64 {
+    6.0
+}
+
+fn default_max_correlated_heat_pct() -> f64 {
+    3.5
+}
 
 /// Pre-trade safety & agentic execution guardrails.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,6 +42,21 @@ pub struct RiskPolicy {
     pub max_slippage_bps: f64,
     pub max_venue_latency_ms: u32,
     pub allowed_venues: Vec<VenueId>,
+    /// Daily loss circuit-breaker threshold (% of day-start equity).
+    #[serde(default = "default_daily_loss_limit_pct")]
+    pub daily_loss_limit_pct: f64,
+    /// Peak-to-trough drawdown hard veto threshold (% of high-water mark equity).
+    #[serde(default = "default_max_dd_veto_pct")]
+    pub max_dd_veto_pct: f64,
+    /// Consecutive closed losing trade streak hard breaker threshold.
+    #[serde(default = "default_max_consecutive_losses")]
+    pub max_consecutive_losses: u32,
+    /// Maximum aggregate gross open portfolio risk (% of equity).
+    #[serde(default = "default_max_gross_heat_pct")]
+    pub max_gross_heat_pct: f64,
+    /// Maximum Ledoit-Wolf correlation-adjusted portfolio heat (% of equity).
+    #[serde(default = "default_max_correlated_heat_pct")]
+    pub max_correlated_heat_pct: f64,
 }
 
 impl Default for RiskPolicy {
@@ -21,6 +67,11 @@ impl Default for RiskPolicy {
             max_slippage_bps: 35.0,
             max_venue_latency_ms: 250,
             allowed_venues: Vec::new(),
+            daily_loss_limit_pct: default_daily_loss_limit_pct(),
+            max_dd_veto_pct: default_max_dd_veto_pct(),
+            max_consecutive_losses: default_max_consecutive_losses(),
+            max_gross_heat_pct: default_max_gross_heat_pct(),
+            max_correlated_heat_pct: default_max_correlated_heat_pct(),
         }
     }
 }
@@ -69,6 +120,35 @@ pub struct ExecutionReceipt {
     pub legs: Vec<RouteLeg>,
 }
 
+/// Institutional scaled exit plan attached to a live [`PaperPosition`]:
+/// - On TP1 touch: partially close `tp1_pct` (45–50%) at maker fee and tighten SL to `-0.25R` (staged BE).
+/// - At `+1.5R`: ratchet SL to `BE + round_trip_fees` (or `be_ratchet_price`).
+/// - Trail remaining runner using `trail_atr_dist` anchored at `trail_anchor`.
+/// - Close flat at `time_stop_ms` if stalled past horizon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BracketPlan {
+    pub tp1_price: f64,
+    pub tp1_pct: f64,
+    #[serde(default)]
+    pub tp1_hit: bool,
+    #[serde(default)]
+    pub be_ratchet_price: Option<f64>,
+    #[serde(default)]
+    pub staged_be_active: bool,
+    #[serde(default)]
+    pub trail_atr_dist: Option<f64>,
+    #[serde(default)]
+    pub trail_anchor: Option<f64>,
+    #[serde(default)]
+    pub time_stop_ms: Option<i64>,
+    /// Cached initial 1R price risk distance (`|entry - initial_sl|`).
+    #[serde(default)]
+    pub initial_risk_dist: Option<f64>,
+    /// Round-trip fee allowance (in bps) applied when ratcheting SL to breakeven at `+1.5R`.
+    #[serde(default)]
+    pub round_trip_fee_bps: f64,
+}
+
 /// Live paper position tracked per instrument.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperPosition {
@@ -78,9 +158,38 @@ pub struct PaperPosition {
     pub realized_pnl: f64,
     pub total_fees: f64,
     #[serde(default)]
+    pub total_funding: f64,
+    #[serde(default)]
     pub stop_loss: Option<f64>,
     #[serde(default)]
     pub take_profit: Option<f64>,
+    #[serde(default)]
+    pub bracket_plan: Option<BracketPlan>,
+    #[serde(default)]
+    pub opened_at_ms: i64,
+    #[serde(default)]
+    pub max_hold_ms: Option<i64>,
+}
+
+/// Honest portfolio equity, drawdown, and circuit-breaker telemetry summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouterSummary {
+    pub starting_equity: f64,
+    pub realized_pnl: f64,
+    pub unrealized_pnl: f64,
+    pub total_fees: f64,
+    pub total_funding: f64,
+    pub net_equity: f64,
+    pub paper_equity: f64,
+    pub high_water_mark_equity: f64,
+    pub day_start_equity: f64,
+    pub drawdown_pct: f64,
+    pub daily_loss_pct: f64,
+    pub open_positions: usize,
+    pub pending_orders: usize,
+    pub consecutive_losses: u32,
+    pub drawdown_throttle: f64,
+    pub circuit_breaker_reason: Option<String>,
 }
 
 /// Extended pro order execution type supported by [`SmartRouter`].
@@ -197,6 +306,12 @@ pub struct PendingOrder {
     pub trailing_anchor_price: Option<f64>,
     #[serde(default)]
     pub stop_triggered: bool,
+    #[serde(default)]
+    pub bracket_plan: Option<BracketPlan>,
+    #[serde(default)]
+    pub max_hold_ms: Option<i64>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
 }
 
 impl PendingOrder {
@@ -243,7 +358,7 @@ pub struct ProOrderRequest {
 }
 
 /// Smart multi-venue order router + deterministic paper execution engine.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartRouter {
     pub policy: RiskPolicy,
     next_seq: u64,
@@ -251,16 +366,304 @@ pub struct SmartRouter {
     pub receipts: Vec<ExecutionReceipt>,
     #[serde(default)]
     pub pending_orders: Vec<PendingOrder>,
+    #[serde(default = "default_starting_equity")]
+    pub starting_equity: f64,
+    #[serde(default)]
+    pub total_funding: f64,
+    #[serde(default = "default_starting_equity")]
+    pub high_water_mark_equity: f64,
+    #[serde(default = "default_starting_equity")]
+    pub day_start_equity: f64,
+    #[serde(default)]
+    pub day_epoch: i64,
+    #[serde(default)]
+    pub consecutive_losses: u32,
+}
+
+impl Default for SmartRouter {
+    fn default() -> Self {
+        Self::new(RiskPolicy::default())
+    }
 }
 
 impl SmartRouter {
     pub fn new(policy: RiskPolicy) -> Self {
+        let starting = default_starting_equity();
         Self {
             policy,
             next_seq: 1,
             positions: BTreeMap::new(),
             receipts: Vec::new(),
             pending_orders: Vec::new(),
+            starting_equity: starting,
+            total_funding: 0.0,
+            high_water_mark_equity: starting,
+            day_start_equity: starting,
+            day_epoch: 0,
+            consecutive_losses: 0,
+        }
+    }
+
+    fn effective_starting_equity(&self) -> f64 {
+        if self.starting_equity.is_finite() && self.starting_equity > 0.0 {
+            self.starting_equity
+        } else {
+            default_starting_equity()
+        }
+    }
+
+    /// Total realized PnL summed across all paper positions.
+    pub fn total_realized_pnl(&self) -> f64 {
+        self.positions
+            .values()
+            .map(|p| if p.realized_pnl.is_finite() { p.realized_pnl } else { 0.0 })
+            .sum()
+    }
+
+    /// Total trading fees paid summed across all paper positions.
+    pub fn total_fees_paid(&self) -> f64 {
+        self.positions
+            .values()
+            .map(|p| if p.total_fees.is_finite() { p.total_fees } else { 0.0 })
+            .sum()
+    }
+
+    /// Total cumulative funding paid (positive = cost paid, negative = funding earned).
+    pub fn total_funding_paid(&self) -> f64 {
+        let pos_sum: f64 = self
+            .positions
+            .values()
+            .map(|p| if p.total_funding.is_finite() { p.total_funding } else { 0.0 })
+            .sum();
+        if self.total_funding.is_finite() && self.total_funding.abs() > 1e-12 {
+            self.total_funding
+        } else {
+            pos_sum
+        }
+    }
+
+    /// Mark-to-market unrealized PnL across all open paper positions using `mark_prices`.
+    pub fn unrealized_pnl(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        let mut total = 0.0_f64;
+        for (sym, pos) in &self.positions {
+            if pos.net_qty.abs() <= 1e-12 {
+                continue;
+            }
+            if let Some(&mark) = mark_prices.get(sym)
+                && mark.is_finite()
+                && mark > 0.0
+            {
+                total += (mark - pos.avg_entry_price) * pos.net_qty;
+            }
+        }
+        total
+    }
+
+    /// Honest mark-to-market paper equity:
+    /// `starting_equity + realized_pnl - total_fees - total_funding + unrealized_pnl(mark)`.
+    pub fn paper_equity(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        self.effective_starting_equity()
+            + self.total_realized_pnl()
+            - self.total_fees_paid()
+            - self.total_funding_paid()
+            + self.unrealized_pnl(mark_prices)
+    }
+
+    /// Realized net equity without mark-to-market unrealized PnL:
+    /// `starting_equity + realized_pnl - total_fees - total_funding`.
+    pub fn net_equity(&self) -> f64 {
+        self.effective_starting_equity()
+            + self.total_realized_pnl()
+            - self.total_fees_paid()
+            - self.total_funding_paid()
+    }
+
+    /// Updates `high_water_mark_equity` and rolls `day_start_equity` at UTC midnight.
+    pub fn update_equity_watermarks(
+        &mut self,
+        mark_prices: &BTreeMap<String, f64>,
+        timestamp_ms: i64,
+    ) {
+        let eq = self.paper_equity(mark_prices);
+        if !eq.is_finite() {
+            return;
+        }
+        let start = self.effective_starting_equity();
+        if !self.high_water_mark_equity.is_finite() || self.high_water_mark_equity <= 0.0 {
+            self.high_water_mark_equity = start.max(eq);
+        } else {
+            self.high_water_mark_equity = self.high_water_mark_equity.max(eq);
+        }
+        if !self.day_start_equity.is_finite() || self.day_start_equity <= 0.0 {
+            self.day_start_equity = start;
+        }
+        if timestamp_ms > 0 {
+            let day = timestamp_ms.div_euclid(86_400_000);
+            if self.day_epoch == 0 {
+                self.day_epoch = day;
+                self.day_start_equity = self.day_start_equity.max(1.0);
+            } else if day > self.day_epoch {
+                self.day_epoch = day;
+                self.day_start_equity = eq.max(1.0);
+            }
+        }
+    }
+
+    /// Peak-to-trough drawdown percentage (`>= 0.0`) relative to `high_water_mark_equity`.
+    pub fn current_drawdown_pct(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        let hwm = self
+            .high_water_mark_equity
+            .max(self.effective_starting_equity())
+            .max(1.0);
+        let eq = self.paper_equity(mark_prices);
+        (((hwm - eq) / hwm) * 100.0).max(0.0)
+    }
+
+    /// Current intraday loss percentage (`>= 0.0`) relative to `day_start_equity`.
+    pub fn current_daily_loss_pct(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        let base = if self.day_start_equity.is_finite() && self.day_start_equity > 0.0 {
+            self.day_start_equity
+        } else {
+            self.effective_starting_equity()
+        }
+        .max(1.0);
+        let eq = self.paper_equity(mark_prices);
+        (((base - eq) / base) * 100.0).max(0.0)
+    }
+
+    /// Progressive drawdown risk-size throttle multiplier (`1.0` -> `0.50` @ 4% DD -> `0.25` @ 8% DD -> `0.0` @ max DD veto).
+    pub fn drawdown_throttle_multiplier(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        let dd = self.current_drawdown_pct(mark_prices);
+        let max_veto = self.policy.max_dd_veto_pct.max(1.0);
+        if dd >= max_veto {
+            0.0
+        } else if dd >= 8.0 {
+            0.25
+        } else if dd >= 4.0 {
+            0.50
+        } else {
+            1.0
+        }
+    }
+
+    /// Evaluates drawdown, daily loss, and consecutive-loss streak circuit breakers.
+    /// Returns `Some(reason)` when new risk-taking entries MUST be halted (`VETO`).
+    pub fn check_circuit_breakers(&self, mark_prices: &BTreeMap<String, f64>) -> Option<String> {
+        let dd = self.current_drawdown_pct(mark_prices);
+        if self.policy.max_dd_veto_pct > 0.0 && dd >= self.policy.max_dd_veto_pct {
+            return Some(format!(
+                "Max drawdown circuit breaker: {dd:.2}% >= {:.2}% cap",
+                self.policy.max_dd_veto_pct
+            ));
+        }
+        let daily_loss = self.current_daily_loss_pct(mark_prices);
+        if self.policy.daily_loss_limit_pct > 0.0 && daily_loss >= self.policy.daily_loss_limit_pct {
+            return Some(format!(
+                "Daily loss circuit breaker: -{daily_loss:.2}% >= {:.2}% limit",
+                self.policy.daily_loss_limit_pct
+            ));
+        }
+        if self.policy.max_consecutive_losses > 0
+            && self.consecutive_losses >= self.policy.max_consecutive_losses
+        {
+            return Some(format!(
+                "Loss streak circuit breaker: {} consecutive losses >= {} limit",
+                self.consecutive_losses, self.policy.max_consecutive_losses
+            ));
+        }
+        None
+    }
+
+    /// Computes aggregate gross open portfolio risk as % of current `paper_equity`.
+    pub fn gross_open_risk_pct(&self, mark_prices: &BTreeMap<String, f64>) -> f64 {
+        let eq = self.paper_equity(mark_prices);
+        if !eq.is_finite() || eq <= 1.0 {
+            return 0.0;
+        }
+        let mut total_risk_usd = 0.0_f64;
+        for (sym, pos) in &self.positions {
+            if pos.net_qty.abs() <= 1e-12 {
+                continue;
+            }
+            let ref_px = mark_prices
+                .get(sym)
+                .copied()
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .unwrap_or(pos.avg_entry_price);
+            let risk_per_unit = match pos.stop_loss {
+                Some(sl) if sl.is_finite() && sl > 0.0 => (ref_px - sl).abs(),
+                _ => ref_px * 0.02,
+            };
+            total_risk_usd += pos.net_qty.abs() * risk_per_unit;
+        }
+        (total_risk_usd / eq) * 100.0
+    }
+
+    /// Accrues perpetual funding carry for an open position over `elapsed_ms`.
+    /// Positive `funding_bps_per_8h` charges longs and credits shorts.
+    pub fn accrue_funding(
+        &mut self,
+        instrument: &InstrumentId,
+        funding_bps_per_8h: f64,
+        mark_price: f64,
+        elapsed_ms: i64,
+    ) -> f64 {
+        if elapsed_ms <= 0
+            || !funding_bps_per_8h.is_finite()
+            || !mark_price.is_finite()
+            || mark_price <= 0.0
+        {
+            return 0.0;
+        }
+        let Some(pos) = self.positions.get_mut(instrument.as_str()) else {
+            return 0.0;
+        };
+        if pos.net_qty.abs() <= 1e-12 {
+            return 0.0;
+        }
+        let periods_8h = (elapsed_ms as f64) / (8.0 * 3_600_000.0);
+        // Signed cost: positive means paid by trader, negative means received by trader
+        let cost = pos.net_qty * mark_price * (funding_bps_per_8h / 10_000.0) * periods_8h;
+        if cost.is_finite() {
+            pos.total_funding += cost;
+            self.total_funding += cost;
+            cost
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns an honest mark-to-market [`RouterSummary`] including fees, funding, unrealized PnL,
+    /// drawdown throttle, and active circuit-breaker state.
+    pub fn summary(&self, mark_prices: &BTreeMap<String, f64>) -> RouterSummary {
+        let open_positions = self
+            .positions
+            .values()
+            .filter(|p| p.net_qty.abs() > 1e-12)
+            .count();
+        RouterSummary {
+            starting_equity: self.effective_starting_equity(),
+            realized_pnl: self.total_realized_pnl(),
+            unrealized_pnl: self.unrealized_pnl(mark_prices),
+            total_fees: self.total_fees_paid(),
+            total_funding: self.total_funding_paid(),
+            net_equity: self.net_equity(),
+            paper_equity: self.paper_equity(mark_prices),
+            high_water_mark_equity: self
+                .high_water_mark_equity
+                .max(self.effective_starting_equity()),
+            day_start_equity: if self.day_start_equity > 0.0 {
+                self.day_start_equity
+            } else {
+                self.effective_starting_equity()
+            },
+            drawdown_pct: self.current_drawdown_pct(mark_prices),
+            daily_loss_pct: self.current_daily_loss_pct(mark_prices),
+            open_positions,
+            pending_orders: self.pending_orders.len(),
+            consecutive_losses: self.consecutive_losses,
+            drawdown_throttle: self.drawdown_throttle_multiplier(mark_prices),
+            circuit_breaker_reason: self.check_circuit_breakers(mark_prices),
         }
     }
 
@@ -273,13 +676,14 @@ impl SmartRouter {
         seq
     }
 
-    fn synthetic_route_plan(
+    fn synthetic_route_plan_with_fee(
         &mut self,
         instrument: &InstrumentId,
         side: Side,
         quantity: f64,
         price: f64,
         venue_name: &str,
+        fee_bps: f64,
     ) -> GalerResult<RoutePlan> {
         if !quantity.is_finite() || quantity <= 0.0 || !price.is_finite() || price <= 0.0 {
             return Err(GalerError::InvalidInput(
@@ -287,9 +691,13 @@ impl SmartRouter {
             ));
         }
         let venue = VenueId::new(venue_name).or_else(|_| VenueId::new("paper"))?;
-        let fee_bps = 2.0_f64;
+        let eff_fee = if fee_bps.is_finite() && fee_bps >= 0.0 {
+            fee_bps.clamp(0.0, 500.0)
+        } else {
+            2.0
+        };
         let total_notional = quantity * price;
-        let total_fees = total_notional * (fee_bps / 10_000.0);
+        let total_fees = total_notional * (eff_fee / 10_000.0);
         let net_vwap_price = match side {
             Side::Buy => (total_notional + total_fees) / quantity,
             Side::Sell => (total_notional - total_fees) / quantity,
@@ -311,12 +719,68 @@ impl SmartRouter {
                 venue,
                 quantity,
                 expected_price: price,
-                fee_bps,
+                fee_bps: eff_fee,
                 expected_fee: total_fees,
                 latency_ms: 1,
             }],
             mode: self.policy.mode,
         })
+    }
+
+    fn synthetic_route_plan(
+        &mut self,
+        instrument: &InstrumentId,
+        side: Side,
+        quantity: f64,
+        price: f64,
+        venue_name: &str,
+    ) -> GalerResult<RoutePlan> {
+        let (_, default_taker) = default_venue_maker_taker_fees(venue_name);
+        self.synthetic_route_plan_with_fee(instrument, side, quantity, price, venue_name, default_taker)
+    }
+
+    fn best_venue_fee_hint(
+        &self,
+        aggregator: &LiquidityAggregator,
+        instrument: &InstrumentId,
+        is_maker: bool,
+    ) -> (String, f64) {
+        let books = aggregator.fresh_books_for(instrument);
+        let best = books
+            .iter()
+            .filter(|b| !b.is_crossed() && b.latency_ms <= self.policy.max_venue_latency_ms)
+            .filter(|b| {
+                self.policy.allowed_venues.is_empty()
+                    || self.policy.allowed_venues.contains(&b.venue)
+            })
+            .min_by(|a, b| {
+                let fa = if is_maker {
+                    a.effective_maker_fee_bps()
+                } else {
+                    a.effective_taker_fee_bps()
+                };
+                let fb = if is_maker {
+                    b.effective_maker_fee_bps()
+                } else {
+                    b.effective_taker_fee_bps()
+                };
+                fa.total_cmp(&fb)
+            });
+        if let Some(book) = best {
+            let fee = if is_maker {
+                book.effective_maker_fee_bps()
+            } else {
+                book.effective_taker_fee_bps()
+            };
+            (book.venue.as_str().to_owned(), fee)
+        } else {
+            let venue_hint = instrument
+                .exchange_part()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "paper".to_owned());
+            let (m, t) = default_venue_maker_taker_fees(&venue_hint);
+            (venue_hint, if is_maker { m } else { t })
+        }
     }
 
     pub fn place_pending_order(&mut self, req: OrderRequest) -> GalerResult<PendingOrder> {
@@ -483,9 +947,57 @@ impl SmartRouter {
             trailing_offset_bps: req.trailing_offset_bps,
             trailing_anchor_price,
             stop_triggered: false,
+            bracket_plan: None,
+            max_hold_ms: None,
+            expires_at_ms: None,
         };
         self.pending_orders.push(order.clone());
         Ok(order)
+    }
+
+    /// Attaches a scaled [`BracketPlan`], optional `max_hold_ms`, and optional limit TTL
+    /// `expires_at_ms` onto a resting pending order by `order_id`.
+    pub fn set_pending_order_bracket_plan(
+        &mut self,
+        order_id: &str,
+        bracket_plan: Option<BracketPlan>,
+        max_hold_ms: Option<i64>,
+        expires_at_ms: Option<i64>,
+    ) -> bool {
+        let Some(order) = self.pending_orders.iter_mut().find(|o| o.order_id == order_id) else {
+            return false;
+        };
+        order.bracket_plan = bracket_plan;
+        order.max_hold_ms = max_hold_ms;
+        order.expires_at_ms = expires_at_ms;
+        true
+    }
+
+    /// Attaches or replaces a scaled [`BracketPlan`] and optional `max_hold_ms` on an open position.
+    pub fn attach_bracket_plan(
+        &mut self,
+        instrument: &InstrumentId,
+        mut bracket_plan: BracketPlan,
+        max_hold_ms: Option<i64>,
+    ) -> GalerResult<PaperPosition> {
+        let pos = self
+            .positions
+            .get_mut(instrument.as_str())
+            .filter(|p| p.net_qty.abs() > 1e-12)
+            .ok_or_else(|| {
+                GalerError::NotFound(format!("no open paper position for {instrument}"))
+            })?;
+        if bracket_plan.initial_risk_dist.is_none()
+            && let Some(sl) = pos.stop_loss
+            && (pos.avg_entry_price - sl).abs() > 1e-12
+        {
+            bracket_plan.initial_risk_dist = Some((pos.avg_entry_price - sl).abs());
+        }
+        pos.bracket_plan = Some(bracket_plan);
+        if max_hold_ms.is_some() {
+            pos.max_hold_ms = max_hold_ms;
+        }
+        Ok(pos.clone())
     }
 
     /// Modifies or clears `stop_loss` / `take_profit` on an existing open paper position.
@@ -893,12 +1405,22 @@ impl SmartRouter {
             avg_entry_price: 0.0,
             realized_pnl: 0.0,
             total_fees: 0.0,
+            total_funding: 0.0,
             stop_loss: None,
             take_profit: None,
+            bracket_plan: None,
+            opened_at_ms: timestamp_ms,
+            max_hold_ms: None,
         });
 
         let prev_qty = pos.net_qty;
         let new_qty = prev_qty + signed_qty;
+        let mut closed_trade_net_pnl: Option<f64> = None;
+
+        if prev_qty.abs() <= 1e-12 && new_qty.abs() > 1e-12 {
+            pos.opened_at_ms = timestamp_ms;
+        }
+
         if (prev_qty >= 0.0 && signed_qty > 0.0) || (prev_qty <= 0.0 && signed_qty < 0.0) {
             let denom = prev_qty.abs() + signed_qty.abs();
             if denom > 0.0 {
@@ -913,19 +1435,38 @@ impl SmartRouter {
             } else {
                 pos.avg_entry_price - plan.vwap_price
             };
-            pos.realized_pnl += closed * pnl_per_unit;
+            let leg_gross_pnl = closed * pnl_per_unit;
+            pos.realized_pnl += leg_gross_pnl;
             if new_qty.abs() < 1e-12 {
+                closed_trade_net_pnl = Some(leg_gross_pnl - plan.total_fees);
                 pos.avg_entry_price = 0.0;
                 pos.stop_loss = None;
                 pos.take_profit = None;
+                pos.bracket_plan = None;
+                pos.max_hold_ms = None;
             } else if prev_qty.signum() != new_qty.signum() {
+                closed_trade_net_pnl = Some(leg_gross_pnl - plan.total_fees);
                 pos.avg_entry_price = plan.vwap_price;
                 pos.stop_loss = None;
                 pos.take_profit = None;
+                pos.bracket_plan = None;
+                pos.max_hold_ms = None;
+                pos.opened_at_ms = timestamp_ms;
             }
         }
         pos.net_qty = if new_qty.abs() < 1e-12 { 0.0 } else { new_qty };
         pos.total_fees += plan.total_fees;
+
+        if let Some(net_close) = closed_trade_net_pnl {
+            if net_close < -1e-9 {
+                self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+            } else if net_close > 1e-9 {
+                self.consecutive_losses = 0;
+            }
+        }
+        let mut mark_map = BTreeMap::new();
+        mark_map.insert(plan.instrument.as_str().to_owned(), plan.vwap_price);
+        self.update_equity_watermarks(&mark_map, timestamp_ms);
 
         let seq = self.alloc_seq();
         let receipt = ExecutionReceipt {
@@ -951,6 +1492,20 @@ impl SmartRouter {
         take_profit: Option<f64>,
         timestamp_ms: i64,
     ) -> GalerResult<ExecutionReceipt> {
+        self.execute_paper_with_bracket_plan(plan, stop_loss, take_profit, None, None, timestamp_ms)
+    }
+
+    /// Executes a paper route plan and attaches SL, TP, optional scaled [`BracketPlan`], and optional
+    /// `max_hold_ms` time-stop onto the resulting open position.
+    pub fn execute_paper_with_bracket_plan(
+        &mut self,
+        plan: &RoutePlan,
+        stop_loss: Option<f64>,
+        take_profit: Option<f64>,
+        bracket_plan: Option<BracketPlan>,
+        max_hold_ms: Option<i64>,
+        timestamp_ms: i64,
+    ) -> GalerResult<ExecutionReceipt> {
         if let Some(sl) = stop_loss
             && (!sl.is_finite() || sl <= 0.0)
         {
@@ -974,6 +1529,18 @@ impl SmartRouter {
             }
             if let Some(tp) = take_profit {
                 pos.take_profit = Some(tp);
+            }
+            if let Some(mut bp) = bracket_plan {
+                if bp.initial_risk_dist.is_none()
+                    && let Some(sl) = pos.stop_loss
+                    && (pos.avg_entry_price - sl).abs() > 1e-12
+                {
+                    bp.initial_risk_dist = Some((pos.avg_entry_price - sl).abs());
+                }
+                pos.bracket_plan = Some(bp);
+            }
+            if max_hold_ms.is_some() {
+                pos.max_hold_ms = max_hold_ms;
             }
         }
         Ok(receipt)
@@ -1076,6 +1643,7 @@ impl SmartRouter {
         Ok(receipt)
     }
 
+    /// Evaluates a single live price tick against pending orders and open position brackets.
     pub fn evaluate_live_price(
         &mut self,
         aggregator: &LiquidityAggregator,
@@ -1083,9 +1651,44 @@ impl SmartRouter {
         live_price: f64,
         timestamp_ms: i64,
     ) -> Vec<ExecutionReceipt> {
-        if !live_price.is_finite() || live_price <= 0.0 {
+        self.evaluate_live_price_range(
+            aggregator,
+            instrument,
+            live_price,
+            live_price,
+            live_price,
+            timestamp_ms,
+        )
+    }
+
+    /// Evaluates an intrabar or 60 FPS coalesced price range `(low, high, close, timestamp_ms)`
+    /// against all resting orders, scaled [`BracketPlan`] targets (TP1 partial, staged BE, +1.5R
+    /// ratchet, Chandelier ATR runner trail, time-stop), and SL/TP brackets using conservative
+    /// SL-first ordering so intrabar wicks never miss triggers.
+    ///
+    /// Resting `Limit` (and `StopLimit` post-trigger) fills execute at post-only maker fees
+    /// instead of crossing the book as taker orders.
+    pub fn evaluate_live_price_range(
+        &mut self,
+        aggregator: &LiquidityAggregator,
+        instrument: &InstrumentId,
+        low: f64,
+        high: f64,
+        close: f64,
+        timestamp_ms: i64,
+    ) -> Vec<ExecutionReceipt> {
+        if !low.is_finite()
+            || !high.is_finite()
+            || !close.is_finite()
+            || low <= 0.0
+            || high <= 0.0
+            || close <= 0.0
+        {
             return Vec::new();
         }
+        let lo = low.min(high).min(close);
+        let hi = high.max(low).max(close);
+        let is_range_bar = (hi - lo) > 1e-12;
 
         let mut receipts = Vec::new();
 
@@ -1097,45 +1700,52 @@ impl SmartRouter {
                 remaining.push(order);
                 continue;
             }
+            if order
+                .expires_at_ms
+                .is_some_and(|exp| exp > 0 && timestamp_ms >= exp)
+            {
+                // Order TTL expired unfilled
+                continue;
+            }
             let eff_type = order.effective_order_type();
             let should_trigger = match (eff_type, order.side) {
-                (OrderType::Limit, Side::Buy) => live_price <= order.trigger_price,
-                (OrderType::Limit, Side::Sell) => live_price >= order.trigger_price,
-                (OrderType::Stop, Side::Buy) => live_price >= order.trigger_price,
-                (OrderType::Stop, Side::Sell) => live_price <= order.trigger_price,
+                (OrderType::Limit, Side::Buy) => lo <= order.trigger_price,
+                (OrderType::Limit, Side::Sell) => hi >= order.trigger_price,
+                (OrderType::Stop, Side::Buy) => hi >= order.trigger_price,
+                (OrderType::Stop, Side::Sell) => lo <= order.trigger_price,
                 (OrderType::StopLimit, Side::Buy) => {
-                    if !order.stop_triggered && live_price >= order.trigger_price {
+                    if !order.stop_triggered && hi >= order.trigger_price {
                         order.stop_triggered = true;
                     }
                     let lim = order.limit_price.unwrap_or(order.trigger_price);
-                    order.stop_triggered && live_price <= lim
+                    order.stop_triggered && lo <= lim
                 }
                 (OrderType::StopLimit, Side::Sell) => {
-                    if !order.stop_triggered && live_price <= order.trigger_price {
+                    if !order.stop_triggered && lo <= order.trigger_price {
                         order.stop_triggered = true;
                     }
                     let lim = order.limit_price.unwrap_or(order.trigger_price);
-                    order.stop_triggered && live_price >= lim
+                    order.stop_triggered && hi >= lim
                 }
                 (OrderType::TrailingStop, Side::Sell) => {
                     let offset_frac = order.trailing_offset_bps.unwrap_or(50.0) / 10_000.0;
                     let anchor = order
                         .trailing_anchor_price
-                        .map_or(live_price, |prev_hi| prev_hi.max(live_price));
+                        .map_or(hi, |prev_hi| prev_hi.max(hi));
                     order.trailing_anchor_price = Some(anchor);
                     let dynamic_stop = (anchor * (1.0 - offset_frac)).max(1e-8);
                     order.trigger_price = order.trigger_price.max(dynamic_stop);
-                    live_price <= order.trigger_price
+                    lo <= order.trigger_price
                 }
                 (OrderType::TrailingStop, Side::Buy) => {
                     let offset_frac = order.trailing_offset_bps.unwrap_or(50.0) / 10_000.0;
                     let anchor = order
                         .trailing_anchor_price
-                        .map_or(live_price, |prev_lo| prev_lo.min(live_price));
+                        .map_or(lo, |prev_lo| prev_lo.min(lo));
                     order.trailing_anchor_price = Some(anchor);
                     let dynamic_stop = anchor * (1.0 + offset_frac);
                     order.trigger_price = order.trigger_price.min(dynamic_stop);
-                    live_price >= order.trigger_price
+                    hi >= order.trigger_price
                 }
                 (OrderType::Market, _) => false,
             };
@@ -1147,6 +1757,7 @@ impl SmartRouter {
         }
         self.pending_orders = remaining;
 
+        let mut newly_opened_this_call = false;
         for order in triggered {
             let eff_qty = if order.reduce_only {
                 let open_qty = self
@@ -1166,104 +1777,395 @@ impl SmartRouter {
             };
             let eff_type = order.effective_order_type();
             let eff_limit = order.limit_price.unwrap_or(order.trigger_price);
-            let book_plan = self
-                .plan_order(aggregator, instrument, order.side, eff_qty)
-                .ok()
-                .filter(|plan| {
-                    let rel_diff = (plan.vwap_price - live_price).abs() / live_price;
-                    let respects_limit = match (eff_type, order.side) {
-                        (OrderType::Limit | OrderType::StopLimit, Side::Buy) => {
-                            plan.vwap_price <= eff_limit
+
+            // Resting Limit fills use post-only maker fees directly instead of crossing taker book!
+            let plan_res = if matches!(eff_type, OrderType::Limit | OrderType::StopLimit) {
+                let (venue_hint, maker_fee_bps) =
+                    self.best_venue_fee_hint(aggregator, instrument, true);
+                let fill_px = match order.side {
+                    Side::Buy => {
+                        if hi < eff_limit {
+                            close
+                        } else {
+                            eff_limit
                         }
-                        (OrderType::Limit | OrderType::StopLimit, Side::Sell) => {
-                            plan.vwap_price >= eff_limit
+                    }
+                    Side::Sell => {
+                        if lo > eff_limit {
+                            close
+                        } else {
+                            eff_limit
                         }
-                        _ => true,
-                    };
-                    rel_diff <= 0.0025 && respects_limit
-                });
-            let plan_res = match book_plan {
-                Some(plan) => Ok(plan),
-                None => {
-                    let venue_hint = aggregator
-                        .nbbo(instrument)
-                        .ok()
-                        .map(|n| match order.side {
-                            Side::Buy => n.best_ask_venue.as_str().to_owned(),
-                            Side::Sell => n.best_bid_venue.as_str().to_owned(),
-                        })
-                        .unwrap_or_else(|| "paper".to_owned());
-                    self.synthetic_route_plan(
-                        instrument,
-                        order.side,
-                        eff_qty,
-                        live_price,
-                        &venue_hint,
-                    )
+                    }
+                };
+                self.synthetic_route_plan_with_fee(
+                    instrument,
+                    order.side,
+                    eff_qty,
+                    fill_px,
+                    &venue_hint,
+                    maker_fee_bps,
+                )
+            } else {
+                let stop_fill_px = match order.side {
+                    Side::Buy => {
+                        if lo > order.trigger_price {
+                            close
+                        } else if is_range_bar {
+                            order.trigger_price
+                        } else {
+                            close
+                        }
+                    }
+                    Side::Sell => {
+                        if hi < order.trigger_price {
+                            close
+                        } else if is_range_bar {
+                            order.trigger_price
+                        } else {
+                            close
+                        }
+                    }
+                };
+                let book_plan = self
+                    .plan_order(aggregator, instrument, order.side, eff_qty)
+                    .ok()
+                    .filter(|plan| {
+                        let rel_diff = (plan.vwap_price - stop_fill_px).abs() / stop_fill_px;
+                        rel_diff <= 0.0025
+                    });
+                match book_plan {
+                    Some(plan) => Ok(plan),
+                    None => {
+                        let (venue_hint, taker_fee_bps) =
+                            self.best_venue_fee_hint(aggregator, instrument, false);
+                        self.synthetic_route_plan_with_fee(
+                            instrument,
+                            order.side,
+                            eff_qty,
+                            stop_fill_px,
+                            &venue_hint,
+                            taker_fee_bps,
+                        )
+                    }
                 }
             };
+
             if let Ok(plan) = plan_res
-                && let Ok(receipt) = self.execute_paper_with_brackets(
+                && let Ok(receipt) = self.execute_paper_with_bracket_plan(
                     &plan,
                     order.stop_loss,
                     order.take_profit,
+                    order.bracket_plan,
+                    order.max_hold_ms,
                     timestamp_ms,
                 )
             {
-                receipts.push(receipt);
-            }
-        }
-
-        // 2. Evaluate Stop Loss / Take Profit brackets on any open position for this instrument.
-        let bracket_close = self.positions.get(instrument.as_str()).and_then(|pos| {
-            if pos.net_qty > 1e-12 {
-                let hit_sl = pos.stop_loss.is_some_and(|sl| live_price <= sl);
-                let hit_tp = pos.take_profit.is_some_and(|tp| live_price >= tp);
-                (hit_sl || hit_tp).then_some((Side::Sell, pos.net_qty.abs()))
-            } else if pos.net_qty < -1e-12 {
-                let hit_sl = pos.stop_loss.is_some_and(|sl| live_price >= sl);
-                let hit_tp = pos.take_profit.is_some_and(|tp| live_price <= tp);
-                (hit_sl || hit_tp).then_some((Side::Buy, pos.net_qty.abs()))
-            } else {
-                None
-            }
-        });
-
-        if let Some((close_side, close_qty)) = bracket_close {
-            let book_aligned = aggregator
-                .nbbo(instrument)
-                .ok()
-                .is_some_and(|n| (n.mid_price - live_price).abs() / live_price <= 0.0025);
-            let close_res = if book_aligned {
-                self.close_position_market(aggregator, instrument, timestamp_ms)
-            } else {
-                let venue_hint = aggregator
-                    .nbbo(instrument)
-                    .ok()
-                    .map(|n| match close_side {
-                        Side::Buy => n.best_ask_venue.as_str().to_owned(),
-                        Side::Sell => n.best_bid_venue.as_str().to_owned(),
-                    })
-                    .unwrap_or_else(|| "paper".to_owned());
-                self.synthetic_route_plan(
-                    instrument,
-                    close_side,
-                    close_qty,
-                    live_price,
-                    &venue_hint,
-                )
-                .and_then(|plan| self.execute_paper(&plan, timestamp_ms))
-            };
-            if let Ok(receipt) = close_res {
-                if let Some(pos) = self.positions.get_mut(instrument.as_str())
-                    && pos.net_qty.abs() <= 1e-12
-                {
-                    pos.stop_loss = None;
-                    pos.take_profit = None;
+                if !order.reduce_only {
+                    newly_opened_this_call = true;
                 }
                 receipts.push(receipt);
             }
         }
+
+        // 2. Evaluate open position brackets with CONSERVATIVE SL-FIRST ordering:
+        //    (a) Stop-Loss first (full exit at adverse SL fill, taker fee)
+        //    (b) BracketPlan TP1 partial close (maker fee) -> staged BE (-0.25R) -> +1.5R BE ratchet -> Chandelier ATR trail
+        //    (c) Final Take-Profit (TP2 / take_profit)
+        //    (d) Vertical Time-Stop (time_stop_ms / max_hold_ms)
+        let pos_snapshot = self
+            .positions
+            .get(instrument.as_str())
+            .filter(|p| p.net_qty.abs() > 1e-12)
+            .cloned();
+
+        if let Some(pos) = pos_snapshot {
+            let is_long = pos.net_qty > 0.0;
+            let close_side = if is_long { Side::Sell } else { Side::Buy };
+            let abs_qty = pos.net_qty.abs();
+
+            // (a) Conservative SL-FIRST check
+            let sl_hit = pos.stop_loss.filter(|sl| sl.is_finite() && *sl > 0.0).and_then(|sl| {
+                let touched = if is_long { lo <= sl } else { hi >= sl };
+                if !touched {
+                    return None;
+                }
+                let fill_px = if is_long {
+                    if hi < sl { close } else { sl }
+                } else if lo > sl {
+                    close
+                } else {
+                    sl
+                };
+                Some(fill_px)
+            });
+
+            if let Some(sl_fill_px) = sl_hit {
+                let book_aligned = aggregator
+                    .nbbo(instrument)
+                    .ok()
+                    .is_some_and(|n| (n.mid_price - sl_fill_px).abs() / sl_fill_px <= 0.0025);
+                let close_res = if book_aligned && !is_range_bar {
+                    self.close_position_market(aggregator, instrument, timestamp_ms)
+                } else {
+                    let (venue_hint, taker_fee_bps) =
+                        self.best_venue_fee_hint(aggregator, instrument, false);
+                    self.synthetic_route_plan_with_fee(
+                        instrument,
+                        close_side,
+                        abs_qty,
+                        sl_fill_px,
+                        &venue_hint,
+                        taker_fee_bps,
+                    )
+                    .and_then(|plan| self.execute_paper(&plan, timestamp_ms))
+                };
+                if let Ok(receipt) = close_res {
+                    receipts.push(receipt);
+                }
+                return receipts;
+            }
+
+            // If this very bar/tick just opened the position, conservatively allow SL above
+            // (already checked), but do NOT award TP/TP1 from the same bar's pre-entry wick.
+            if newly_opened_this_call {
+                let mut marks = BTreeMap::new();
+                marks.insert(instrument.as_str().to_owned(), close);
+                self.update_equity_watermarks(&marks, timestamp_ms);
+                return receipts;
+            }
+
+            // (b) Scaled Exit BracketPlan (TP1 partial + staged BE + +1.5R ratchet + ATR trail)
+            if let Some(mut bp) = pos.bracket_plan.clone() {
+                let risk_dist = bp
+                    .initial_risk_dist
+                    .filter(|r| r.is_finite() && *r > 1e-12)
+                    .or_else(|| {
+                        pos.stop_loss
+                            .map(|sl| (pos.avg_entry_price - sl).abs())
+                            .filter(|r| r.is_finite() && *r > 1e-12)
+                    });
+                if bp.initial_risk_dist.is_none() {
+                    bp.initial_risk_dist = risk_dist;
+                }
+
+                // TP1 partial close
+                if !bp.tp1_hit && bp.tp1_price.is_finite() && bp.tp1_price > 0.0 {
+                    let tp1_touched = if is_long {
+                        hi >= bp.tp1_price
+                    } else {
+                        lo <= bp.tp1_price
+                    };
+                    if tp1_touched {
+                        let tp1_frac = bp.tp1_pct.clamp(0.10, 0.90);
+                        let partial_qty = (abs_qty * tp1_frac).min(abs_qty);
+                        if partial_qty > 1e-12 {
+                            let (venue_hint, maker_fee_bps) =
+                                self.best_venue_fee_hint(aggregator, instrument, true);
+                            if let Ok(plan) = self.synthetic_route_plan_with_fee(
+                                instrument,
+                                close_side,
+                                partial_qty,
+                                bp.tp1_price,
+                                &venue_hint,
+                                maker_fee_bps,
+                            ) && let Ok(receipt) = self.execute_paper(&plan, timestamp_ms)
+                            {
+                                receipts.push(receipt);
+                            }
+                        }
+                        bp.tp1_hit = true;
+                        bp.staged_be_active = true;
+                        bp.trail_anchor = Some(if is_long { hi } else { lo });
+                        // Tighten SL to -0.25R (staged BE) so normal retests don't prematurely stop out runner
+                        if let Some(r) = risk_dist
+                            && let Some(cur_pos) = self.positions.get_mut(instrument.as_str())
+                        {
+                            let staged_sl = if is_long {
+                                (cur_pos.avg_entry_price - 0.25 * r).max(1e-8)
+                            } else {
+                                cur_pos.avg_entry_price + 0.25 * r
+                            };
+                            cur_pos.stop_loss = Some(match cur_pos.stop_loss {
+                                Some(prev) if is_long => prev.max(staged_sl),
+                                Some(prev) => prev.min(staged_sl),
+                                None => staged_sl,
+                            });
+                        }
+                    }
+                }
+
+                // +1.5R breakeven ratchet (BE + round_trip_fees) + Chandelier ATR runner trail
+                if bp.tp1_hit
+                    && let Some(cur_pos) = self.positions.get_mut(instrument.as_str())
+                    && cur_pos.net_qty.abs() > 1e-12
+                {
+                    if let Some(r) = risk_dist {
+                        let hit_1_5r = if is_long {
+                            hi >= cur_pos.avg_entry_price + 1.5 * r
+                        } else {
+                            lo <= cur_pos.avg_entry_price - 1.5 * r
+                        };
+                        if hit_1_5r {
+                            let rt_bps = if bp.round_trip_fee_bps.is_finite()
+                                && bp.round_trip_fee_bps > 0.0
+                            {
+                                bp.round_trip_fee_bps
+                            } else {
+                                12.0
+                            };
+                            let be_px = bp
+                                .be_ratchet_price
+                                .filter(|p| p.is_finite() && *p > 0.0)
+                                .unwrap_or_else(|| {
+                                    let fee_frac = rt_bps / 10_000.0;
+                                    if is_long {
+                                        cur_pos.avg_entry_price * (1.0 + fee_frac)
+                                    } else {
+                                        (cur_pos.avg_entry_price * (1.0 - fee_frac)).max(1e-8)
+                                    }
+                                });
+                            bp.be_ratchet_price = Some(be_px);
+                            cur_pos.stop_loss = Some(match cur_pos.stop_loss {
+                                Some(prev) if is_long => prev.max(be_px),
+                                Some(prev) => prev.min(be_px),
+                                None => be_px,
+                            });
+                        }
+                    }
+
+                    if let Some(trail_dist) =
+                        bp.trail_atr_dist.filter(|d| d.is_finite() && *d > 0.0)
+                    {
+                        if is_long {
+                            let anchor = bp.trail_anchor.map_or(hi, |a| a.max(hi));
+                            bp.trail_anchor = Some(anchor);
+                            let tr = (anchor - trail_dist).max(1e-8);
+                            cur_pos.stop_loss = Some(match cur_pos.stop_loss {
+                                Some(prev) => prev.max(tr),
+                                None => tr,
+                            });
+                        } else {
+                            let anchor = bp.trail_anchor.map_or(lo, |a| a.min(lo));
+                            bp.trail_anchor = Some(anchor);
+                            let tr = anchor + trail_dist;
+                            cur_pos.stop_loss = Some(match cur_pos.stop_loss {
+                                Some(prev) => prev.min(tr),
+                                None => tr,
+                            });
+                        }
+                    }
+
+                    cur_pos.bracket_plan = Some(bp.clone());
+                }
+            }
+
+            // (c) Final Take-Profit check on any remaining open position
+            let remaining_after_tp1 = self
+                .positions
+                .get(instrument.as_str())
+                .filter(|p| p.net_qty.abs() > 1e-12)
+                .cloned();
+            if let Some(cur_pos) = remaining_after_tp1 {
+                let rem_qty = cur_pos.net_qty.abs();
+                let has_bp = cur_pos.bracket_plan.is_some();
+                let tp_hit_px = cur_pos
+                    .take_profit
+                    .filter(|tp| tp.is_finite() && *tp > 0.0)
+                    .and_then(|tp| {
+                        let touched = if is_long { hi >= tp } else { lo <= tp };
+                        if !touched {
+                            return None;
+                        }
+                        // Exact TP fill for range bars / scaled BracketPlans; preserve legacy scalar fill when no range & no bracket_plan
+                        if is_range_bar || has_bp {
+                            Some(tp)
+                        } else {
+                            Some(close)
+                        }
+                    });
+                if let Some(tp_fill_px) = tp_hit_px {
+                    let close_res = if has_bp {
+                        let (venue_hint, maker_fee_bps) =
+                            self.best_venue_fee_hint(aggregator, instrument, true);
+                        self.synthetic_route_plan_with_fee(
+                            instrument,
+                            close_side,
+                            rem_qty,
+                            tp_fill_px,
+                            &venue_hint,
+                            maker_fee_bps,
+                        )
+                        .and_then(|plan| self.execute_paper(&plan, timestamp_ms))
+                    } else {
+                        let book_aligned = aggregator
+                            .nbbo(instrument)
+                            .ok()
+                            .is_some_and(|n| (n.mid_price - tp_fill_px).abs() / tp_fill_px <= 0.0025);
+                        if book_aligned && !is_range_bar {
+                            self.close_position_market(aggregator, instrument, timestamp_ms)
+                        } else {
+                            let (venue_hint, taker_fee_bps) =
+                                self.best_venue_fee_hint(aggregator, instrument, false);
+                            self.synthetic_route_plan_with_fee(
+                                instrument,
+                                close_side,
+                                rem_qty,
+                                tp_fill_px,
+                                &venue_hint,
+                                taker_fee_bps,
+                            )
+                            .and_then(|plan| self.execute_paper(&plan, timestamp_ms))
+                        }
+                    };
+                    if let Ok(receipt) = close_res {
+                        receipts.push(receipt);
+                    }
+                    return receipts;
+                }
+
+                // (d) Vertical Time-Stop check (`BracketPlan::time_stop_ms` or `PaperPosition::max_hold_ms`)
+                let bp_expired = cur_pos
+                    .bracket_plan
+                    .as_ref()
+                    .and_then(|bp| bp.time_stop_ms)
+                    .filter(|&ts| ts > 0)
+                    .is_some_and(|ts| {
+                        if ts > 1_000_000_000_000 {
+                            timestamp_ms >= ts
+                        } else {
+                            cur_pos.opened_at_ms > 0
+                                && timestamp_ms.saturating_sub(cur_pos.opened_at_ms) >= ts
+                        }
+                    });
+                let hold_expired = cur_pos
+                    .max_hold_ms
+                    .filter(|&dur| dur > 0)
+                    .is_some_and(|dur| {
+                        cur_pos.opened_at_ms > 0
+                            && timestamp_ms.saturating_sub(cur_pos.opened_at_ms) >= dur
+                    });
+                if bp_expired || hold_expired {
+                    let (venue_hint, taker_fee_bps) =
+                        self.best_venue_fee_hint(aggregator, instrument, false);
+                    if let Ok(plan) = self.synthetic_route_plan_with_fee(
+                        instrument,
+                        close_side,
+                        rem_qty,
+                        close,
+                        &venue_hint,
+                        taker_fee_bps,
+                    ) && let Ok(receipt) = self.execute_paper(&plan, timestamp_ms)
+                    {
+                        receipts.push(receipt);
+                    }
+                }
+            }
+        }
+
+        let mut marks = BTreeMap::new();
+        marks.insert(instrument.as_str().to_owned(), close);
+        self.update_equity_watermarks(&marks, timestamp_ms);
 
         receipts
     }
@@ -1708,5 +2610,109 @@ mod tests {
         assert_eq!(rev.side, Side::Sell);
         assert!((rev.filled_qty - 0.8).abs() < 1e-9);
         assert!((router.positions.get(inst.as_str()).unwrap().net_qty + 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn honest_equity_scaled_bracket_plan_maker_limit_and_circuit_breakers_work() {
+        let inst = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let mut agg = LiquidityAggregator::new();
+        agg.upsert_book(
+            VenueBook::new(
+                VenueId::new("binance").unwrap(),
+                inst.clone(),
+                vec![PriceLevel::new(99_995.0, 2.0).unwrap()],
+                vec![PriceLevel::new(100_005.0, 2.0).unwrap()],
+                10.0,
+                8,
+                1_000,
+            )
+            .unwrap()
+            .with_maker_taker_fees(2.0, 10.0),
+        );
+
+        let mut router = SmartRouter::new(RiskPolicy::default());
+        let ord = router
+            .place_pro_pending_order(
+                ProOrderRequest {
+                    instrument: inst.clone(),
+                    side: Side::Buy,
+                    order_type: OrderType::Limit,
+                    quantity: 1.0,
+                    trigger_price: 99_500.0,
+                    limit_price: Some(99_500.0),
+                    time_in_force: TimeInForce::Gtc,
+                    reduce_only: false,
+                    post_only: true,
+                    trailing_offset_bps: None,
+                    stop_loss: Some(98_500.0),
+                    take_profit: Some(102_000.0),
+                    timestamp_ms: 1_000,
+                },
+                Some((99_995.0, 100_005.0)),
+            )
+            .unwrap();
+        assert!(router.set_pending_order_bracket_plan(
+            &ord.order_id,
+            Some(BracketPlan {
+                tp1_price: 100_500.0,
+                tp1_pct: 0.50,
+                tp1_hit: false,
+                be_ratchet_price: None,
+                staged_be_active: false,
+                trail_atr_dist: Some(400.0),
+                trail_anchor: None,
+                time_stop_ms: Some(10_000),
+                initial_risk_dist: Some(1_000.0),
+                round_trip_fee_bps: 12.0,
+            }),
+            Some(10_000),
+            None,
+        ));
+
+        // Intrabar wick touches 99_500 -> fills at exact limit with MAKER fee (2 bps, NOT 10 bps!)
+        let fills = router.evaluate_live_price_range(&agg, &inst, 99_400.0, 99_800.0, 99_700.0, 2_000);
+        assert_eq!(fills.len(), 1);
+        let fill = fills.first().unwrap();
+        assert!((fill.avg_price - 99_500.0).abs() < 1e-6);
+        assert!((fill.legs.first().unwrap().fee_bps - 2.0).abs() < 1e-6);
+
+        // Honest paper_equity includes unrealized PnL minus fees & funding!
+        router.accrue_funding(&inst, 1.0, 100_000.0, 8 * 3_600_000);
+        let mut marks = BTreeMap::new();
+        marks.insert(inst.as_str().to_owned(), 100_000.0);
+        let eq = router.paper_equity(&marks);
+        let expected = 100_000.0 + 500.0 - fill.total_fees - router.total_funding_paid();
+        assert!((eq - expected).abs() < 1e-6);
+        assert!(router.summary(&marks).unrealized_pnl > 499.0);
+
+        // Touch TP1 (100_500) -> partial close 50% (0.5 BTC) + staged BE to -0.25R (99_250)
+        let tp1_fills =
+            router.evaluate_live_price_range(&agg, &inst, 99_900.0, 100_600.0, 100_400.0, 3_000);
+        assert_eq!(tp1_fills.len(), 1);
+        assert!((tp1_fills.first().unwrap().filled_qty - 0.5).abs() < 1e-9);
+        let pos_after_tp1 = router.positions.get(inst.as_str()).unwrap();
+        assert!((pos_after_tp1.net_qty - 0.5).abs() < 1e-9);
+        assert!(pos_after_tp1.bracket_plan.as_ref().unwrap().tp1_hit);
+        assert!(pos_after_tp1.stop_loss.unwrap() >= 99_250.0);
+
+        // Rally to +1.5R (101_000) -> ratchets SL to BE + round_trip_fees (> 99_500) and trails at 100_600
+        let _ = router.evaluate_live_price_range(&agg, &inst, 100_500.0, 101_100.0, 101_000.0, 4_000);
+        let pos_after_ratchet = router.positions.get(inst.as_str()).unwrap();
+        assert!(pos_after_ratchet.stop_loss.unwrap() >= 100_700.0);
+
+        // Time-stop triggers flat close if held past 10_000 ms
+        let ts_fills =
+            router.evaluate_live_price_range(&agg, &inst, 100_800.0, 101_000.0, 100_900.0, 15_000);
+        assert_eq!(ts_fills.len(), 1);
+        assert!(router.positions.get(inst.as_str()).unwrap().net_qty.abs() < 1e-12);
+
+        // Circuit breakers: consecutive loss streak + daily loss + drawdown throttle
+        router.consecutive_losses = 4;
+        assert!(router.check_circuit_breakers(&marks).is_some());
+        router.consecutive_losses = 0;
+        router.high_water_mark_equity = 110_000.0;
+        // ~9% DD from 110k -> 100k => 0.25x throttle
+        let throttle = router.drawdown_throttle_multiplier(&BTreeMap::new());
+        assert!((throttle - 0.25).abs() < 1e-6);
     }
 }

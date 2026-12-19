@@ -211,13 +211,13 @@ pub fn seed_multi_venue_liquidity(
     }
     let (_, quote) = crypto_base_quote(instrument);
     let venues = [
-        ("binance", 2.0_f64, 11_u32, -0.00012_f64, 1.35_f64),
-        ("coinbase", 4.5_f64, 18_u32, 0.00008_f64, 0.95_f64),
-        ("kraken", 3.5_f64, 24_u32, 0.00018_f64, 0.75_f64),
-        ("okx", 2.5_f64, 15_u32, -0.00005_f64, 1.15_f64),
+        ("binance", 2.0_f64, 10.0_f64, 11_u32, -0.00012_f64, 1.35_f64),
+        ("coinbase", 40.0_f64, 60.0_f64, 18_u32, 0.00008_f64, 0.95_f64),
+        ("kraken", 16.0_f64, 26.0_f64, 24_u32, 0.00018_f64, 0.75_f64),
+        ("okx", 2.0_f64, 8.0_f64, 15_u32, -0.00005_f64, 1.15_f64),
     ];
 
-    for (v_name, fee_bps, latency_ms, skew, depth_mult) in venues {
+    for (v_name, maker_bps, taker_bps, latency_ms, skew, depth_mult) in venues {
         let venue = VenueId::new(v_name)?;
         let v_mid = mid_price * (1.0 + skew);
         let mut bids = Vec::with_capacity(12);
@@ -238,10 +238,11 @@ pub fn seed_multi_venue_liquidity(
                 instrument.clone(),
                 bids,
                 asks,
-                fee_bps,
+                taker_bps,
                 latency_ms,
                 timestamp_ms,
             )?
+            .with_maker_taker_fees(maker_bps, taker_bps)
             .with_quote_currency(quote.clone()),
         );
     }
@@ -2288,15 +2289,21 @@ fn parse_binance_book_json(
     }
     let (_, raw_quote) = crypto_base_quote(instrument);
     let book_quote = if raw_quote == "USDC" { "USDC" } else { "USDT" };
+    let taker_bps = if stream::is_binance_perp_instrument(instrument) {
+        5.0
+    } else {
+        10.0
+    };
     Ok(VenueBook::new(
         VenueId::new("binance")?,
         instrument.clone(),
         bids,
         asks,
-        2.0,
+        taker_bps,
         latency_ms,
         timestamp_ms,
     )?
+    .with_maker_taker_fees(2.0, taker_bps)
     .with_quote_currency(book_quote))
 }
 
@@ -2337,10 +2344,11 @@ fn parse_okx_book_json(
         instrument.clone(),
         bids,
         asks,
-        2.5,
+        8.0,
         latency_ms,
         ts,
     )?
+    .with_maker_taker_fees(2.0, 8.0)
     .with_quote_currency(book_quote))
 }
 
@@ -2387,10 +2395,11 @@ fn parse_bybit_book_json(
         instrument.clone(),
         bids,
         asks,
-        2.0,
+        10.0,
         latency_ms,
         ts,
     )?
+    .with_maker_taker_fees(2.0, 10.0)
     .with_quote_currency(book_quote))
 }
 
@@ -2445,10 +2454,11 @@ fn parse_kraken_book_json(
         instrument.clone(),
         bids,
         asks,
-        3.5,
+        26.0,
         latency_ms,
         max_level_ts_ms,
     )?
+    .with_maker_taker_fees(16.0, 26.0)
     .with_quote_currency(returned_quote))
 }
 
@@ -2483,10 +2493,11 @@ fn parse_coinbase_book_json(
         instrument.clone(),
         bids,
         asks,
-        4.5,
+        60.0,
         latency_ms,
         timestamp_ms,
     )?
+    .with_maker_taker_fees(40.0, 60.0)
     .with_quote_currency(exact_quote))
 }
 
@@ -5210,7 +5221,15 @@ mod tests {
         assert_eq!(o_book.venue.as_str(), "okx");
         assert_eq!(y_book.venue.as_str(), "bybit");
         assert_eq!(k_book.venue.as_str(), "kraken");
-        assert!((k_book.fee_bps - 3.5).abs() < 1e-6);
+        assert!((b_book.maker_fee_bps - 2.0).abs() < 1e-6);
+        assert!((b_book.taker_fee_bps - 10.0).abs() < 1e-6);
+        assert!((o_book.maker_fee_bps - 2.0).abs() < 1e-6);
+        assert!((o_book.taker_fee_bps - 8.0).abs() < 1e-6);
+        assert!((y_book.maker_fee_bps - 2.0).abs() < 1e-6);
+        assert!((y_book.taker_fee_bps - 10.0).abs() < 1e-6);
+        assert!((k_book.maker_fee_bps - 16.0).abs() < 1e-6);
+        assert!((k_book.taker_fee_bps - 26.0).abs() < 1e-6);
+        assert!((k_book.fee_bps - 26.0).abs() < 1e-6);
 
         let mut agg = LiquidityAggregator::new();
         for book in [b_book.clone(), o_book.clone(), y_book.clone(), k_book.clone()] {

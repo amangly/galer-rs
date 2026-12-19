@@ -1775,6 +1775,1362 @@ pub fn smc_ob(bars: &[Bar], atr_period: usize) -> (ValueSeries, ValueSeries) {
     (bull_out, bear_out)
 }
 
+// ---------------------------------------------------------------------------
+// 3-Axis Regime Metrics (Scale-Invariant Trend / Chop / Volatility / Flow)
+// ---------------------------------------------------------------------------
+
+/// Kaufman Efficiency Ratio (`ER_n = |C_t - C_{t-n}| / sum(|C_k - C_{k-1}|)`) over a bar slice, bounded in `0.0..=1.0`.
+pub fn kaufman_er_bars(bars: &[Bar], period: usize) -> ValueSeries {
+    let n = bars.len();
+    if period == 0 || n == 0 {
+        return vec![None; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        if idx < period {
+            out.push(None);
+            continue;
+        }
+        let (Some(cur), Some(past)) = (bars.get(idx), bars.get(idx - period)) else {
+            out.push(None);
+            continue;
+        };
+        if !cur.close.is_finite() || !past.close.is_finite() {
+            out.push(None);
+            continue;
+        }
+        let net_change = (cur.close - past.close).abs();
+        let mut path_vol = 0.0_f64;
+        let mut valid = true;
+        for k in (idx + 1 - period)..=idx {
+            let (Some(b_cur), Some(b_prev)) = (bars.get(k), bars.get(k.saturating_sub(1))) else {
+                valid = false;
+                break;
+            };
+            if !b_cur.close.is_finite() || !b_prev.close.is_finite() {
+                valid = false;
+                break;
+            }
+            path_vol += (b_cur.close - b_prev.close).abs();
+        }
+        if !valid {
+            out.push(None);
+        } else if path_vol > 1e-12 {
+            out.push(Some((net_change / path_vol).clamp(0.0, 1.0)));
+        } else {
+            out.push(Some(0.0));
+        }
+    }
+    out
+}
+
+/// Kaufman Efficiency Ratio (`0.0..=1.0`; high values near `1.0` indicate clean directional trends, low values indicate chop).
+pub fn kaufman_er(series: &BarSeries, period: usize) -> Vec<Option<f64>> {
+    let bars: Vec<Bar> = series.iter().collect();
+    kaufman_er_bars(&bars, period)
+}
+
+/// Dreiss Choppiness Index (`0.0..=100.0`) over a bar slice (`< 38.2` trending, `> 61.8` choppy/ranging).
+pub fn choppiness_index_bars(bars: &[Bar], period: usize) -> ValueSeries {
+    let n = bars.len();
+    if period < 2 || n == 0 {
+        return vec![None; n];
+    }
+    let tr = true_range(bars);
+    let denom = (period as f64).ln();
+    if !denom.is_finite() || denom <= 1e-12 {
+        return vec![None; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        if idx + 1 < period {
+            out.push(None);
+            continue;
+        }
+        let start = idx + 1 - period;
+        let (Some(bar_win), Some(tr_win)) = (bars.get(start..=idx), tr.get(start..=idx)) else {
+            out.push(None);
+            continue;
+        };
+        let mut sum_tr = 0.0_f64;
+        let mut max_hi = f64::NEG_INFINITY;
+        let mut min_lo = f64::INFINITY;
+        let mut valid = true;
+        for (b, tr_opt) in bar_win.iter().zip(tr_win.iter()) {
+            let Some(tv) = tr_opt.filter(|v| v.is_finite()) else {
+                valid = false;
+                break;
+            };
+            if !b.high.is_finite() || !b.low.is_finite() {
+                valid = false;
+                break;
+            }
+            sum_tr += tv;
+            max_hi = max_hi.max(b.high);
+            min_lo = min_lo.min(b.low);
+        }
+        if !valid {
+            out.push(None);
+            continue;
+        }
+        let span = max_hi - min_lo;
+        if span > 1e-12 && sum_tr > 0.0 {
+            let ratio = (sum_tr / span).max(1.0);
+            let chop = (100.0 * ratio.ln() / denom).clamp(0.0, 100.0);
+            out.push(Some(chop));
+        } else {
+            out.push(Some(100.0));
+        }
+    }
+    out
+}
+
+/// Dreiss Choppiness Index (`0.0..=100.0`; `< 38.2` trending, `> 61.8` choppy/ranging).
+pub fn choppiness_index(series: &BarSeries, period: usize) -> Vec<Option<f64>> {
+    let bars: Vec<Bar> = series.iter().collect();
+    choppiness_index_bars(&bars, period)
+}
+
+/// Garman-Klass (1980) OHLC range-based per-bar volatility estimator over a bar slice.
+pub fn garman_klass_vol_bars(bars: &[Bar], period: usize) -> ValueSeries {
+    let n = bars.len();
+    if period == 0 || n == 0 {
+        return vec![None; n];
+    }
+    let coeff = 2.0 * std::f64::consts::LN_2 - 1.0;
+    let mut bar_vars: Vec<Option<f64>> = Vec::with_capacity(n);
+    for b in bars {
+        if b.open.is_finite()
+            && b.high.is_finite()
+            && b.low.is_finite()
+            && b.close.is_finite()
+            && b.open > 0.0
+            && b.high > 0.0
+            && b.low > 0.0
+            && b.close > 0.0
+            && b.high >= b.low
+        {
+            let hl = (b.high / b.low).ln();
+            let co = (b.close / b.open).ln();
+            let v = (0.5 * hl * hl - coeff * co * co).max(0.0);
+            bar_vars.push(Some(v));
+        } else {
+            bar_vars.push(None);
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        if idx + 1 < period {
+            out.push(None);
+            continue;
+        }
+        let start = idx + 1 - period;
+        let val = bar_vars.get(start..=idx).and_then(|win| {
+            let mut sum = 0.0_f64;
+            for item in win {
+                sum += (*item)?;
+            }
+            let mean_var = (sum / (period as f64)).max(0.0);
+            let vol = mean_var.sqrt();
+            if vol.is_finite() { Some(vol) } else { None }
+        });
+        out.push(val);
+    }
+    out
+}
+
+/// Garman-Klass (1980) OHLC range-based per-bar volatility estimator (~7.4x more efficient than close-to-close).
+pub fn garman_klass_vol(series: &BarSeries, period: usize) -> Vec<Option<f64>> {
+    let bars: Vec<Bar> = series.iter().collect();
+    garman_klass_vol_bars(&bars, period)
+}
+
+/// Empirical percentile rank of the latest value in `values` within the trailing `window` finite samples, scaled in `0.0..=100.0`.
+pub fn rolling_percentile_rank(values: &[Option<f64>], window: usize) -> Option<f64> {
+    if window == 0 || values.is_empty() {
+        return None;
+    }
+    let current = values
+        .last()
+        .and_then(|v| *v)
+        .filter(|v| v.is_finite())?;
+    let start = values.len().saturating_sub(window);
+    let slice = values.get(start..)?;
+
+    let mut count = 0_usize;
+    let mut less = 0_usize;
+    let mut equal = 0_usize;
+    for v in slice.iter().flatten().copied().filter(|x| x.is_finite()) {
+        count = count.saturating_add(1);
+        if v < current {
+            less = less.saturating_add(1);
+        } else if (v - current).abs() <= 1e-12 {
+            equal = equal.saturating_add(1);
+        }
+    }
+    if count < 2 {
+        return None;
+    }
+    let rank = ((less as f64) + 0.5 * (equal.saturating_sub(1) as f64)) / ((count - 1) as f64);
+    Some((rank * 100.0).clamp(0.0, 100.0))
+}
+
+/// Lo & MacKinlay (1988) overlapping Variance Ratio `VR(q)` over the trailing `window` bars (`> 1.0` momentum, `< 1.0` mean-reversion).
+pub fn lo_mackinlay_variance_ratio_bars(bars: &[Bar], q: usize, window: usize) -> Option<f64> {
+    if q < 2 || window < q.saturating_add(2) || bars.len() < q.saturating_add(2) {
+        return None;
+    }
+    let start = bars.len().saturating_sub(window);
+    let slice = bars.get(start..)?;
+    if slice.len() < q.saturating_add(2) {
+        return None;
+    }
+
+    let mut log_prices = Vec::with_capacity(slice.len());
+    for b in slice {
+        if !b.close.is_finite() || b.close <= 0.0 {
+            return None;
+        }
+        log_prices.push(b.close.ln());
+    }
+
+    let n = log_prices.len().saturating_sub(1);
+    if n <= q {
+        return None;
+    }
+    let n_f = n as f64;
+    let q_f = q as f64;
+
+    let first_lp = *log_prices.first()?;
+    let last_lp = *log_prices.last()?;
+    let mu = (last_lp - first_lp) / n_f;
+
+    let mut sum_sq_1 = 0.0_f64;
+    for idx in 1..log_prices.len() {
+        let (Some(&cur), Some(&prev)) = (log_prices.get(idx), log_prices.get(idx - 1)) else {
+            return None;
+        };
+        let d = (cur - prev) - mu;
+        sum_sq_1 += d * d;
+    }
+    let var_1 = sum_sq_1 / ((n - 1) as f64);
+    if !var_1.is_finite() || var_1 <= 1e-18 {
+        return None;
+    }
+
+    let mut sum_sq_q = 0.0_f64;
+    for idx in q..log_prices.len() {
+        let (Some(&cur), Some(&prev)) = (log_prices.get(idx), log_prices.get(idx - q)) else {
+            return None;
+        };
+        let d = (cur - prev) - q_f * mu;
+        sum_sq_q += d * d;
+    }
+    let m = q_f * ((n - q + 1) as f64) * (1.0 - q_f / n_f);
+    if !m.is_finite() || m <= 1e-12 {
+        return None;
+    }
+    let var_q = sum_sq_q / m;
+    let vr = var_q / var_1;
+    if vr.is_finite() && vr >= 0.0 {
+        Some(vr)
+    } else {
+        None
+    }
+}
+
+/// Lo & MacKinlay (1988) overlapping Variance Ratio `VR(q)` (`> 1.0` momentum, `< 1.0` mean-reversion, `~1.0` random walk).
+pub fn lo_mackinlay_variance_ratio(series: &BarSeries, q: usize, window: usize) -> Option<f64> {
+    let bars: Vec<Bar> = series.iter().collect();
+    lo_mackinlay_variance_ratio_bars(&bars, q, window)
+}
+
+/// Causal Relative Volume (`RVOL = volume[i] / SMA(volume[i-period..i])`) over a bar slice.
+pub fn relative_volume_bars(bars: &[Bar], period: usize) -> ValueSeries {
+    let n = bars.len();
+    if period == 0 || n == 0 {
+        return vec![None; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        if idx < period {
+            out.push(None);
+            continue;
+        }
+        let Some(cur_bar) = bars.get(idx) else {
+            out.push(None);
+            continue;
+        };
+        if !cur_bar.volume.is_finite() || cur_bar.volume < 0.0 {
+            out.push(None);
+            continue;
+        }
+        let start = idx - period;
+        let avg_opt = bars.get(start..idx).and_then(|win| {
+            let mut sum = 0.0_f64;
+            for b in win {
+                if !b.volume.is_finite() || b.volume < 0.0 {
+                    return None;
+                }
+                sum += b.volume;
+            }
+            Some(sum / (period as f64))
+        });
+        let rvol = avg_opt.and_then(|avg| {
+            if avg > 1e-12 {
+                let r = cur_bar.volume / avg;
+                if r.is_finite() { Some(r) } else { None }
+            } else {
+                None
+            }
+        });
+        out.push(rvol);
+    }
+    out
+}
+
+/// Causal Relative Volume (`RVOL`) comparing each bar's volume against the prior `period`-bar mean volume.
+pub fn relative_volume(series: &BarSeries, period: usize) -> Vec<Option<f64>> {
+    let bars: Vec<Bar> = series.iter().collect();
+    relative_volume_bars(&bars, period)
+}
+
+/// Strictly UTC-daily-resetting Session VWAP over a bar slice (`time_ms.div_euclid(86_400_000)`).
+pub fn vwap_daily_session_bars(bars: &[Bar]) -> ValueSeries {
+    vwap_multi_bands(bars, PriceSource::Hlc3, 1.0, 2.0, true).vwap
+}
+
+/// Strictly UTC-daily-resetting Session VWAP (`HLC3` typical price, resetting at `00:00 UTC`).
+pub fn vwap_daily_session(series: &BarSeries) -> Vec<Option<f64>> {
+    let bars: Vec<Bar> = series.iter().collect();
+    vwap_daily_session_bars(&bars)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Institutional SMC & Liquidity-Sweep Engine (Bar-Local ATR, Zero Lookahead)
+// ---------------------------------------------------------------------------
+
+/// Directional market structure bias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StructureBias {
+    Bullish,
+    Bearish,
+    #[default]
+    Neutral,
+}
+
+/// Swing pivot polarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SwingKind {
+    High,
+    Low,
+}
+
+/// Explicit sequential market structure swing classification (`HH`/`LH`/`EQH`/`HL`/`LL`/`EQL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SwingLabel {
+    HigherHigh,
+    LowerHigh,
+    EqualHigh,
+    HigherLow,
+    LowerLow,
+    EqualLow,
+}
+
+/// ATR-prominence qualified market structure swing pivot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwingPoint {
+    pub bar_idx: usize,
+    pub time_ms: i64,
+    pub price: f64,
+    pub kind: SwingKind,
+    pub label: SwingLabel,
+    pub prominence_atr: f64,
+}
+
+/// Confirmed Break of Structure (body-close continuation beyond prior swing pivot).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BosEvent {
+    pub bar_idx: usize,
+    pub time_ms: i64,
+    pub direction: StructureBias,
+    pub broken_level: f64,
+    pub close_price: f64,
+    pub rvol: Option<f64>,
+}
+
+/// Confirmed Change of Character (body-close reversal flipping active structure bias).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChochEvent {
+    pub bar_idx: usize,
+    pub time_ms: i64,
+    pub new_bias: StructureBias,
+    pub broken_level: f64,
+    pub close_price: f64,
+    pub rvol: Option<f64>,
+}
+
+/// Resting stop-liquidity pool type (`EQH` buy-side / `EQL` sell-side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiquidityPoolKind {
+    EqualHighs,
+    EqualLows,
+}
+
+/// Clustered Equal Highs / Equal Lows liquidity pool (`<= 0.20 * atr[i]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiquidityPool {
+    pub kind: LiquidityPoolKind,
+    pub level: f64,
+    pub touches: u32,
+    pub first_bar_idx: usize,
+    pub last_bar_idx: usize,
+    pub swept: bool,
+}
+
+/// Confirmed liquidity sweep / stop-hunt event (wick pierce `>= 0.10 * atr[i]`, close back inside, `rvol >= 1.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LiquiditySweepEvent {
+    pub bar_idx: usize,
+    pub time_ms: i64,
+    pub kind: LiquidityPoolKind,
+    pub reversal_bias: StructureBias,
+    pub pool_level: f64,
+    pub wick_extreme: f64,
+    pub close_price: f64,
+    pub pierce_atr: f64,
+    pub rvol: f64,
+}
+
+/// Lifecycle state of an institutional Order Block or Fair Value Gap zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ZoneStatus {
+    Fresh,
+    Tested(u32),
+    Mitigated,
+}
+
+/// Institutional Order Block zone qualified by displacement (`>= 1.25 * atr`), BOS/FVG, and `rvol >= 1.3`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrderBlockZone {
+    pub origin_bar_idx: usize,
+    pub time_ms: i64,
+    pub direction: StructureBias,
+    pub low: f64,
+    pub high: f64,
+    pub mid: f64,
+    pub impulse_atr: f64,
+    pub impulse_rvol: f64,
+    pub has_bos: bool,
+    pub has_fvg: bool,
+    pub status: ZoneStatus,
+    pub fill_pct: f64,
+}
+
+/// ATR-qualified 3-candle Fair Value Gap (`width >= 0.25 * atr`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FvgZone {
+    pub created_bar_idx: usize,
+    pub time_ms: i64,
+    pub direction: StructureBias,
+    pub low: f64,
+    pub high: f64,
+    pub mid: f64,
+    pub width_atr: f64,
+    pub status: ZoneStatus,
+    pub fill_pct: f64,
+}
+
+/// Multi-slot institutional Order Block & Fair Value Gap zone ledger tracking `Fresh`, `Tested(k)`, and `Mitigated`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ActiveZoneLedger {
+    pub order_blocks: Vec<OrderBlockZone>,
+    pub fvgs: Vec<FvgZone>,
+}
+
+impl ActiveZoneLedger {
+    /// Returns all unmitigated (`Fresh` or `Tested`) Order Blocks matching `direction`.
+    pub fn active_order_blocks(&self, direction: StructureBias) -> Vec<&OrderBlockZone> {
+        self.order_blocks
+            .iter()
+            .filter(|z| z.direction == direction && z.status != ZoneStatus::Mitigated)
+            .collect()
+    }
+
+    /// Returns all untouched (`Fresh`) bullish demand Order Blocks.
+    pub fn fresh_bullish_obs(&self) -> Vec<&OrderBlockZone> {
+        self.order_blocks
+            .iter()
+            .filter(|z| z.direction == StructureBias::Bullish && z.status == ZoneStatus::Fresh)
+            .collect()
+    }
+
+    /// Returns all untouched (`Fresh`) bearish supply Order Blocks.
+    pub fn fresh_bearish_obs(&self) -> Vec<&OrderBlockZone> {
+        self.order_blocks
+            .iter()
+            .filter(|z| z.direction == StructureBias::Bearish && z.status == ZoneStatus::Fresh)
+            .collect()
+    }
+
+    /// Returns all unmitigated (`Fresh` or `Tested`) Fair Value Gaps matching `direction`.
+    pub fn active_fvgs(&self, direction: StructureBias) -> Vec<&FvgZone> {
+        self.fvgs
+            .iter()
+            .filter(|z| z.direction == direction && z.status != ZoneStatus::Mitigated)
+            .collect()
+    }
+
+    /// Nearest unmitigated bullish demand zone (`(low, high)`) at or below `price`.
+    pub fn nearest_unmitigated_demand(&self, price: f64) -> Option<(f64, f64)> {
+        let mut best: Option<(f64, (f64, f64))> = None;
+        for ob in &self.order_blocks {
+            if ob.direction == StructureBias::Bullish
+                && ob.status != ZoneStatus::Mitigated
+                && ob.low <= price
+            {
+                let dist = (price - ob.high).max(0.0);
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, (ob.low, ob.high)));
+                }
+            }
+        }
+        for fvg in &self.fvgs {
+            if fvg.direction == StructureBias::Bullish
+                && fvg.status != ZoneStatus::Mitigated
+                && fvg.low <= price
+            {
+                let dist = (price - fvg.high).max(0.0);
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, (fvg.low, fvg.high)));
+                }
+            }
+        }
+        best.map(|(_, bounds)| bounds)
+    }
+
+    /// Nearest unmitigated bearish supply zone (`(low, high)`) at or above `price`.
+    pub fn nearest_unmitigated_supply(&self, price: f64) -> Option<(f64, f64)> {
+        let mut best: Option<(f64, (f64, f64))> = None;
+        for ob in &self.order_blocks {
+            if ob.direction == StructureBias::Bearish
+                && ob.status != ZoneStatus::Mitigated
+                && ob.high >= price
+            {
+                let dist = (ob.low - price).max(0.0);
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, (ob.low, ob.high)));
+                }
+            }
+        }
+        for fvg in &self.fvgs {
+            if fvg.direction == StructureBias::Bearish
+                && fvg.status != ZoneStatus::Mitigated
+                && fvg.high >= price
+            {
+                let dist = (fvg.low - price).max(0.0);
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, (fvg.low, fvg.high)));
+                }
+            }
+        }
+        best.map(|(_, bounds)| bounds)
+    }
+}
+
+/// Unified causal institutional market structure, liquidity-sweep, and multi-slot zone snapshot.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MarketStructureSnapshot {
+    pub bars_analyzed: usize,
+    pub bias: StructureBias,
+    pub last_swing_high: Option<SwingPoint>,
+    pub last_swing_low: Option<SwingPoint>,
+    pub swings: Vec<SwingPoint>,
+    pub bos_events: Vec<BosEvent>,
+    pub choch_events: Vec<ChochEvent>,
+    pub liquidity_pools: Vec<LiquidityPool>,
+    pub sweeps: Vec<LiquiditySweepEvent>,
+    pub ledger: ActiveZoneLedger,
+    /// Dealing-range location in `0.0..=1.0` (`0.0` = discount at swing low, `1.0` = premium at swing high).
+    pub premium_discount_pos: Option<f64>,
+    /// Latest bar-local `ATR(14)` used for structural scaling.
+    pub latest_atr: Option<f64>,
+}
+
+impl MarketStructureSnapshot {
+    pub fn latest_bos(&self) -> Option<&BosEvent> {
+        self.bos_events.last()
+    }
+
+    pub fn latest_choch(&self) -> Option<&ChochEvent> {
+        self.choch_events.last()
+    }
+
+    pub fn latest_sweep(&self) -> Option<&LiquiditySweepEvent> {
+        self.sweeps.last()
+    }
+
+    /// Returns the most recent confirmed liquidity sweep if it occurred within `max_bars_ago` of the final bar.
+    pub fn recent_sweep_within(&self, max_bars_ago: usize) -> Option<&LiquiditySweepEvent> {
+        let last_idx = self.bars_analyzed.saturating_sub(1);
+        self.sweeps
+            .last()
+            .filter(|ev| last_idx.saturating_sub(ev.bar_idx) <= max_bars_ago)
+    }
+
+    /// Directional score in `{-1.0, 0.0, +1.0}` reflecting active BOS/CHoCH structural bias.
+    pub const fn bos_score(&self) -> f64 {
+        match self.bias {
+            StructureBias::Bullish => 1.0,
+            StructureBias::Bearish => -1.0,
+            StructureBias::Neutral => 0.0,
+        }
+    }
+}
+
+struct ObRegisterCtx {
+    impulse_idx: usize,
+    direction: StructureBias,
+    atr_local: f64,
+    rvol_local: Option<f64>,
+    has_bos: bool,
+    has_fvg: bool,
+}
+
+fn try_register_order_block(
+    bars: &[Bar],
+    ctx: ObRegisterCtx,
+    ledger: &mut ActiveZoneLedger,
+) {
+    let ObRegisterCtx {
+        impulse_idx,
+        direction,
+        atr_local,
+        rvol_local,
+        has_bos,
+        has_fvg,
+    } = ctx;
+    if !(has_bos || has_fvg) || atr_local <= 1e-12 {
+        return;
+    }
+    let Some(rvol) = rvol_local.filter(|r| r.is_finite() && *r >= 1.3) else {
+        return;
+    };
+    let Some(imp_bar) = bars.get(impulse_idx) else {
+        return;
+    };
+    let body = (imp_bar.close - imp_bar.open).abs();
+    let range = imp_bar.high - imp_bar.low;
+    let impulse_size = range.max(body);
+    let impulse_atr = impulse_size / atr_local;
+    if impulse_atr < 1.25 || range <= 1e-12 || (body / range) < 0.45 {
+        return;
+    }
+    match direction {
+        StructureBias::Bullish if imp_bar.close <= imp_bar.open => return,
+        StructureBias::Bearish if imp_bar.close >= imp_bar.open => return,
+        StructureBias::Neutral => return,
+        _ => {}
+    }
+
+    let lookback_start = impulse_idx.saturating_sub(5);
+    let mut found_origin: Option<(usize, Bar)> = None;
+    for back in (lookback_start..impulse_idx).rev() {
+        if let Some(&cand) = bars.get(back) {
+            let is_origin = match direction {
+                StructureBias::Bullish => cand.close < cand.open,
+                StructureBias::Bearish => cand.close > cand.open,
+                StructureBias::Neutral => false,
+            };
+            if is_origin {
+                found_origin = Some((back, cand));
+                break;
+            }
+        }
+    }
+
+    let Some((origin_idx, origin_bar)) = found_origin else {
+        return;
+    };
+    if let Some(existing) = ledger
+        .order_blocks
+        .iter_mut()
+        .find(|ob| ob.origin_bar_idx == origin_idx && ob.direction == direction)
+    {
+        existing.has_bos |= has_bos;
+        existing.has_fvg |= has_fvg;
+        return;
+    }
+
+    ledger.order_blocks.push(OrderBlockZone {
+        origin_bar_idx: origin_idx,
+        time_ms: origin_bar.time_ms,
+        direction,
+        low: origin_bar.low,
+        high: origin_bar.high,
+        mid: 0.5 * (origin_bar.low + origin_bar.high),
+        impulse_atr,
+        impulse_rvol: rvol,
+        has_bos,
+        has_fvg,
+        status: ZoneStatus::Fresh,
+        fill_pct: 0.0,
+    });
+}
+
+fn prune_zone_ledger(ledger: &mut ActiveZoneLedger, max_zones: usize) {
+    if ledger.order_blocks.len() > max_zones {
+        let mut active: Vec<OrderBlockZone> = ledger
+            .order_blocks
+            .iter()
+            .copied()
+            .filter(|z| z.status != ZoneStatus::Mitigated)
+            .collect();
+        let mut mitigated: Vec<OrderBlockZone> = ledger
+            .order_blocks
+            .iter()
+            .copied()
+            .filter(|z| z.status == ZoneStatus::Mitigated)
+            .collect();
+        if active.len() > max_zones {
+            let drain_n = active.len().saturating_sub(max_zones);
+            active.drain(0..drain_n);
+            ledger.order_blocks = active;
+        } else {
+            let rem = max_zones.saturating_sub(active.len());
+            if mitigated.len() > rem {
+                let drain_n = mitigated.len().saturating_sub(rem);
+                mitigated.drain(0..drain_n);
+            }
+            mitigated.extend(active);
+            mitigated.sort_by_key(|z| z.origin_bar_idx);
+            ledger.order_blocks = mitigated;
+        }
+    }
+    if ledger.fvgs.len() > max_zones {
+        let mut active: Vec<FvgZone> = ledger
+            .fvgs
+            .iter()
+            .copied()
+            .filter(|z| z.status != ZoneStatus::Mitigated)
+            .collect();
+        let mut mitigated: Vec<FvgZone> = ledger
+            .fvgs
+            .iter()
+            .copied()
+            .filter(|z| z.status == ZoneStatus::Mitigated)
+            .collect();
+        if active.len() > max_zones {
+            let drain_n = active.len().saturating_sub(max_zones);
+            active.drain(0..drain_n);
+            ledger.fvgs = active;
+        } else {
+            let rem = max_zones.saturating_sub(active.len());
+            if mitigated.len() > rem {
+                let drain_n = mitigated.len().saturating_sub(rem);
+                mitigated.drain(0..drain_n);
+            }
+            mitigated.extend(active);
+            mitigated.sort_by_key(|z| z.created_bar_idx);
+            ledger.fvgs = mitigated;
+        }
+    }
+}
+
+/// Computes the unified causal institutional Smart Money Concepts snapshot over a bar slice.
+///
+/// Strictly uses bar-local `atr_vals[i]` (eliminating volatility-drift lookahead), ATR-prominence
+/// swings (`>= 0.75 * atr[i]`), explicit `HH/HL/LH/LL` `BOS`/`CHoCH`, `EQH`/`EQL` liquidity pools
+/// (`<= 0.20 * atr[i]`) and confirmed stop-hunt sweeps (`>= 0.10 * atr[i]` pierce, close back inside,
+/// `rvol >= 1.4`), plus a multi-slot `ActiveZoneLedger` tracking `Fresh` / `Tested(k)` / `Mitigated`.
+pub fn compute_institutional_market_structure_bars(bars: &[Bar]) -> MarketStructureSnapshot {
+    const PIVOT_LEN: usize = 3;
+    const MAX_SWINGS_KEPT: usize = 64;
+    const MAX_POOLS_KEPT: usize = 32;
+    const MAX_ZONES_KEPT: usize = 32;
+
+    let n = bars.len();
+    if n == 0 {
+        return MarketStructureSnapshot::default();
+    }
+
+    let atr_vals = atr(bars, 14);
+    let rvol_vals = relative_volume_bars(bars, 20);
+
+    let mut bias = StructureBias::Neutral;
+    let mut last_swing_high: Option<SwingPoint> = None;
+    let mut last_swing_low: Option<SwingPoint> = None;
+    let mut unbroken_high: Option<SwingPoint> = None;
+    let mut unbroken_low: Option<SwingPoint> = None;
+    let mut swings: Vec<SwingPoint> = Vec::new();
+    let mut recent_highs: Vec<SwingPoint> = Vec::new();
+    let mut recent_lows: Vec<SwingPoint> = Vec::new();
+    let mut bos_events: Vec<BosEvent> = Vec::new();
+    let mut choch_events: Vec<ChochEvent> = Vec::new();
+    let mut liquidity_pools: Vec<LiquidityPool> = Vec::new();
+    let mut sweeps: Vec<LiquiditySweepEvent> = Vec::new();
+    let mut ledger = ActiveZoneLedger::default();
+
+    for (idx, bar) in bars.iter().enumerate() {
+        let local_atr = atr_vals
+            .get(idx)
+            .and_then(|v| *v)
+            .filter(|a| a.is_finite() && *a > 1e-12);
+        let local_rvol = rvol_vals
+            .get(idx)
+            .and_then(|v| *v)
+            .filter(|r| r.is_finite() && *r >= 0.0);
+
+        // 1. Update touch / fill_pct / mitigation state on existing zones before registering bar `idx` zones.
+        for ob in &mut ledger.order_blocks {
+            if ob.status == ZoneStatus::Mitigated {
+                continue;
+            }
+            let span = (ob.high - ob.low).max(1e-12);
+            match ob.direction {
+                StructureBias::Bullish => {
+                    if bar.low <= ob.high {
+                        let depth = ((ob.high - bar.low) / span).clamp(0.0, 1.0);
+                        ob.fill_pct = ob.fill_pct.max(depth);
+                        if bar.close < ob.low {
+                            ob.status = ZoneStatus::Mitigated;
+                            ob.fill_pct = 1.0;
+                        } else {
+                            ob.status = match ob.status {
+                                ZoneStatus::Fresh => ZoneStatus::Tested(1),
+                                ZoneStatus::Tested(k) => ZoneStatus::Tested(k.saturating_add(1)),
+                                ZoneStatus::Mitigated => ZoneStatus::Mitigated,
+                            };
+                        }
+                    }
+                }
+                StructureBias::Bearish => {
+                    if bar.high >= ob.low {
+                        let depth = ((bar.high - ob.low) / span).clamp(0.0, 1.0);
+                        ob.fill_pct = ob.fill_pct.max(depth);
+                        if bar.close > ob.high {
+                            ob.status = ZoneStatus::Mitigated;
+                            ob.fill_pct = 1.0;
+                        } else {
+                            ob.status = match ob.status {
+                                ZoneStatus::Fresh => ZoneStatus::Tested(1),
+                                ZoneStatus::Tested(k) => ZoneStatus::Tested(k.saturating_add(1)),
+                                ZoneStatus::Mitigated => ZoneStatus::Mitigated,
+                            };
+                        }
+                    }
+                }
+                StructureBias::Neutral => {}
+            }
+        }
+
+        for fvg in &mut ledger.fvgs {
+            if fvg.status == ZoneStatus::Mitigated {
+                continue;
+            }
+            let span = (fvg.high - fvg.low).max(1e-12);
+            match fvg.direction {
+                StructureBias::Bullish => {
+                    if bar.low < fvg.high {
+                        let depth = ((fvg.high - bar.low) / span).clamp(0.0, 1.0);
+                        fvg.fill_pct = fvg.fill_pct.max(depth);
+                        if bar.low <= fvg.low {
+                            fvg.status = ZoneStatus::Mitigated;
+                            fvg.fill_pct = 1.0;
+                        } else {
+                            fvg.status = match fvg.status {
+                                ZoneStatus::Fresh => ZoneStatus::Tested(1),
+                                ZoneStatus::Tested(k) => ZoneStatus::Tested(k.saturating_add(1)),
+                                ZoneStatus::Mitigated => ZoneStatus::Mitigated,
+                            };
+                        }
+                    }
+                }
+                StructureBias::Bearish => {
+                    if bar.high > fvg.low {
+                        let depth = ((bar.high - fvg.low) / span).clamp(0.0, 1.0);
+                        fvg.fill_pct = fvg.fill_pct.max(depth);
+                        if bar.high >= fvg.high {
+                            fvg.status = ZoneStatus::Mitigated;
+                            fvg.fill_pct = 1.0;
+                        } else {
+                            fvg.status = match fvg.status {
+                                ZoneStatus::Fresh => ZoneStatus::Tested(1),
+                                ZoneStatus::Tested(k) => ZoneStatus::Tested(k.saturating_add(1)),
+                                ZoneStatus::Mitigated => ZoneStatus::Mitigated,
+                            };
+                        }
+                    }
+                }
+                StructureBias::Neutral => {}
+            }
+        }
+
+        // 2. Causal ATR-prominence swing pivot confirmation at `center = idx - PIVOT_LEN`.
+        if idx >= PIVOT_LEN.saturating_mul(2) {
+            let center = idx - PIVOT_LEN;
+            let left_start = center - PIVOT_LEN;
+            let center_atr = atr_vals
+                .get(center)
+                .and_then(|v| *v)
+                .filter(|a| a.is_finite() && *a > 1e-12)
+                .or(local_atr);
+
+            if let (Some(c_bar), Some(a), Some(left_win), Some(right_win)) = (
+                bars.get(center),
+                center_atr,
+                bars.get(left_start..center),
+                bars.get((center + 1)..=idx),
+            ) {
+                let is_hi = left_win.iter().all(|b| b.high <= c_bar.high)
+                    && right_win.iter().all(|b| b.high < c_bar.high);
+                if is_hi {
+                    let left_low_ctx = center.saturating_sub(PIVOT_LEN.saturating_mul(2));
+                    let left_min = bars
+                        .get(left_low_ctx..center)
+                        .and_then(|w| w.iter().map(|b| b.low).reduce(f64::min))
+                        .unwrap_or(c_bar.low);
+                    let right_min = right_win
+                        .iter()
+                        .map(|b| b.low)
+                        .reduce(f64::min)
+                        .unwrap_or(c_bar.low);
+                    let prominence = (c_bar.high - left_min).min(c_bar.high - right_min);
+                    if prominence >= 0.75 * a {
+                        let label = match last_swing_high {
+                            Some(prev) => {
+                                if (c_bar.high - prev.price).abs() <= 0.20 * a {
+                                    SwingLabel::EqualHigh
+                                } else if c_bar.high > prev.price {
+                                    SwingLabel::HigherHigh
+                                } else {
+                                    SwingLabel::LowerHigh
+                                }
+                            }
+                            None => SwingLabel::HigherHigh,
+                        };
+                        let sp = SwingPoint {
+                            bar_idx: center,
+                            time_ms: c_bar.time_ms,
+                            price: c_bar.high,
+                            kind: SwingKind::High,
+                            label,
+                            prominence_atr: prominence / a,
+                        };
+
+                        // Cluster into EQH liquidity pool if within <= 0.20 * atr[center].
+                        let mut clustered = false;
+                        for pool in &mut liquidity_pools {
+                            if !pool.swept
+                                && pool.kind == LiquidityPoolKind::EqualHighs
+                                && (c_bar.high - pool.level).abs() <= 0.20 * a
+                            {
+                                let prev_t = f64::from(pool.touches);
+                                pool.level = (pool.level * prev_t + c_bar.high) / (prev_t + 1.0);
+                                pool.touches = pool.touches.saturating_add(1);
+                                pool.last_bar_idx = center;
+                                clustered = true;
+                                break;
+                            }
+                        }
+                        if !clustered
+                            && let Some(matched_prev) = recent_highs.iter().rev().find(|prev| {
+                                center.saturating_sub(prev.bar_idx) <= 100
+                                    && (c_bar.high - prev.price).abs() <= 0.20 * a
+                            })
+                        {
+                            liquidity_pools.push(LiquidityPool {
+                                kind: LiquidityPoolKind::EqualHighs,
+                                level: 0.5 * (matched_prev.price + c_bar.high),
+                                touches: 2,
+                                first_bar_idx: matched_prev.bar_idx,
+                                last_bar_idx: center,
+                                swept: false,
+                            });
+                        }
+
+                        last_swing_high = Some(sp);
+                        unbroken_high = Some(sp);
+                        swings.push(sp);
+                        recent_highs.push(sp);
+                        if recent_highs.len() > 24 {
+                            recent_highs.remove(0);
+                        }
+                    }
+                }
+
+                let is_lo = left_win.iter().all(|b| b.low >= c_bar.low)
+                    && right_win.iter().all(|b| b.low > c_bar.low);
+                if is_lo {
+                    let left_hi_ctx = center.saturating_sub(PIVOT_LEN.saturating_mul(2));
+                    let left_max = bars
+                        .get(left_hi_ctx..center)
+                        .and_then(|w| w.iter().map(|b| b.high).reduce(f64::max))
+                        .unwrap_or(c_bar.high);
+                    let right_max = right_win
+                        .iter()
+                        .map(|b| b.high)
+                        .reduce(f64::max)
+                        .unwrap_or(c_bar.high);
+                    let prominence = (left_max - c_bar.low).min(right_max - c_bar.low);
+                    if prominence >= 0.75 * a {
+                        let label = match last_swing_low {
+                            Some(prev) => {
+                                if (c_bar.low - prev.price).abs() <= 0.20 * a {
+                                    SwingLabel::EqualLow
+                                } else if c_bar.low > prev.price {
+                                    SwingLabel::HigherLow
+                                } else {
+                                    SwingLabel::LowerLow
+                                }
+                            }
+                            None => SwingLabel::HigherLow,
+                        };
+                        let sp = SwingPoint {
+                            bar_idx: center,
+                            time_ms: c_bar.time_ms,
+                            price: c_bar.low,
+                            kind: SwingKind::Low,
+                            label,
+                            prominence_atr: prominence / a,
+                        };
+
+                        // Cluster into EQL liquidity pool if within <= 0.20 * atr[center].
+                        let mut clustered = false;
+                        for pool in &mut liquidity_pools {
+                            if !pool.swept
+                                && pool.kind == LiquidityPoolKind::EqualLows
+                                && (c_bar.low - pool.level).abs() <= 0.20 * a
+                            {
+                                let prev_t = f64::from(pool.touches);
+                                pool.level = (pool.level * prev_t + c_bar.low) / (prev_t + 1.0);
+                                pool.touches = pool.touches.saturating_add(1);
+                                pool.last_bar_idx = center;
+                                clustered = true;
+                                break;
+                            }
+                        }
+                        if !clustered
+                            && let Some(matched_prev) = recent_lows.iter().rev().find(|prev| {
+                                center.saturating_sub(prev.bar_idx) <= 100
+                                    && (c_bar.low - prev.price).abs() <= 0.20 * a
+                            })
+                        {
+                            liquidity_pools.push(LiquidityPool {
+                                kind: LiquidityPoolKind::EqualLows,
+                                level: 0.5 * (matched_prev.price + c_bar.low),
+                                touches: 2,
+                                first_bar_idx: matched_prev.bar_idx,
+                                last_bar_idx: center,
+                                swept: false,
+                            });
+                        }
+
+                        last_swing_low = Some(sp);
+                        unbroken_low = Some(sp);
+                        swings.push(sp);
+                        recent_lows.push(sp);
+                        if recent_lows.len() > 24 {
+                            recent_lows.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. EQH / EQL Liquidity Sweep (Stop-Hunt) Detector on bar `idx`.
+        if let Some(a) = local_atr {
+            for pool in &mut liquidity_pools {
+                if pool.swept || idx <= pool.last_bar_idx {
+                    continue;
+                }
+                match pool.kind {
+                    LiquidityPoolKind::EqualHighs => {
+                        let pierce = bar.high - pool.level;
+                        if pierce >= 0.10 * a {
+                            if bar.close < pool.level {
+                                if let Some(rv) = local_rvol.filter(|r| *r >= 1.4) {
+                                    pool.swept = true;
+                                    sweeps.push(LiquiditySweepEvent {
+                                        bar_idx: idx,
+                                        time_ms: bar.time_ms,
+                                        kind: LiquidityPoolKind::EqualHighs,
+                                        reversal_bias: StructureBias::Bearish,
+                                        pool_level: pool.level,
+                                        wick_extreme: bar.high,
+                                        close_price: bar.close,
+                                        pierce_atr: pierce / a,
+                                        rvol: rv,
+                                    });
+                                }
+                            } else if bar.close > pool.level + 0.10 * a {
+                                // Clean breakout acceptance above EQH consumes the pool without stop-hunt reversal.
+                                pool.swept = true;
+                            }
+                        }
+                    }
+                    LiquidityPoolKind::EqualLows => {
+                        let pierce = pool.level - bar.low;
+                        if pierce >= 0.10 * a {
+                            if bar.close > pool.level {
+                                if let Some(rv) = local_rvol.filter(|r| *r >= 1.4) {
+                                    pool.swept = true;
+                                    sweeps.push(LiquiditySweepEvent {
+                                        bar_idx: idx,
+                                        time_ms: bar.time_ms,
+                                        kind: LiquidityPoolKind::EqualLows,
+                                        reversal_bias: StructureBias::Bullish,
+                                        pool_level: pool.level,
+                                        wick_extreme: bar.low,
+                                        close_price: bar.close,
+                                        pierce_atr: pierce / a,
+                                        rvol: rv,
+                                    });
+                                }
+                            } else if bar.close < pool.level - 0.10 * a {
+                                // Clean breakdown acceptance below EQL consumes the pool without stop-hunt reversal.
+                                pool.swept = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Causal BOS / CHoCH evaluation on confirmed body close past unbroken swing.
+        let mut bull_bos_or_choch = false;
+        let mut bear_bos_or_choch = false;
+
+        if let Some(sh) = unbroken_high
+            && bar.close > sh.price
+        {
+            bull_bos_or_choch = true;
+            if bias == StructureBias::Bearish {
+                choch_events.push(ChochEvent {
+                    bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    new_bias: StructureBias::Bullish,
+                    broken_level: sh.price,
+                    close_price: bar.close,
+                    rvol: local_rvol,
+                });
+            } else {
+                bos_events.push(BosEvent {
+                    bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    direction: StructureBias::Bullish,
+                    broken_level: sh.price,
+                    close_price: bar.close,
+                    rvol: local_rvol,
+                });
+            }
+            bias = StructureBias::Bullish;
+            unbroken_high = None;
+        }
+
+        if let Some(sl) = unbroken_low
+            && bar.close < sl.price
+        {
+            bear_bos_or_choch = true;
+            if bias == StructureBias::Bullish {
+                choch_events.push(ChochEvent {
+                    bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    new_bias: StructureBias::Bearish,
+                    broken_level: sl.price,
+                    close_price: bar.close,
+                    rvol: local_rvol,
+                });
+            } else {
+                bos_events.push(BosEvent {
+                    bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    direction: StructureBias::Bearish,
+                    broken_level: sl.price,
+                    close_price: bar.close,
+                    rvol: local_rvol,
+                });
+            }
+            bias = StructureBias::Bearish;
+            unbroken_low = None;
+        }
+
+        // 5. Fair Value Gap detection (`width >= 0.25 * atr[idx]`) + Order Block registration.
+        let mut bull_fvg_formed = false;
+        let mut bear_fvg_formed = false;
+        if idx >= 2
+            && let (Some(prev2), Some(a)) = (bars.get(idx - 2), local_atr)
+        {
+            let bull_gap = bar.low - prev2.high;
+            if bull_gap >= 0.25 * a {
+                bull_fvg_formed = true;
+                ledger.fvgs.push(FvgZone {
+                    created_bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    direction: StructureBias::Bullish,
+                    low: prev2.high,
+                    high: bar.low,
+                    mid: 0.5 * (prev2.high + bar.low),
+                    width_atr: bull_gap / a,
+                    status: ZoneStatus::Fresh,
+                    fill_pct: 0.0,
+                });
+            }
+            let bear_gap = prev2.low - bar.high;
+            if bear_gap >= 0.25 * a {
+                bear_fvg_formed = true;
+                ledger.fvgs.push(FvgZone {
+                    created_bar_idx: idx,
+                    time_ms: bar.time_ms,
+                    direction: StructureBias::Bearish,
+                    low: bar.high,
+                    high: prev2.low,
+                    mid: 0.5 * (bar.high + prev2.low),
+                    width_atr: bear_gap / a,
+                    status: ZoneStatus::Fresh,
+                    fill_pct: 0.0,
+                });
+            }
+        }
+
+        // 6. Order Block detection (`impulse >= 1.25 * atr` + BOS/FVG + `rvol >= 1.3`):
+        // Check both current bar `idx` (BOS or FVG) and the displacement candle `idx - 1`
+        // that completed a 3-candle FVG on bar `idx`.
+        if let Some(a) = local_atr {
+            if bull_bos_or_choch || bull_fvg_formed {
+                try_register_order_block(
+                    bars,
+                    ObRegisterCtx {
+                        impulse_idx: idx,
+                        direction: StructureBias::Bullish,
+                        atr_local: a,
+                        rvol_local: local_rvol,
+                        has_bos: bull_bos_or_choch,
+                        has_fvg: bull_fvg_formed,
+                    },
+                    &mut ledger,
+                );
+            }
+            if bear_bos_or_choch || bear_fvg_formed {
+                try_register_order_block(
+                    bars,
+                    ObRegisterCtx {
+                        impulse_idx: idx,
+                        direction: StructureBias::Bearish,
+                        atr_local: a,
+                        rvol_local: local_rvol,
+                        has_bos: bear_bos_or_choch,
+                        has_fvg: bear_fvg_formed,
+                    },
+                    &mut ledger,
+                );
+            }
+        }
+        if idx >= 2 && (bull_fvg_formed || bear_fvg_formed) {
+            let mid_idx = idx - 1;
+            let mid_atr = atr_vals
+                .get(mid_idx)
+                .and_then(|v| *v)
+                .filter(|a| a.is_finite() && *a > 1e-12)
+                .or(local_atr);
+            let mid_rvol = rvol_vals
+                .get(mid_idx)
+                .and_then(|v| *v)
+                .filter(|r| r.is_finite() && *r >= 0.0);
+            if let Some(a_mid) = mid_atr {
+                if bull_fvg_formed {
+                    try_register_order_block(
+                        bars,
+                        ObRegisterCtx {
+                            impulse_idx: mid_idx,
+                            direction: StructureBias::Bullish,
+                            atr_local: a_mid,
+                            rvol_local: mid_rvol,
+                            has_bos: bull_bos_or_choch,
+                            has_fvg: true,
+                        },
+                        &mut ledger,
+                    );
+                }
+                if bear_fvg_formed {
+                    try_register_order_block(
+                        bars,
+                        ObRegisterCtx {
+                            impulse_idx: mid_idx,
+                            direction: StructureBias::Bearish,
+                            atr_local: a_mid,
+                            rvol_local: mid_rvol,
+                            has_bos: bear_bos_or_choch,
+                            has_fvg: true,
+                        },
+                        &mut ledger,
+                    );
+                }
+            }
+        }
+
+        prune_zone_ledger(&mut ledger, MAX_ZONES_KEPT);
+        if liquidity_pools.len() > MAX_POOLS_KEPT {
+            let excess = liquidity_pools.len().saturating_sub(MAX_POOLS_KEPT);
+            liquidity_pools.drain(0..excess);
+        }
+    }
+
+    if swings.len() > MAX_SWINGS_KEPT {
+        let excess = swings.len().saturating_sub(MAX_SWINGS_KEPT);
+        swings.drain(0..excess);
+    }
+
+    // Fallback structural bias from HH/HL vs LH/LL sequence if no BOS occurred yet.
+    if bias == StructureBias::Neutral {
+        match (last_swing_high.map(|s| s.label), last_swing_low.map(|s| s.label)) {
+            (Some(SwingLabel::HigherHigh), Some(SwingLabel::HigherLow)) => {
+                bias = StructureBias::Bullish;
+            }
+            (Some(SwingLabel::LowerHigh), Some(SwingLabel::LowerLow)) => {
+                bias = StructureBias::Bearish;
+            }
+            _ => {}
+        }
+    }
+
+    let premium_discount_pos = match (last_swing_high, last_swing_low, bars.last()) {
+        (Some(sh), Some(sl), Some(last_bar)) if sh.price > sl.price + 1e-12 => {
+            Some(((last_bar.close - sl.price) / (sh.price - sl.price)).clamp(0.0, 1.0))
+        }
+        _ => None,
+    };
+
+    let latest_atr = atr_vals
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .find(|v| v.is_finite() && *v > 0.0);
+
+    MarketStructureSnapshot {
+        bars_analyzed: n,
+        bias,
+        last_swing_high,
+        last_swing_low,
+        swings,
+        bos_events,
+        choch_events,
+        liquidity_pools,
+        sweeps,
+        ledger,
+        premium_discount_pos,
+        latest_atr,
+    }
+}
+
+/// Computes the unified causal institutional Smart Money Concepts snapshot over a [`BarSeries`].
+pub fn compute_institutional_market_structure(series: &BarSeries) -> MarketStructureSnapshot {
+    let bars: Vec<Bar> = series.iter().collect();
+    compute_institutional_market_structure_bars(&bars)
+}
+
 fn plot(name: &str, color_hex: u32, overlay: bool, values: ValueSeries) -> IndicatorPlot {
     IndicatorPlot {
         name: name.to_owned(),
@@ -2413,5 +3769,259 @@ mod tests {
             let l2 = vb.get(4).unwrap().values.get(i).and_then(|x| *x).unwrap();
             assert!(u2 >= u1 - 1e-9 && u1 >= v - 1e-9 && v >= l1 - 1e-9 && l1 >= l2 - 1e-9);
         }
+    }
+
+    #[test]
+    fn regime_metrics_kaufman_chop_gk_vr_rvol_and_daily_vwap_are_exact() {
+        // 1. Monotonic trend: Kaufman ER == 1.0, Choppiness low (< 38.2), VR(4) > 1.0
+        let mut trend_s =
+            BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::H1);
+        let mut px = 100.0_f64;
+        for i in 0..80_i64 {
+            // Accelerating positive returns with positive serial correlation
+            let step = 0.8 + 0.4 * ((i as f64) * 0.15).sin();
+            let o = px;
+            let c = px + step;
+            let h = c + 0.15;
+            let l = o - 0.15;
+            let vol = if i == 60 { 250.0 } else { 100.0 };
+            trend_s
+                .push(Bar::new(i * 3_600_000, o, h, l, c, vol).unwrap())
+                .unwrap();
+            px = c;
+        }
+
+        let er_trend = kaufman_er(&trend_s, 20);
+        let last_er = er_trend.last().and_then(|v| *v).unwrap();
+        assert!(
+            (last_er - 1.0).abs() < 1e-9,
+            "monotonic trend ER must be 1.0, got {last_er}"
+        );
+
+        let chop_trend = choppiness_index(&trend_s, 14);
+        let last_chop = chop_trend.last().and_then(|v| *v).unwrap();
+        assert!(
+            last_chop < 38.2,
+            "strong trend CHOP must be < 38.2, got {last_chop}"
+        );
+
+        let vr_trend = lo_mackinlay_variance_ratio(&trend_s, 4, 60).unwrap();
+        assert!(
+            vr_trend > 1.2,
+            "serially correlated trend VR(4) must be > 1.2, got {vr_trend}"
+        );
+
+        let rvol = relative_volume(&trend_s, 20);
+        let spike_rvol = rvol.get(60).and_then(|v| *v).unwrap();
+        assert!(
+            (spike_rvol - 2.5).abs() < 1e-9,
+            "expected RVOL == 2.5 on 2.5x volume bar, got {spike_rvol}"
+        );
+
+        // 2. Perfect alternating chop: Kaufman ER == 0.0, Choppiness high (> 61.8), VR(4) < 0.5
+        let mut chop_s =
+            BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::H1);
+        for i in 0..80_i64 {
+            let (o, c) = if i % 2 == 0 {
+                (100.0, 102.0)
+            } else {
+                (102.0, 100.0)
+            };
+            chop_s
+                .push(Bar::new(i * 3_600_000, o, 102.5, 99.5, c, 100.0).unwrap())
+                .unwrap();
+        }
+        let er_chop = kaufman_er(&chop_s, 20);
+        let last_er_chop = er_chop.last().and_then(|v| *v).unwrap();
+        assert!(
+            last_er_chop < 1e-9,
+            "perfect alternating sawtooth ER(20) must be 0.0, got {last_er_chop}"
+        );
+        let chop_sideways = choppiness_index(&chop_s, 14);
+        let last_chop_sw = chop_sideways.last().and_then(|v| *v).unwrap();
+        assert!(
+            last_chop_sw > 61.8,
+            "sawtooth chop CHOP must be > 61.8, got {last_chop_sw}"
+        );
+        let vr_chop = lo_mackinlay_variance_ratio(&chop_s, 4, 60).unwrap();
+        assert!(
+            vr_chop < 0.5,
+            "mean-reverting sawtooth VR(4) must be < 0.5, got {vr_chop}"
+        );
+
+        // 3. Garman-Klass Vol + rolling_percentile_rank
+        let mut vol_s =
+            BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::H1);
+        for i in 0..80_i64 {
+            let amp = if i < 60 { 0.4 } else { 4.0 };
+            let o = 100.0;
+            let c = 100.0 + if i % 2 == 0 { amp * 0.4 } else { -amp * 0.4 };
+            vol_s
+                .push(Bar::new(i * 3_600_000, o, 100.0 + amp, 100.0 - amp, c, 100.0).unwrap())
+                .unwrap();
+        }
+        let gk = garman_klass_vol(&vol_s, 10);
+        let quiet_gk = gk.get(30).and_then(|v| *v).unwrap();
+        let loud_gk = gk.last().and_then(|v| *v).unwrap();
+        assert!(loud_gk > quiet_gk * 5.0);
+        let pct_rank = rolling_percentile_rank(&gk, 60).unwrap();
+        assert!(
+            (80.0..=100.0).contains(&pct_rank),
+            "high-vol regime should rank in upper percentile, got {pct_rank}"
+        );
+
+        // 4. Daily-resetting Session VWAP strictly resets at UTC midnight (86_400_000 ms)
+        let mut vwap_s =
+            BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::H1);
+        // Day 0: 3 bars around 100
+        for i in 0..3_i64 {
+            vwap_s
+                .push(Bar::new(i * 3_600_000, 100.0, 101.0, 99.0, 100.0, 1000.0).unwrap())
+                .unwrap();
+        }
+        // Day 1 bar 0: exact UTC midnight, price jumps to 200 -> VWAP MUST reset to 200.0!
+        vwap_s
+            .push(Bar::new(86_400_000, 200.0, 203.0, 197.0, 200.0, 10.0).unwrap())
+            .unwrap();
+        let dv = vwap_daily_session(&vwap_s);
+        assert!((dv.get(2).and_then(|v| *v).unwrap() - 100.0).abs() < 1e-9);
+        assert!(
+            (dv.get(3).and_then(|v| *v).unwrap() - 200.0).abs() < 1e-9,
+            "daily VWAP failed to reset at UTC midnight, got {:?}",
+            dv.get(3)
+        );
+    }
+
+    #[test]
+    fn institutional_smc_detects_swings_bos_choch_eqh_sweep_and_zone_lifecycle() {
+        let mut s = BarSeries::new(InstrumentId::new("BINANCE:BTCUSDT").unwrap(), Timeframe::H1);
+        // Build a deterministic sequence with:
+        // - Warmup bars (0..22): steady oscillation around 100 (ATR ~ 2.0, avg vol = 100)
+        // - Swing High #1 at bar 28 (~110.0), pullback to Swing Low #1 at bar 34 (~102.0)
+        // - Swing High #2 at bar 40 (~110.1 -> clusters into EQH pool with #1 within 0.20*ATR!)
+        // - Pullback to 105 (bar 44..45), then Sweep Bar at bar 46: wick pierces >= 110.05 + 0.10*ATR -> 111.5,
+        //   closes back inside at 109.2 with rvol >= 1.4 (vol=220)!
+        // - Bearish displacement + FVG + Bearish OB -> subsequent test & mitigation!
+        let mut rows: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        for i in 0..22 {
+            let base = 100.0 + if i % 2 == 0 { 0.4 } else { -0.4 };
+            rows.push((base - 0.5, base + 1.0, base - 1.0, base + 0.5, 100.0));
+        }
+        // Rally up to Swing High #1 at idx 28 (high = 110.0)
+        rows.push((100.5, 102.5, 100.2, 102.2, 105.0)); // 22
+        rows.push((102.2, 104.5, 102.0, 104.0, 105.0)); // 23
+        rows.push((104.0, 106.2, 103.8, 105.8, 105.0)); // 24
+        rows.push((105.8, 107.8, 105.5, 107.5, 105.0)); // 25
+        rows.push((107.5, 108.9, 107.2, 108.5, 105.0)); // 26
+        rows.push((108.5, 109.5, 108.0, 109.2, 105.0)); // 27
+        rows.push((109.2, 110.0, 108.6, 109.0, 110.0)); // 28: Swing High #1 = 110.0
+        // Pullback to Swing Low #1 at idx 34 (low = 102.0)
+        rows.push((109.0, 109.1, 107.2, 107.5, 100.0)); // 29
+        rows.push((107.5, 107.8, 105.5, 106.0, 100.0)); // 30
+        rows.push((106.0, 106.2, 104.2, 104.5, 100.0)); // 31
+        rows.push((104.5, 104.8, 103.0, 103.3, 100.0)); // 32
+        rows.push((103.3, 103.6, 102.3, 102.6, 100.0)); // 33
+        rows.push((102.6, 103.4, 102.0, 103.1, 105.0)); // 34: Swing Low #1 = 102.0
+        // Rally up to Swing High #2 at idx 40 (high = 110.1 -> EQH with 110.0!)
+        rows.push((103.1, 104.8, 103.0, 104.5, 100.0)); // 35
+        rows.push((104.5, 106.3, 104.3, 106.0, 100.0)); // 36
+        rows.push((106.0, 107.8, 105.8, 107.5, 100.0)); // 37
+        rows.push((107.5, 109.0, 107.3, 108.8, 100.0)); // 38
+        rows.push((108.8, 109.7, 108.4, 109.4, 100.0)); // 39
+        rows.push((109.4, 110.1, 108.8, 109.1, 105.0)); // 40: Swing High #2 = 110.1
+        // 3 right confirmation bars for Swing High #2 (bars 41..43, drop >= 0.75*ATR)
+        rows.push((109.1, 109.2, 107.4, 107.6, 100.0)); // 41
+        rows.push((107.6, 107.9, 106.2, 106.5, 100.0)); // 42
+        rows.push((106.5, 107.0, 105.6, 106.8, 100.0)); // 43: Swing High #2 + EQH pool confirmed here!
+        // Bounce back toward EQH (110.05) -> bar 45 bullish origin candle -> bar 46 EQH Stop-Hunt Sweep!
+        rows.push((106.8, 108.8, 106.7, 108.5, 100.0)); // 44
+        rows.push((108.5, 109.8, 108.3, 109.5, 105.0)); // 45: Bullish origin candle (for Bearish OB)
+        rows.push((109.5, 111.8, 108.8, 109.0, 230.0)); // 46: EQH Sweep! wick 111.8 > 110.05+0.1*ATR, close 109.0 < 110.05, rvol > 2.0
+        // Bearish impulse displacement creating a Bearish FVG + Bearish OB (bar 47 impulse, bar 48 completes FVG)
+        rows.push((109.0, 109.2, 104.0, 104.3, 210.0)); // 47: Big bearish impulse (>= 1.25 ATR, rvol >= 1.3)
+        rows.push((104.3, 105.2, 102.2, 102.5, 130.0)); // 48: Completes Bearish FVG [105.2 .. 108.8] (prev2=46 low=108.8 > cur high=105.2!)
+        // Bearish BOS / CHoCH breaking below Swing Low #1 (102.0)
+        rows.push((102.5, 102.8, 100.2, 100.5, 180.0)); // 49: Breaks 102.0
+        // Partial retest of Bearish FVG [105.2..108.8] -> Tested(1)
+        rows.push((100.5, 103.5, 100.4, 103.2, 100.0)); // 50
+        rows.push((103.2, 106.8, 103.0, 104.0, 100.0)); // 51: Retests FVG halfway (fill_pct > 0, Tested)
+
+        for (i, (o, h, l, c, v)) in rows.into_iter().enumerate() {
+            s.push(Bar::new((i as i64) * 3_600_000, o, h, l, c, v).unwrap())
+                .unwrap();
+        }
+
+        let snap = compute_institutional_market_structure(&s);
+        assert_eq!(snap.bars_analyzed, 52);
+        assert!(!snap.swings.is_empty(), "expected ATR-prominence swings");
+        assert!(
+            snap.liquidity_pools
+                .iter()
+                .any(|p| p.kind == LiquidityPoolKind::EqualHighs && p.touches >= 2),
+            "expected EQH pool from 110.0 / 110.1 swings, got {:?}",
+            snap.liquidity_pools
+        );
+        assert!(
+            snap.sweeps
+                .iter()
+                .any(|sw| sw.kind == LiquidityPoolKind::EqualHighs
+                    && sw.reversal_bias == StructureBias::Bearish
+                    && sw.rvol >= 1.4),
+            "expected confirmed bearish EQH sweep, got {:?}",
+            snap.sweeps
+        );
+        assert!(
+            !snap.bos_events.is_empty() || !snap.choch_events.is_empty(),
+            "expected BOS or CHoCH after breaking swing low 102.0"
+        );
+        assert!(
+            snap.ledger
+                .fvgs
+                .iter()
+                .any(|z| z.direction == StructureBias::Bearish
+                    && matches!(z.status, ZoneStatus::Tested(_))
+                    && z.fill_pct > 0.2),
+            "expected partially filled Tested bearish FVG, got {:?}",
+            snap.ledger.fvgs
+        );
+        assert!(
+            snap.ledger
+                .order_blocks
+                .iter()
+                .any(|ob| ob.direction == StructureBias::Bearish
+                    && ob.impulse_atr >= 1.25
+                    && ob.impulse_rvol >= 1.3),
+            "expected qualified Bearish OB in ledger, got {:?}",
+            snap.ledger.order_blocks
+        );
+
+        // Bar-local ATR invariance check (no lookahead vol-drift!):
+        // Appending 30 extreme-volatility bars at the tail MUST NOT alter earlier swing/sweep events.
+        let mut s_extended = s.clone();
+        let base_t = 52_i64 * 3_600_000;
+        for j in 0..30_i64 {
+            let big = 35.0;
+            let o = 104.0;
+            let c = if j % 2 == 0 { 104.0 + big } else { 104.0 - big * 0.5 };
+            s_extended
+                .push(
+                    Bar::new(
+                        base_t + j * 3_600_000,
+                        o,
+                        o.max(c) + big,
+                        (o.min(c) - big).max(1.0),
+                        c,
+                        100.0,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let snap_ext = compute_institutional_market_structure(&s_extended);
+        assert_eq!(
+            snap.sweeps.first(),
+            snap_ext.sweeps.first(),
+            "future volatility explosion must NEVER retroactively alter historical sweep detection!"
+        );
     }
 }

@@ -4345,16 +4345,25 @@ mod tests {
             Some("liquidity-sweep-router")
         );
         assert_eq!(new_run.get("children").and_then(Value::as_array).unwrap().len(), 4);
-        let new_q_name = new_run
+        let first_q = new_run
             .get("questions")
             .and_then(Value::as_array)
             .unwrap()
             .first()
-            .unwrap()
+            .unwrap();
+        let new_q_name = first_q
             .get("name")
             .and_then(Value::as_str)
             .unwrap()
             .to_owned();
+        let new_q_is_veto = first_q
+            .get("risk_verdict")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("VETO"));
+        assert!(
+            first_q.get("quant_meta").is_some_and(|v| !v.is_null()),
+            "workflow question must attach calibrated quant_meta"
+        );
         assert_eq!(
             started.get("counts").and_then(|c| c.get("total")).and_then(Value::as_u64),
             Some(4)
@@ -4398,7 +4407,8 @@ mod tests {
             Some(1)
         );
 
-        // 6. POST /api/workflows/answer executes paper fill and completes the run
+        // 6. POST /api/workflows/answer honors Risk Gate VETO on synthetic bars or executes/places
+        //    the sized order when passed, and resolves the workflow run cleanly.
         let answer_body = json!({
             "runId": new_run_id,
             "name": new_q_name,
@@ -4409,12 +4419,21 @@ mod tests {
         let (st, ans_resp) = http_request(addr, "POST", "/api/workflows/answer", Some(&answer_body)).await;
         assert_eq!(st, 200);
         assert_eq!(ans_resp.get("ok").and_then(Value::as_bool), Some(true));
-        assert!(
-            ans_resp
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.contains("Executed "))
-        );
+        let ans_result = ans_resp
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if new_q_is_veto {
+            assert!(
+                ans_result.contains("Blocked by Risk Gate VETO"),
+                "synthetic [e8] VETO must block order execution honestly, got: {ans_result}"
+            );
+        } else {
+            assert!(
+                ans_result.contains("Executed ") || ans_result.contains("Placed "),
+                "non-VETO workflow approval must execute or place resting limit order, got: {ans_result}"
+            );
+        }
         assert_eq!(
             ans_resp
                 .get("counts")

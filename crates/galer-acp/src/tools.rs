@@ -473,18 +473,63 @@ fn core_tool_definitions_json() -> Value {
         },
         {
             "name": "place_order",
-            "description": "Place a Market, Limit, or Stop paper order with optional Stop Loss and Take Profit brackets (respects Plan/Supervised/Full permission mode).",
+            "description": "Place a Market, Limit, Stop, Stop-Limit, or Trailing-Stop paper order with optional postOnly, reduceOnly, timeInForce, trailingOffsetBps, Stop Loss, and Take Profit brackets (respects Plan/Supervised/Full permission mode).",
             "inputSchema": {
                 "type": "object",
                 "required": ["side", "quantity"],
                 "properties": {
                     "side": { "type": "string", "enum": ["buy", "sell"] },
                     "quantity": { "type": "number" },
-                    "orderType": { "type": "string", "enum": ["market", "limit", "stop"] },
+                    "orderType": { "type": "string", "enum": ["market", "limit", "stop", "stop-limit", "trailing-stop"] },
                     "limitPrice": { "type": "number" },
+                    "stopPrice": { "type": "number" },
+                    "trailingOffsetBps": { "type": "number" },
+                    "postOnly": { "type": "boolean" },
+                    "reduceOnly": { "type": "boolean" },
+                    "timeInForce": { "type": "string", "enum": ["GTC", "IOC", "FOK"] },
                     "stopLoss": { "type": "number" },
                     "takeProfit": { "type": "number" }
                 }
+            }
+        },
+        {
+            "name": "modify_position_sl_tp",
+            "description": "Modify stopLoss and/or takeProfit on an open paper position (respects permission mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "stopLoss": { "type": "number" },
+                    "takeProfit": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "partial_close",
+            "description": "Partially close an open paper position by quantity or percent (respects permission mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "quantity": { "type": "number" },
+                    "percent": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "get_shadow_scorecard",
+            "description": "Return paired A/B live ShadowLedger scorecard metrics (Pullback Limit + Scaled Exit vs Market-Chase Fixed TP baseline).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "get_calibration_summary",
+            "description": "Return live empirical calibration diagnostics (Brier score, BSS, ECE, reliability bins, Platt scaling).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         },
         {
@@ -1122,14 +1167,15 @@ tagged `galer-tools` containing an array of tool calls:\n\
   {\"tool\": \"capture_chart_snapshot\", \"args\": {\"reason\": \"Visual verification\"}}\n\
 ]\n\
 ```\n\
-Available tools (38): analyze_market, draw_horizontal_line, draw_trendline, draw_fib_retracement, \
+Available tools (42): analyze_market, draw_horizontal_line, draw_trendline, draw_fib_retracement, \
 draw_zone, draw_position, draw_annotation, clear_drawings, list_drawings, set_chart, \
 add_indicator, remove_indicator, add_compare, run_pine_script, create_alert, plan_route, \
-place_order, close_position, capture_chart_snapshot, use_skill, update_plan, \
+place_order, close_position, modify_position_sl_tp, partial_close, capture_chart_snapshot, use_skill, update_plan, \
 compute_returns_risk, compute_beta_alpha, compute_correlation, compute_indicators_history, \
 compute_portfolio_risk, optimize_portfolio, compute_dcf_valuation, eval_calc, \
 compute_position_size, compute_regime_detection, compute_scenario_analysis, \
-get_news, get_fundamentals, get_economic_calendar, get_crypto_derivatives, web_fetch, web_search.\n\
+get_news, get_fundamentals, get_economic_calendar, get_crypto_derivatives, \
+get_shadow_scorecard, get_calibration_summary, web_fetch, web_search.\n\
 LIVE WEB & RESEARCH TOOLS: `web_fetch` and `web_search` (plus `get_news`, `get_fundamentals`, `get_economic_calendar`, `get_crypto_derivatives`) are available read-only in ALL permission modes via `galer-tools` AND MCP (`galer-cli mcp`). Use them to verify live filings, breaking news, macro events, or user-provided URLs and cite exact source URLs.\n\
 PLUG-AND-PLAY RULES:\n\
 1. On ANY trend, next-move, buy/sell, or chart analysis prompt: proactively emit `galer-tools` to mark Resistance/Sell, Support/Buy, Trendline, Order Block zone, a 2.5R directional `draw_position` setup matching YOUR AI decision, and `capture_chart_snapshot` (switch timeframe via `set_chart` if requested; clear clutter with `clear_drawings` if >= 6 existing drawings).\n\
@@ -1923,43 +1969,39 @@ pub fn plan_swarm_predictive_tools(
         });
     }
 
-    // 5. Forward Predictive Long/Short Trade Projection + Target Label (strictly honors VETO & HOLD!)
+    // 5. Forward Predictive Long/Short Trade Projection + Target Label (unified geometry, honors VETO & HOLD!)
     if !is_veto
         && let Some(side_str) = order_side
     {
         let is_long = side_str.eq_ignore_ascii_case("buy");
-        let entry = if entry_price.is_finite() && entry_price > 0.0 {
-            entry_price
-        } else {
-            close
-        };
-        let stop_dist = committee
-            .atr_stop_dist
-            .max(structure.atr_14 * 1.5)
-            .max(entry * 0.005)
-            .max(0.01);
+        let geom = committee.trade_plan.as_ref();
+        let entry = geom
+            .map(|g| g.entry_price)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| (entry_price.is_finite() && entry_price > 0.0).then_some(entry_price))
+            .unwrap_or(close);
         let sl = planned_sl
             .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| geom.map(|g| g.stop_price).filter(|v| v.is_finite() && *v > 0.0))
             .unwrap_or_else(|| {
                 if is_long {
-                    (entry - stop_dist).max(0.01)
+                    committee.scenario.bull_stop_price.max(1e-6)
                 } else {
-                    entry + stop_dist
+                    committee.scenario.bear_stop_price.max(entry + 1e-6)
                 }
             });
         let tp = planned_tp
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or_else(|| {
-                if is_long {
-                    entry + stop_dist * 2.5
-                } else {
-                    (entry - stop_dist * 2.5).max(0.01)
-                }
+            .or_else(|| geom.map(|g| g.tp2_price).filter(|v| v.is_finite() && *v > 0.0))
+            .unwrap_or(if is_long {
+                committee.scenario.bull.target_price
+            } else {
+                committee.scenario.bear.target_price
             });
         if entry > 0.0 {
             let risk = (entry - sl).abs();
             let reward = (tp - entry).abs();
-            let rr = if risk > 1e-9 { reward / risk } else { 2.5 };
+            let rr = if risk > 1e-9 { reward / risk } else { 0.0 };
             let pct_move = ((tp - entry) / entry) * 100.0;
             let future_end_ms = last_time_ms.saturating_add(step_ms.saturating_mul(12));
 
@@ -1976,8 +2018,9 @@ pub fn plan_swarm_predictive_tools(
                     "targetPrice": tp,
                     "stopPrice": sl,
                     "label": format!(
-                        "Swarm {} Setup ({rr:.1}R)",
-                        if is_long { "Long" } else { "Short" }
+                        "Swarm {} {} ({rr:.2}R)",
+                        if is_long { "Long" } else { "Short" },
+                        geom.map_or("Setup", |g| g.entry_kind.as_str()),
                     ),
                 }),
             });
@@ -1988,7 +2031,7 @@ pub fn plan_swarm_predictive_tools(
                     "timeMs": future_end_ms,
                     "price": tp,
                     "label": format!(
-                        "Swarm Target ${} ({pct_move:+.1}%)",
+                        "Swarm TP2 ${} ({pct_move:+.1}%)",
                         format_order_px(tp)
                     ),
                     "colorHex": if is_long { 0x0022_AB94_u64 } else { 0x00F9_5F6B_u64 },
@@ -2160,7 +2203,8 @@ pub fn is_offline_feed_source(source: &str) -> bool {
 }
 
 /// Structured order intent parsed from natural or AI-Pick action prompts
-/// (e.g. `"execute buy 1.281 BTCUSDT sl 88500.00 tp 96250.00"` or `"sell 0.5 ETHUSDT stop_loss=3200 take_profit=2800"`).
+/// (e.g. `"execute limit buy 1.281 BTCUSDT @ 91200 sl 88500.00 tp 96250.00 post_only"` or
+/// `"stop-limit sell 0.5 ETHUSDT stop 3150 limit 3145 sl 3250 tp 2950"`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedOrderIntent {
     pub side: String,
@@ -2168,6 +2212,18 @@ pub struct ParsedOrderIntent {
     pub symbol: Option<String>,
     pub stop_loss: Option<f64>,
     pub take_profit: Option<f64>,
+    /// Preserved order type: `"market"` | `"limit"` | `"stop"` | `"stop-limit"` | `"trailing-stop"`.
+    pub order_type: String,
+    /// Optional explicit limit/entry price for limit or stop-limit orders.
+    pub limit_price: Option<f64>,
+    /// Optional stop trigger price for stop or stop-limit orders.
+    pub stop_price: Option<f64>,
+    /// Optional post-only maker flag.
+    pub post_only: bool,
+    /// Optional reduce-only flag.
+    pub reduce_only: bool,
+    /// Optional time-in-force (`"GTC"` | `"IOC"` | `"FOK"`).
+    pub time_in_force: Option<String>,
 }
 
 fn parse_positive_price_token(raw: &str) -> Option<f64> {
@@ -2189,8 +2245,9 @@ fn format_order_px(px: f64) -> String {
     }
 }
 
-/// Extracts side, quantity, optional symbol, and optional protective `stop_loss` / `take_profit`
-/// prices from an imperative order or AI Pick action prompt without confusing SL/TP prices for quantity.
+/// Extracts side, quantity, order_type (`market` | `limit` | `stop-limit` | `trailing-stop`),
+/// limit_price, stop_price, post_only/reduce_only/TIF, optional symbol, and protective
+/// `stop_loss` / `take_profit` prices from an imperative order or AI Pick action prompt.
 pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
@@ -2213,9 +2270,44 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
         "buy".to_owned()
     };
 
+    let mut order_type = if lower.contains("trailing-stop")
+        || lower.contains("trailing_stop")
+        || lower.contains("trailing stop")
+    {
+        "trailing-stop".to_owned()
+    } else if lower.contains("stop-limit")
+        || lower.contains("stop_limit")
+        || lower.contains("stop limit")
+    {
+        "stop-limit".to_owned()
+    } else if has_word(&lower, "limit") {
+        "limit".to_owned()
+    } else {
+        "market".to_owned()
+    };
+    let mut post_only = lower.contains("post_only")
+        || lower.contains("post-only")
+        || lower.contains("postonly")
+        || lower.contains("post only");
+    let reduce_only = lower.contains("reduce_only")
+        || lower.contains("reduce-only")
+        || lower.contains("reduceonly")
+        || lower.contains("reduce only");
+    let time_in_force = if has_word(&lower, "ioc") {
+        Some("IOC".to_owned())
+    } else if has_word(&lower, "fok") {
+        Some("FOK".to_owned())
+    } else if has_word(&lower, "gtc") || post_only {
+        Some("GTC".to_owned())
+    } else {
+        None
+    };
+
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     let mut stop_loss: Option<f64> = None;
     let mut take_profit: Option<f64> = None;
+    let mut limit_price: Option<f64> = None;
+    let mut stop_price: Option<f64> = None;
     let mut quantity: Option<f64> = None;
     let mut symbol: Option<String> = None;
 
@@ -2227,6 +2319,85 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
         let norm = tok
             .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
             .to_ascii_lowercase();
+
+        // Inline `limit=1234`, `limit_price=1234`, `entry=1234`, `@1234`
+        if let Some(rest) = norm
+            .strip_prefix("limit=")
+            .or_else(|| norm.strip_prefix("limit:"))
+            .or_else(|| norm.strip_prefix("limit_price="))
+            .or_else(|| norm.strip_prefix("limit_price:"))
+            .or_else(|| norm.strip_prefix("limitprice="))
+            .or_else(|| norm.strip_prefix("limitprice:"))
+            .or_else(|| norm.strip_prefix("entry="))
+            .or_else(|| norm.strip_prefix("entry:"))
+            .or_else(|| norm.strip_prefix("price="))
+            .or_else(|| norm.strip_prefix("price:"))
+            .or_else(|| norm.strip_prefix('@'))
+        {
+            if let Some(px) = parse_positive_price_token(rest) {
+                limit_price = Some(px);
+                if order_type == "market" {
+                    order_type = "limit".to_owned();
+                }
+                idx += 1;
+                continue;
+            }
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                limit_price = Some(px);
+                if order_type == "market" {
+                    order_type = "limit".to_owned();
+                }
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Inline `stop_price=1234`, `trigger=1234`
+        if let Some(rest) = norm
+            .strip_prefix("stop_price=")
+            .or_else(|| norm.strip_prefix("stop_price:"))
+            .or_else(|| norm.strip_prefix("stopprice="))
+            .or_else(|| norm.strip_prefix("stopprice:"))
+            .or_else(|| norm.strip_prefix("trigger="))
+            .or_else(|| norm.strip_prefix("trigger:"))
+        {
+            if let Some(px) = parse_positive_price_token(rest) {
+                stop_price = Some(px);
+                idx += 1;
+                continue;
+            }
+            if let Some(next_tok) = tokens.get(idx + 1)
+                && let Some(px) = parse_positive_price_token(next_tok)
+            {
+                stop_price = Some(px);
+                idx += 2;
+                continue;
+            }
+        }
+
+        // Space-separated `@ <px>` or `at <px>` or `entry <px>` or `limit <px>` (only when followed by a price, not "limit buy")
+        if matches!(norm.as_str(), "@" | "at" | "entry" | "limit" | "limit_price")
+            && let Some(next_tok) = tokens.get(idx + 1)
+            && (next_tok.starts_with('$') || (norm != "limit" || quantity.is_some()))
+            && let Some(px) = parse_positive_price_token(next_tok)
+        {
+            limit_price = Some(px);
+            if order_type == "market" {
+                order_type = "limit".to_owned();
+            }
+            idx += 2;
+            continue;
+        }
+        if matches!(norm.as_str(), "trigger" | "stop_price")
+            && let Some(next_tok) = tokens.get(idx + 1)
+            && let Some(px) = parse_positive_price_token(next_tok)
+        {
+            stop_price = Some(px);
+            idx += 2;
+            continue;
+        }
 
         // Inline `sl=1234`, `sl:1234`, `stop_loss=1234`, `stop-loss:1234`
         if let Some(rest) = norm
@@ -2257,6 +2428,8 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
         if let Some(rest) = norm
             .strip_prefix("tp=")
             .or_else(|| norm.strip_prefix("tp:"))
+            .or_else(|| norm.strip_prefix("tp1="))
+            .or_else(|| norm.strip_prefix("tp1:"))
             .or_else(|| norm.strip_prefix("take_profit="))
             .or_else(|| norm.strip_prefix("take_profit:"))
             .or_else(|| norm.strip_prefix("take-profit="))
@@ -2305,11 +2478,20 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
             idx += 2;
             continue;
         }
+        if norm == "stop"
+            && quantity.is_some()
+            && let Some(next_tok) = tokens.get(idx + 1)
+            && let Some(px) = parse_positive_price_token(next_tok)
+        {
+            stop_price = Some(px);
+            idx += 2;
+            continue;
+        }
 
         // Space-separated `tp <px>`, `take_profit <px>`, `take profit <px>`
         if matches!(
             norm.as_str(),
-            "tp" | "take_profit" | "take-profit" | "takeprofit"
+            "tp" | "tp1" | "take_profit" | "take-profit" | "takeprofit"
         ) {
             if let Some(next_tok) = tokens.get(idx + 1)
                 && let Some(px) = parse_positive_price_token(next_tok)
@@ -2359,6 +2541,23 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
                 | "plan"
                 | "market"
                 | "limit"
+                | "stop-limit"
+                | "stop_limit"
+                | "trailing"
+                | "trailing-stop"
+                | "trailing_stop"
+                | "post"
+                | "only"
+                | "post_only"
+                | "post-only"
+                | "postonly"
+                | "reduce"
+                | "reduce_only"
+                | "reduce-only"
+                | "reduceonly"
+                | "gtc"
+                | "ioc"
+                | "fok"
                 | "order"
                 | "place"
                 | "open"
@@ -2378,6 +2577,8 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
                 | "loss"
                 | "take"
                 | "profit"
+                | "trigger"
+                | "pullback"
                 | "binance"
                 | "coinbase"
                 | "okx"
@@ -2398,12 +2599,22 @@ pub fn parse_order_intent(prompt: &str) -> Option<ParsedOrderIntent> {
         idx += 1;
     }
 
+    if order_type == "limit" && limit_price.is_some() && !post_only && lower.contains("pullback") {
+        post_only = true;
+    }
+
     Some(ParsedOrderIntent {
         side,
         quantity: quantity.unwrap_or(0.5),
         symbol,
         stop_loss,
         take_profit,
+        order_type,
+        limit_price,
+        stop_price,
+        post_only,
+        reduce_only,
+        time_in_force,
     })
 }
 
@@ -2689,13 +2900,14 @@ pub fn build_clarification_quiz(engine: &mut GalerEngine, _prompt: &str) -> (Str
             },
         ],
         selected_key: None,
+        quant_meta: None,
     };
     (intro, quiz)
 }
 
-/// Builds a decisive AI-led `A / B / C / D` execution card from the live `TradingAgents` verdict.
-/// Instead of forcing the user to guess Buy vs Sell, the AI commits to ONE directional decision
-/// (`BUY`, `SELL`, or `WAIT`) as option `A` (`AI Pick`), with lower-risk / alert / HTF alternatives.
+/// Builds a decisive AI-led `A / B / C / D` execution card from the live calibrated `TradingAgents`
+/// verdict using unified [`TradeGeometryPlan`] levels (Pullback Limit / Stop-Limit + honest structural
+/// TP1/TP2 + calibrated `[e8]` probability & EV_R attached via `quant_meta`).
 pub fn build_ai_decision_quiz(
     engine: &mut GalerEngine,
     committee: &crate::trading_agents::TradingAgentsCommitteeReport,
@@ -2706,19 +2918,21 @@ pub fn build_ai_decision_quiz(
     let close = tech.close;
     let res = committee.resistance_price;
     let sup = committee.support_price;
-    let stop_dist = committee
-        .atr_stop_dist
-        .max(close * 0.005)
-        .max(0.01);
     let qty = if committee.sized_units.is_finite() && committee.sized_units > 0.001 {
         committee.sized_units
     } else {
         0.5
     };
     let half_qty = (qty * 0.5).max(0.001);
-    let conf = committee.regime.confidence;
     let rating_lbl = committee.rating.label();
     let is_veto = committee.risk_verdict.eq_ignore_ascii_case("VETO");
+    let qmeta = committee.quant_meta();
+    let cal_tag = match (qmeta.p_tp_pct, qmeta.p_tp_lower_90_pct, qmeta.effective_n, qmeta.ev_r) {
+        (Some(p), Some(lb), Some(n), Some(ev)) => {
+            format!("P(TP) {p:.0}% [LB {lb:.0}%, n={n:.0}] · EV {ev:+.2}R")
+        }
+        _ => format!("Regime {}", qmeta.regime),
+    };
     let alt_tf = match tf.as_str() {
         "1m" | "5m" => "15m",
         "15m" | "30m" => "1h",
@@ -2738,38 +2952,110 @@ pub fn build_ai_decision_quiz(
         }
     };
 
+    let geom = committee.trade_plan.as_ref();
+    let raw_entry_kind = geom.map_or("PULLBACK_LIMIT", |g| g.entry_kind.as_str());
+    let entry_kind = if (decision == "BUY" || decision == "SELL") && raw_entry_kind == "WAIT" {
+        "PULLBACK_LIMIT"
+    } else {
+        raw_entry_kind
+    };
+    let atr_pad = committee
+        .scenario
+        .atr_14
+        .max(close * 0.001)
+        .max(1e-6);
+    let base_entry_px = geom.map_or(close, |g| g.entry_price);
+    // Ensure Post-Only Pullback Limit entry sits strictly passive (never crossing live bid/ask)
+    let entry_px = if entry_kind == "PULLBACK_LIMIT" {
+        if decision == "BUY" {
+            let passive_cap = tech
+                .best_bid
+                .unwrap_or(close)
+                .min(close)
+                - 0.35 * atr_pad;
+            if base_entry_px >= tech.best_bid.unwrap_or(close) {
+                passive_cap.max(1e-6)
+            } else {
+                base_entry_px
+            }
+        } else if decision == "SELL" {
+            let passive_floor = tech
+                .best_ask
+                .unwrap_or(close)
+                .max(close)
+                + 0.35 * atr_pad;
+            if base_entry_px <= tech.best_ask.unwrap_or(close) {
+                passive_floor
+            } else {
+                base_entry_px
+            }
+        } else {
+            base_entry_px
+        }
+    } else {
+        base_entry_px
+    };
+    let (sl_px, tp1_px, tp2_px, rr_val) = if decision == "SELL" {
+        if let Some(g) = geom.filter(|g| g.direction == "short") {
+            (g.stop_price, g.tp1_price, g.tp2_price, g.r_multiple)
+        } else {
+            let sl = committee.scenario.bear_stop_price.max(entry_px + 0.5 * atr_pad);
+            let tp = committee.scenario.bear.target_price.min((entry_px - 0.5 * atr_pad).max(1e-6));
+            (sl, tp, tp, committee.scenario.bear_r_multiple)
+        }
+    } else if let Some(g) = geom.filter(|g| g.direction == "long") {
+        (g.stop_price, g.tp1_price, g.tp2_price, g.r_multiple)
+    } else {
+        let sl = committee.scenario.bull_stop_price.min((entry_px - 0.5 * atr_pad).max(1e-6));
+        let tp = committee.scenario.bull.target_price.max(entry_px + 0.5 * atr_pad);
+        (sl, tp, tp, committee.scenario.r_multiple)
+    };
+    let order_cmd_prefix = match entry_kind {
+        "STOP_LIMIT" => "execute stop-limit",
+        "MARKET" => "execute market",
+        _ => "execute limit",
+    };
+    let post_only_flag = if entry_kind == "PULLBACK_LIMIT" {
+        " post_only"
+    } else {
+        ""
+    };
+
     match decision {
         "BUY" => {
-            let sl = (close - stop_dist).max(0.01);
-            let tp = close + stop_dist * 2.5;
-            let close_str = format_order_px(close);
-            let sl_str = format_order_px(sl);
-            let tp_str = format_order_px(tp);
+            let entry_str = format_order_px(entry_px);
+            let sl_str = format_order_px(sl_px);
+            let tp1_str = format_order_px(tp1_px);
+            let tp2_str = format_order_px(tp2_px);
             ChatQuiz {
-                question: format!("AI Decision: BUY {sym} ({tf}) — confirm?"),
+                question: format!("AI Decision: BUY {sym} ({tf}) — {cal_tag}"),
                 options: vec![
                     ChatQuizOption {
                         key: "A".to_owned(),
-                        label: format!("Auto-Execute BUY ({qty:.3} {sym})"),
+                        label: format!("Place {entry_kind} BUY ({qty:.3} {sym} @ ${entry_str})"),
                         description: format!(
-                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close_str} · SL ${sl_str} · TP ${tp_str} (2.5R)"
+                            "AI Pick ({rating_lbl} · {cal_tag}): SL ${sl_str} · TP1 ${tp1_str} / TP2 ${tp2_str} ({rr_val:.2}R)"
                         ),
-                        action_prompt: format!("execute buy {qty:.3} {sym} sl {sl_str} tp {tp_str}"),
+                        action_prompt: format!(
+                            "{order_cmd_prefix} buy {qty:.3} {sym} @ {entry_str} sl {sl_str} tp {tp2_str}{post_only_flag}"
+                        ),
                         recommended: true,
                     },
                     ChatQuizOption {
                         key: "B".to_owned(),
-                        label: format!("Conservative Half-Size BUY ({half_qty:.3} {sym})"),
+                        label: format!("Conservative Half-Size BUY ({half_qty:.3} {sym} @ ${entry_str})"),
                         description: format!(
-                            "Lower risk (0.5x size) · same SL ${sl_str} / TP ${tp_str}"
+                            "0.5x size · {entry_kind} · SL ${sl_str} / TP1 ${tp1_str} / TP2 ${tp2_str}"
                         ),
-                        action_prompt: format!("execute buy {half_qty:.3} {sym} sl {sl_str} tp {tp_str}"),
+                        action_prompt: format!(
+                            "{order_cmd_prefix} buy {half_qty:.3} {sym} @ {entry_str} sl {sl_str} tp {tp2_str}{post_only_flag}"
+                        ),
                         recommended: false,
                     },
                     ChatQuizOption {
                         key: "C".to_owned(),
                         label: format!("Wait & Alert @ ${res:.2}"),
-                        description: "Skip market entry — alert if price breaks above resistance"
+                        description: "Skip entry — alert if price breaks above structural resistance"
                             .to_owned(),
                         action_prompt: format!("set alert at {res:.2}"),
                         recommended: false,
@@ -2785,39 +3071,43 @@ pub fn build_ai_decision_quiz(
                     },
                 ],
                 selected_key: None,
+                quant_meta: Some(qmeta),
             }
         }
         "SELL" => {
-            let sl = close + stop_dist;
-            let tp = (close - stop_dist * 2.5).max(0.01);
-            let close_str = format_order_px(close);
-            let sl_str = format_order_px(sl);
-            let tp_str = format_order_px(tp);
+            let entry_str = format_order_px(entry_px);
+            let sl_str = format_order_px(sl_px);
+            let tp1_str = format_order_px(tp1_px);
+            let tp2_str = format_order_px(tp2_px);
             ChatQuiz {
-                question: format!("AI Decision: SELL {sym} ({tf}) — confirm?"),
+                question: format!("AI Decision: SELL {sym} ({tf}) — {cal_tag}"),
                 options: vec![
                     ChatQuizOption {
                         key: "A".to_owned(),
-                        label: format!("Auto-Execute SELL ({qty:.3} {sym})"),
+                        label: format!("Place {entry_kind} SELL ({qty:.3} {sym} @ ${entry_str})"),
                         description: format!(
-                            "AI Pick ({rating_lbl}, {conf:.0}%): Entry ${close_str} · SL ${sl_str} · TP ${tp_str} (2.5R)"
+                            "AI Pick ({rating_lbl} · {cal_tag}): SL ${sl_str} · TP1 ${tp1_str} / TP2 ${tp2_str} ({rr_val:.2}R)"
                         ),
-                        action_prompt: format!("execute sell {qty:.3} {sym} sl {sl_str} tp {tp_str}"),
+                        action_prompt: format!(
+                            "{order_cmd_prefix} sell {qty:.3} {sym} @ {entry_str} sl {sl_str} tp {tp2_str}{post_only_flag}"
+                        ),
                         recommended: true,
                     },
                     ChatQuizOption {
                         key: "B".to_owned(),
-                        label: format!("Conservative Half-Size SELL ({half_qty:.3} {sym})"),
+                        label: format!("Conservative Half-Size SELL ({half_qty:.3} {sym} @ ${entry_str})"),
                         description: format!(
-                            "Lower risk (0.5x short) · same SL ${sl_str} / TP ${tp_str}"
+                            "0.5x short · {entry_kind} · SL ${sl_str} / TP1 ${tp1_str} / TP2 ${tp2_str}"
                         ),
-                        action_prompt: format!("execute sell {half_qty:.3} {sym} sl {sl_str} tp {tp_str}"),
+                        action_prompt: format!(
+                            "{order_cmd_prefix} sell {half_qty:.3} {sym} @ {entry_str} sl {sl_str} tp {tp2_str}{post_only_flag}"
+                        ),
                         recommended: false,
                     },
                     ChatQuizOption {
                         key: "C".to_owned(),
                         label: format!("Wait & Alert @ ${sup:.2}"),
-                        description: "Skip market entry — alert if price breaks below support"
+                        description: "Skip entry — alert if price breaks below structural support"
                             .to_owned(),
                         action_prompt: format!("set alert at {sup:.2}"),
                         recommended: false,
@@ -2833,27 +3123,43 @@ pub fn build_ai_decision_quiz(
                     },
                 ],
                 selected_key: None,
+                quant_meta: Some(qmeta),
             }
         }
         _ => {
-            let bullish_lean = tech.supertrend_bullish.unwrap_or(true);
+            let bullish_lean = committee.pillars.composite_score >= 0.0;
             let trigger = if bullish_lean { res } else { sup };
             let (lean_lbl, lean_cmd, lean_sl, lean_tp) = if bullish_lean {
-                ("BUY", "buy", (close - stop_dist).max(0.01), close + stop_dist * 2.5)
+                (
+                    "BUY",
+                    "buy",
+                    committee.scenario.bull_stop_price,
+                    committee.scenario.bull.target_price,
+                )
             } else {
-                ("SELL", "sell", close + stop_dist, (close - stop_dist * 2.5).max(0.01))
+                (
+                    "SELL",
+                    "sell",
+                    committee.scenario.bear_stop_price,
+                    committee.scenario.bear.target_price,
+                )
             };
+            let lean_entry_str = format_order_px(close);
             let lean_sl_str = format_order_px(lean_sl);
             let lean_tp_str = format_order_px(lean_tp);
+            let wait_reason = qmeta
+                .calendar_blackout
+                .clone()
+                .or_else(|| qmeta.abstention_reasons.first().cloned())
+                .unwrap_or_else(|| format!("{} · {}", rating_lbl, committee.risk_verdict));
             ChatQuiz {
-                question: format!("AI Decision: WAIT on {sym} ({tf}) — stay flat"),
+                question: format!("AI Decision: WAIT on {sym} ({tf}) — {cal_tag}"),
                 options: vec![
                     ChatQuizOption {
                         key: "A".to_owned(),
-                        label: format!("Follow AI: Set Alert @ ${trigger:.2}"),
+                        label: format!("Follow AI: Stay Flat & Alert @ ${trigger:.2}"),
                         description: format!(
-                            "AI recommends WAIT ({rating_lbl} · {}) — alert when key level breaks",
-                            committee.risk_verdict
+                            "WAIT ({wait_reason}) — alert when structural level breaks"
                         ),
                         action_prompt: format!("set alert at {trigger:.2}"),
                         recommended: true,
@@ -2869,9 +3175,9 @@ pub fn build_ai_decision_quiz(
                     },
                     ChatQuizOption {
                         key: "C".to_owned(),
-                        label: "Run 4-Agent Bull vs Bear Swarm".to_owned(),
+                        label: "Run 3-Stage Typed-JSON Swarm".to_owned(),
                         description: format!(
-                            "Spawn 4 specialist analysts to break the tie on {sym}"
+                            "Spawn 4 blind specialists + adversarial debate + Hybrid Arbiter on {sym}"
                         ),
                         action_prompt: format!(
                             "/swarm Resolve BUY vs SELL decision on {sym} ({tf})"
@@ -2880,17 +3186,18 @@ pub fn build_ai_decision_quiz(
                     },
                     ChatQuizOption {
                         key: "D".to_owned(),
-                        label: format!("Override: Half-Size {lean_lbl} ({half_qty:.3} {sym})"),
+                        label: format!("Manual Override: Half-Size Limit {lean_lbl} ({half_qty:.3} {sym})"),
                         description: format!(
-                            "Enter reduced 0.5x {lean_lbl} despite WAIT · SL ${lean_sl_str} / TP ${lean_tp_str}"
+                            "Reduced 0.5x {lean_lbl} @ ${lean_entry_str} · SL ${lean_sl_str} / TP ${lean_tp_str}"
                         ),
                         action_prompt: format!(
-                            "execute {lean_cmd} {half_qty:.3} {sym} sl {lean_sl_str} tp {lean_tp_str}"
+                            "execute limit {lean_cmd} {half_qty:.3} {sym} @ {lean_entry_str} sl {lean_sl_str} tp {lean_tp_str} post_only"
                         ),
                         recommended: false,
                     },
                 ],
                 selected_key: None,
+                quant_meta: Some(qmeta),
             }
         }
     }
@@ -2968,7 +3275,12 @@ fn category_for_tool(name: &str) -> ToolCategory {
         "add_indicator" | "remove_indicator" => ToolCategory::Indicator,
         "run_pine_script" => ToolCategory::PineScript,
         "create_alert" => ToolCategory::Alert,
-        "plan_route" | "place_order" | "close_position" => ToolCategory::Execution,
+        "plan_route"
+        | "place_order"
+        | "close_position"
+        | "modify_position_sl_tp"
+        | "partial_close" => ToolCategory::Execution,
+        "get_shadow_scorecard" | "get_calibration_summary" => ToolCategory::Compute,
         "capture_chart_snapshot" => ToolCategory::Snapshot,
         "use_skill" | "update_plan" => ToolCategory::Control,
         "compute_returns_risk"
@@ -4266,6 +4578,7 @@ fn execute_tool_call_inner(
             let qty = args.get("quantity").and_then(Value::as_f64).unwrap_or(0.5);
             let order_type = args
                 .get("orderType")
+                .or_else(|| args.get("order_type"))
                 .and_then(Value::as_str)
                 .unwrap_or("market");
             let mut payload = json!({
@@ -4274,13 +4587,63 @@ fn execute_tool_call_inner(
                 "orderType": order_type,
             });
             if let Some(obj) = payload.as_object_mut() {
-                if let Some(lp) = args.get("limitPrice").and_then(Value::as_f64) {
+                if let Some(sym) = args.get("symbol").and_then(Value::as_str) {
+                    obj.insert("symbol".to_owned(), json!(sym));
+                }
+                if let Some(lp) = args
+                    .get("limitPrice")
+                    .or_else(|| args.get("limit_price"))
+                    .and_then(Value::as_f64)
+                {
                     obj.insert("limitPrice".to_owned(), json!(lp));
                 }
-                if let Some(sl) = args.get("stopLoss").and_then(Value::as_f64) {
+                if let Some(sp) = args
+                    .get("stopPrice")
+                    .or_else(|| args.get("stop_price"))
+                    .and_then(Value::as_f64)
+                {
+                    obj.insert("stopPrice".to_owned(), json!(sp));
+                }
+                if let Some(tb) = args
+                    .get("trailingOffsetBps")
+                    .or_else(|| args.get("trailing_offset_bps"))
+                    .and_then(Value::as_f64)
+                {
+                    obj.insert("trailingOffsetBps".to_owned(), json!(tb));
+                }
+                if let Some(po) = args
+                    .get("postOnly")
+                    .or_else(|| args.get("post_only"))
+                    .and_then(Value::as_bool)
+                {
+                    obj.insert("postOnly".to_owned(), json!(po));
+                }
+                if let Some(ro) = args
+                    .get("reduceOnly")
+                    .or_else(|| args.get("reduce_only"))
+                    .and_then(Value::as_bool)
+                {
+                    obj.insert("reduceOnly".to_owned(), json!(ro));
+                }
+                if let Some(tif) = args
+                    .get("timeInForce")
+                    .or_else(|| args.get("time_in_force"))
+                    .and_then(Value::as_str)
+                {
+                    obj.insert("timeInForce".to_owned(), json!(tif));
+                }
+                if let Some(sl) = args
+                    .get("stopLoss")
+                    .or_else(|| args.get("stop_loss"))
+                    .and_then(Value::as_f64)
+                {
                     obj.insert("stopLoss".to_owned(), json!(sl));
                 }
-                if let Some(tp) = args.get("takeProfit").and_then(Value::as_f64) {
+                if let Some(tp) = args
+                    .get("takeProfit")
+                    .or_else(|| args.get("take_profit"))
+                    .and_then(Value::as_f64)
+                {
                     obj.insert("takeProfit".to_owned(), json!(tp));
                 }
             }
@@ -4373,6 +4736,247 @@ fn execute_tool_call_inner(
                                 drawings_mutated: false,
                             }
                         }
+                    }
+                }
+            }
+        }
+        "modify_position_sl_tp" => {
+            let sym = args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| engine.active_symbol().map(|s| s.as_str().to_owned()))
+                .unwrap_or_default();
+            let mut payload = json!({ "symbol": sym });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(sl) = args.get("stopLoss").or_else(|| args.get("stop_loss")) {
+                    obj.insert("stopLoss".to_owned(), sl.clone());
+                }
+                if let Some(tp) = args.get("takeProfit").or_else(|| args.get("take_profit")) {
+                    obj.insert("takeProfit".to_owned(), tp.clone());
+                }
+            }
+            match perm {
+                RuntimePermissionMode::PlanOnly => {
+                    plan_only_blocked("Modify SL/TP", "router:modifyPositionSlTp", &sym)
+                }
+                RuntimePermissionMode::ApprovalRequired | RuntimePermissionMode::AutoAcceptEdits => {
+                    let mut tc = TurnToolCall::simple(
+                        format!("Approval Needed · Modify SL/TP {sym}"),
+                        "router:modifyPositionSlTp",
+                        "awaiting_approval",
+                        sym.clone(),
+                    );
+                    tc.output_json = payload.clone();
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: format!("Prepared SL/TP update on {sym} — awaiting approval."),
+                        pending_approval: Some(PendingApproval {
+                            request_id: format!("appr-sltp-{}", engine.command_log.len()),
+                            title: format!("Modify SL/TP {sym}"),
+                            tool_name: "modify_position_sl_tp".to_owned(),
+                            command_id: "router:modifyPositionSlTp".to_owned(),
+                            payload,
+                            summary: format!("Modify protective SL/TP on {sym}"),
+                            risk_warning: None,
+                        }),
+                        symbol_changed: false,
+                        drawings_mutated: false,
+                    }
+                }
+                RuntimePermissionMode::FullAccess => {
+                    match engine.dispatch("router:modifyPositionSlTp", payload) {
+                        Ok(v) => {
+                            let mut tc = TurnToolCall::simple(
+                                format!("Updated SL/TP · {sym}"),
+                                "router:modifyPositionSlTp",
+                                "completed",
+                                sym.clone(),
+                            );
+                            tc.output_json = v;
+                            ToolExecResult {
+                                tool_call: tc,
+                                summary: format!("Updated SL/TP on {sym}."),
+                                pending_approval: None,
+                                symbol_changed: false,
+                                drawings_mutated: false,
+                            }
+                        }
+                        Err(e) => {
+                            let es = e.to_string();
+                            let mut tc = TurnToolCall::simple(
+                                format!("Modify SL/TP Failed · {sym}"),
+                                "router:modifyPositionSlTp",
+                                "failed",
+                                es.clone(),
+                            );
+                            tc.error = Some(es.clone());
+                            ToolExecResult {
+                                tool_call: tc,
+                                summary: format!("Modify SL/TP failed: {es}"),
+                                pending_approval: None,
+                                symbol_changed: false,
+                                drawings_mutated: false,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "partial_close" => {
+            let sym = args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| engine.active_symbol().map(|s| s.as_str().to_owned()))
+                .unwrap_or_default();
+            let mut payload = json!({ "symbol": sym });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(q) = args.get("quantity").and_then(Value::as_f64) {
+                    obj.insert("quantity".to_owned(), json!(q));
+                }
+                if let Some(p) = args.get("percent").or_else(|| args.get("pct")).and_then(Value::as_f64) {
+                    obj.insert("percent".to_owned(), json!(p));
+                }
+            }
+            match perm {
+                RuntimePermissionMode::PlanOnly => {
+                    plan_only_blocked("Partial Close", "router:partialClose", &sym)
+                }
+                RuntimePermissionMode::ApprovalRequired | RuntimePermissionMode::AutoAcceptEdits => {
+                    let mut tc = TurnToolCall::simple(
+                        format!("Approval Needed · Partial Close {sym}"),
+                        "router:partialClose",
+                        "awaiting_approval",
+                        sym.clone(),
+                    );
+                    tc.output_json = payload.clone();
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: format!("Prepared partial close on {sym} — awaiting approval."),
+                        pending_approval: Some(PendingApproval {
+                            request_id: format!("appr-pclose-{}", engine.command_log.len()),
+                            title: format!("Partial Close {sym}"),
+                            tool_name: "partial_close".to_owned(),
+                            command_id: "router:partialClose".to_owned(),
+                            payload,
+                            summary: format!("Partial close open position on {sym}"),
+                            risk_warning: None,
+                        }),
+                        symbol_changed: false,
+                        drawings_mutated: false,
+                    }
+                }
+                RuntimePermissionMode::FullAccess => {
+                    match engine.dispatch("router:partialClose", payload) {
+                        Ok(v) => {
+                            let mut tc = TurnToolCall::simple(
+                                format!("Partial Closed · {sym}"),
+                                "router:partialClose",
+                                "completed",
+                                sym.clone(),
+                            );
+                            tc.output_json = v;
+                            ToolExecResult {
+                                tool_call: tc,
+                                summary: format!("Partially closed position on {sym}."),
+                                pending_approval: None,
+                                symbol_changed: false,
+                                drawings_mutated: false,
+                            }
+                        }
+                        Err(e) => {
+                            let es = e.to_string();
+                            let mut tc = TurnToolCall::simple(
+                                format!("Partial Close Failed · {sym}"),
+                                "router:partialClose",
+                                "failed",
+                                es.clone(),
+                            );
+                            tc.error = Some(es.clone());
+                            ToolExecResult {
+                                tool_call: tc,
+                                summary: format!("Partial close failed: {es}"),
+                                pending_approval: None,
+                                symbol_changed: false,
+                                drawings_mutated: false,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "get_shadow_scorecard" => {
+            match engine.dispatch("shadow:scorecard", json!({})) {
+                Ok(v) => {
+                    let n_sig = v.get("total_signals").or_else(|| v.get("n_signals")).and_then(Value::as_u64).unwrap_or(0);
+                    let mut tc = TurnToolCall::simple(
+                        "Live Shadow A/B Scorecard",
+                        "shadow:scorecard",
+                        "completed",
+                        format!("{n_sig} paired shadow signal(s)"),
+                    );
+                    tc.output_json = v;
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: format!("Loaded paired A/B shadow scorecard ({n_sig} signal(s))."),
+                        pending_approval: None,
+                        symbol_changed: false,
+                        drawings_mutated: false,
+                    }
+                }
+                Err(e) => {
+                    let es = e.to_string();
+                    let mut tc = TurnToolCall::simple(
+                        "Live Shadow A/B Scorecard",
+                        "shadow:scorecard",
+                        "failed",
+                        es.clone(),
+                    );
+                    tc.error = Some(es.clone());
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: format!("Shadow scorecard unavailable: {es}"),
+                        pending_approval: None,
+                        symbol_changed: false,
+                        drawings_mutated: false,
+                    }
+                }
+            }
+        }
+        "get_calibration_summary" => {
+            match engine.dispatch("calibration:summary", json!({})) {
+                Ok(v) => {
+                    let mut tc = TurnToolCall::simple(
+                        "Empirical Calibration Summary",
+                        "calibration:summary",
+                        "completed",
+                        "Brier / BSS / ECE / Platt diagnostics".to_owned(),
+                    );
+                    tc.output_json = v;
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: "Loaded calibration summary diagnostics.".to_owned(),
+                        pending_approval: None,
+                        symbol_changed: false,
+                        drawings_mutated: false,
+                    }
+                }
+                Err(e) => {
+                    let es = e.to_string();
+                    let mut tc = TurnToolCall::simple(
+                        "Empirical Calibration Summary",
+                        "calibration:summary",
+                        "failed",
+                        es.clone(),
+                    );
+                    tc.error = Some(es.clone());
+                    ToolExecResult {
+                        tool_call: tc,
+                        summary: format!("Calibration summary unavailable: {es}"),
+                        pending_approval: None,
+                        symbol_changed: false,
+                        drawings_mutated: false,
                     }
                 }
             }
@@ -8020,7 +8624,7 @@ Momentum favors continuation above $45,600.
     #[test]
     fn snapshot_skill_and_plan_tools_work_in_plan_only_and_auto_edits_gates_orders() {
         let mut engine = GalerEngine::new_seeded().unwrap();
-        assert_eq!(tool_definitions_json().as_array().unwrap().len(), 38);
+        assert_eq!(tool_definitions_json().as_array().unwrap().len(), 42);
 
         // capture_chart_snapshot must succeed even in PlanOnly mode!
         let snap_res = execute_tool_call(
@@ -8095,7 +8699,7 @@ Momentum favors continuation above $45,600.
         let mut engine = GalerEngine::new_seeded().unwrap();
         let defs = tool_definitions_json();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 38);
+        assert_eq!(arr.len(), 42);
 
         let names: Vec<&str> = arr
             .iter()
@@ -8104,7 +8708,7 @@ Momentum favors continuation above $45,600.
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 38, "duplicate tool names in registry");
+        assert_eq!(unique.len(), 42, "duplicate tool names in registry");
 
         for required in [
             "get_news",
@@ -8779,5 +9383,57 @@ Momentum favors continuation above $45,600.
             san_wf.args.get("url").and_then(Value::as_str),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn phase1_parse_order_intent_and_pro_execution_scorecard_tools() {
+        let lim = parse_order_intent(
+            "execute limit buy 0.40 BTCUSDT @ 91250.50 sl 89900 tp 94500 post_only",
+        )
+        .unwrap();
+        assert_eq!(lim.order_type, "limit");
+        assert_eq!(lim.side, "buy");
+        assert!((lim.quantity - 0.40).abs() < 1e-9);
+        assert_eq!(lim.limit_price, Some(91_250.5));
+        assert_eq!(lim.stop_loss, Some(89_900.0));
+        assert_eq!(lim.take_profit, Some(94_500.0));
+        assert!(lim.post_only);
+        assert_eq!(lim.time_in_force.as_deref(), Some("GTC"));
+
+        let sl = parse_order_intent(
+            "stop-limit sell 1.5 ETHUSDT trigger 3150 limit 3145 sl 3240 tp 2950 reduce_only ioc",
+        )
+        .unwrap();
+        assert_eq!(sl.order_type, "stop-limit");
+        assert_eq!(sl.side, "sell");
+        assert_eq!(sl.stop_price, Some(3_150.0));
+        assert_eq!(sl.limit_price, Some(3_145.0));
+        assert!(sl.reduce_only);
+        assert_eq!(sl.time_in_force.as_deref(), Some("IOC"));
+
+        let tr = parse_order_intent("trailing-stop sell 0.25 BTCUSDT").unwrap();
+        assert_eq!(tr.order_type, "trailing-stop");
+        assert_eq!(tr.side, "sell");
+
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let sc = execute_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_shadow_scorecard".to_owned(),
+                args: json!({}),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(sc.tool_call.status, "completed");
+
+        let cal = execute_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_calibration_summary".to_owned(),
+                args: json!({}),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(cal.tool_call.status, "completed");
     }
 }

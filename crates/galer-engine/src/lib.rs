@@ -1,13 +1,17 @@
 pub mod commands;
 
+pub use galer_backtest;
 pub use galer_data::{
     CryptoDerivativesSnapshot, LiveEconomicEvent, LiveFundamentals, LiveMacroSnapshot,
     LiveMultiQuote, LiveNewsItem, LiveSymbolMatch, LiveTickerQuote, MacroQuotePoint, MarketSession,
     WebFetchResult, WebSearchHit, classify_instrument_asset_class, fetch_crypto_derivatives,
     fetch_live_economic_calendar, fetch_live_fundamentals, fetch_live_macro_snapshot,
-    fetch_live_market_news, fetch_live_multi_market_quotes, search_live_symbols,
-    search_live_symbols_filtered, web_fetch_url, web_search_live,
+    fetch_live_market_news, fetch_live_multi_market_quotes, resample_bar_series,
+    search_live_symbols, search_live_symbols_filtered, web_fetch_url, web_search_live,
 };
+pub use galer_liquidity;
+pub use galer_router::{self, BracketPlan, RouterSummary, shadow};
+pub use galer_series::BarSeries;
 
 use galer_alerts::{AlertCondition, AlertEvent, AlertOptions, AlertStore};
 use galer_backtest::{BacktestConfig, BacktestResult, run_ema_crossover, run_pine_script};
@@ -25,9 +29,9 @@ use galer_liquidity::{
     DomDeltaTracker, LiquidityAggregator, PriceLevel, PriceLevelDelta, VenueBook,
 };
 use galer_router::{
-    ExecutionReceipt, OrderType, ProOrderRequest, RiskPolicy, RoutePlan, SmartRouter, TimeInForce,
+    ExecutionReceipt, OrderType, ProOrderRequest, RiskPolicy, RoutePlan, ShadowLedger,
+    ShadowScorecard, ShadowSignalInput, SmartRouter, TimeInForce,
 };
-use galer_series::BarSeries;
 use galer_storage::GalerStorage;
 use galer_types::{
     Bar, ColorScheme, DrawingMode, GalerError, GalerResult, InstrumentId, PriceStyle, QuoteTick,
@@ -39,7 +43,7 @@ use galer_workspace::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Saved strategy descriptor matching `/api/strategies/saved`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +135,9 @@ struct HistorySnapshot {
     drawings: DrawingStore,
 }
 
+/// Maximum rolling Open Interest samples retained per instrument.
+pub const MAX_OI_HISTORY_SAMPLES: usize = 60;
+
 /// Sendable in-memory persistence snapshot so GPUI can flush `redb` off-thread
 /// with zero UI-thread frame blocking.
 #[derive(Debug, Clone)]
@@ -139,6 +146,8 @@ pub struct PersistSnapshot {
     pub drawings: DrawingStore,
     pub alerts: AlertStore,
     pub router: SmartRouter,
+    pub shadow_ledger: ShadowLedger,
+    pub calibration_model_json: Option<Value>,
 }
 
 impl PersistSnapshot {
@@ -149,6 +158,12 @@ impl PersistSnapshot {
         storage.save_drawings(&self.drawings)?;
         storage.save_alerts(&self.alerts)?;
         storage.save_router(&self.router)?;
+        if let Ok(shadow_val) = serde_json::to_value(&self.shadow_ledger) {
+            storage.save_shadow_ledger_json(&shadow_val)?;
+        }
+        if let Some(ref cal) = self.calibration_model_json {
+            storage.save_calibration_model_json(cal)?;
+        }
         Ok(())
     }
 }
@@ -278,6 +293,12 @@ pub struct GalerEngine {
     pub live_fundamentals: BTreeMap<String, LiveFundamentals>,
     pub live_macro: Option<LiveMacroSnapshot>,
     pub live_derivatives: BTreeMap<String, CryptoDerivativesSnapshot>,
+    /// Rolling 60-sample Open Interest history per symbol: `symbol -> VecDeque<(timestamp_ms, oi_usd_or_contracts)>`.
+    pub oi_history: BTreeMap<String, VecDeque<(i64, f64)>>,
+    /// Paired A/B live shadow forward-testing ledger persisted independently under `"shadow_ledger:v1"`.
+    pub shadow_ledger: ShadowLedger,
+    /// Optional cached calibration model JSON hydrated from / saved to `"calibration_model:v1"`.
+    pub calibration_model_json: Option<Value>,
     pub recent_fills: Vec<ExecutionReceipt>,
     live_depth_instruments: BTreeSet<String>,
     live_series_keys: BTreeSet<(String, u32)>,
@@ -329,6 +350,9 @@ impl GalerEngine {
             live_fundamentals: BTreeMap::new(),
             live_macro: None,
             live_derivatives: BTreeMap::new(),
+            oi_history: BTreeMap::new(),
+            shadow_ledger: ShadowLedger::new(),
+            calibration_model_json: None,
             recent_fills: Vec::new(),
             live_depth_instruments: BTreeSet::new(),
             live_series_keys: BTreeSet::new(),
@@ -389,7 +413,7 @@ impl GalerEngine {
         Ok(engine)
     }
 
-    /// Loads persisted workspace/drawings/alerts/router state if available in `GalerStorage`.
+    /// Loads persisted workspace/drawings/alerts/router/shadow/calibration state if available in `GalerStorage`.
     pub fn hydrate_from_storage(&mut self, storage: &GalerStorage) -> GalerResult<()> {
         if let Some(ws) = storage.load_workspace()? {
             self.workspace = ws;
@@ -402,6 +426,14 @@ impl GalerEngine {
         }
         if let Some(rtr) = storage.load_router()? {
             self.router = rtr;
+        }
+        if let Some(shadow_val) = storage.load_shadow_ledger_json()?
+            && let Ok(parsed) = serde_json::from_value::<ShadowLedger>(shadow_val)
+        {
+            self.shadow_ledger = parsed;
+        }
+        if let Some(cal_val) = storage.load_calibration_model_json()? {
+            self.calibration_model_json = Some(cal_val);
         }
         if self.workspace.drawings_hidden || self.drawings.are_all_hidden() {
             self.workspace.drawings_hidden = true;
@@ -584,7 +616,8 @@ impl GalerEngine {
         self.live_macro.as_ref()
     }
 
-    /// Caches live crypto derivatives telemetry (funding rate, open interest, L/S ratio) for `symbol`.
+    /// Caches live crypto derivatives telemetry (funding rate, open interest, L/S ratio) for `symbol`
+    /// and records a rolling Open Interest sample (`oi_history`).
     pub fn set_live_derivatives(
         &mut self,
         symbol: impl Into<String>,
@@ -592,8 +625,127 @@ impl GalerEngine {
     ) {
         let key = symbol.into().trim().to_ascii_uppercase();
         if !key.is_empty() {
+            let oi_val = if snapshot.open_interest_usd.is_finite() && snapshot.open_interest_usd > 0.0
+            {
+                snapshot.open_interest_usd
+            } else {
+                snapshot.open_interest
+            };
+            if oi_val.is_finite() && oi_val > 0.0 {
+                self.record_oi_sample(&key, snapshot.fetched_at_ms, oi_val);
+            }
             self.live_derivatives.insert(key, snapshot);
         }
+    }
+
+    /// Appends one rolling Open Interest observation (bounded to [`MAX_OI_HISTORY_SAMPLES`] = 60).
+    pub fn record_oi_sample(&mut self, symbol: &str, timestamp_ms: i64, open_interest: f64) {
+        let key = symbol.trim().to_ascii_uppercase();
+        if key.is_empty() || !open_interest.is_finite() || open_interest <= 0.0 {
+            return;
+        }
+        let ring = self.oi_history.entry(key).or_default();
+        if let Some(last) = ring.back_mut()
+            && last.0 == timestamp_ms
+        {
+            last.1 = open_interest;
+            return;
+        }
+        ring.push_back((timestamp_ms, open_interest));
+        while ring.len() > MAX_OI_HISTORY_SAMPLES {
+            let _ = ring.pop_front();
+        }
+    }
+
+    /// Computes percentage change in Open Interest over the trailing `lookback_samples` (capped to
+    /// retained rolling history). Returns `None` if fewer than 2 samples exist.
+    pub fn oi_delta_pct(&self, symbol: &str, lookback_samples: usize) -> Option<f64> {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return None;
+        }
+        let ring = self.oi_history.get(&upper).or_else(|| {
+            let short = upper.split_once(':').map_or(upper.as_str(), |(_, s)| s);
+            self.oi_history
+                .iter()
+                .find(|(k, _)| {
+                    let ks = k.split_once(':').map_or(k.as_str(), |(_, s)| s);
+                    ks.eq_ignore_ascii_case(short)
+                })
+                .map(|(_, v)| v)
+        })?;
+        if ring.len() < 2 {
+            return None;
+        }
+        let latest = ring.back()?.1;
+        let steps = lookback_samples.max(1).min(ring.len().saturating_sub(1));
+        let ref_idx = ring.len().saturating_sub(1).saturating_sub(steps);
+        let prev = ring.get(ref_idx)?.1;
+        if !prev.is_finite() || prev <= 1e-12 || !latest.is_finite() {
+            return None;
+        }
+        Some(((latest - prev) / prev) * 100.0)
+    }
+
+    /// Safe zero-PRNG higher-timeframe live series lookup:
+    /// 1. Returns cached live series directly if `has_live_series(inst, htf)` is `true`.
+    /// 2. Otherwise deterministically resamples the highest-resolution live cached LTF series
+    ///    strictly via `galer_data::resample_bar_series` when enough live bars exist (>= 12 HTF bars).
+    /// 3. NEVER calls `ensure_series` or any synthetic PRNG generator!
+    pub fn live_htf_series(&self, inst: &InstrumentId, htf: Timeframe) -> Option<BarSeries> {
+        let direct_key = (inst.as_str().to_owned(), htf.seconds);
+        if self.live_series_keys.contains(&direct_key)
+            && let Some(series) = self.series_cache.get(&direct_key)
+            && series.len() >= 12
+        {
+            return Some(series.clone());
+        }
+
+        // Fallback: pick the coarsest live LTF series strictly finer than `htf` and resample deterministically.
+        let best_ltf = self
+            .live_series_keys
+            .iter()
+            .filter(|(sym, secs)| sym == inst.as_str() && *secs > 0 && *secs < htf.seconds)
+            .max_by_key(|(_, secs)| *secs)?;
+        let ltf_series = self.series_cache.get(best_ltf)?;
+        if ltf_series.len() < 24 {
+            return None;
+        }
+        let resampled = resample_bar_series(ltf_series, htf).ok()?;
+        (resampled.len() >= 12).then_some(resampled)
+    }
+
+    /// Convenience helper recording a paired A/B shadow trade for a non-VETO signal and marking
+    /// durable storage dirty when inserted.
+    pub fn record_shadow_signal(
+        &mut self,
+        input: ShadowSignalInput,
+        ts_ms: i64,
+    ) -> Option<(String, String)> {
+        let pair = self.shadow_ledger.record_signal(input, ts_ms)?;
+        self.storage_dirty = true;
+        Some(pair)
+    }
+
+    /// Returns the live paired A/B [`ShadowScorecard`].
+    pub fn shadow_scorecard(&self) -> ShadowScorecard {
+        self.shadow_ledger.scorecard()
+    }
+
+    /// Returns current mark prices across quotes and latest cached closes for honest equity calculations.
+    pub fn current_mark_prices(&self) -> BTreeMap<String, f64> {
+        let mut marks = BTreeMap::new();
+        for (sym, q) in &self.quotes {
+            if q.last.is_finite() && q.last > 0.0 {
+                marks.insert(sym.clone(), q.last);
+            }
+        }
+        for (sym, lq) in &self.live_quotes {
+            if lq.price.is_finite() && lq.price > 0.0 {
+                marks.insert(sym.clone(), lq.price);
+            }
+        }
+        marks
     }
 
     /// Looks up cached live crypto derivatives telemetry for `symbol` (canonical key or ticker fallback).
@@ -836,13 +988,15 @@ impl GalerEngine {
         Some((nearest_idx, nearest_bar.time_ms, right_offset))
     }
 
-    /// Persists workspace, settings, watchlists, drawings, alerts, and router state.
+    /// Persists workspace, settings, watchlists, drawings, alerts, router, shadow ledger, and calibration model state.
     pub fn persist_snapshot(&self) -> PersistSnapshot {
         PersistSnapshot {
             workspace: self.workspace.clone(),
             drawings: self.drawings.clone(),
             alerts: self.alerts.clone(),
             router: self.router.clone(),
+            shadow_ledger: self.shadow_ledger.clone(),
+            calibration_model_json: self.calibration_model_json.clone(),
         }
     }
 
@@ -853,6 +1007,12 @@ impl GalerEngine {
         storage.save_drawings(&self.drawings)?;
         storage.save_alerts(&self.alerts)?;
         storage.save_router(&self.router)?;
+        if let Ok(shadow_val) = serde_json::to_value(&self.shadow_ledger) {
+            storage.save_shadow_ledger_json(&shadow_val)?;
+        }
+        if let Some(ref cal) = self.calibration_model_json {
+            storage.save_calibration_model_json(cal)?;
+        }
         Ok(())
     }
 
@@ -1362,8 +1522,14 @@ impl GalerEngine {
                                 .is_some_and(|s| s.eq_ignore_ascii_case("sell"))
                         });
                     if let (Some(p), Some(q)) = (px, qty) {
+                        let trade_ts = trade_val
+                            .get("timestamp_ms")
+                            .or_else(|| trade_val.get("time_ms"))
+                            .or_else(|| trade_val.get("ts"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(self.sim_clock_ms);
                         self.dom_deltas
-                            .record_trade(&ingest.instrument, p, q, is_buyer_maker);
+                            .record_trade_at(&ingest.instrument, p, q, is_buyer_maker, trade_ts);
                     }
                 }
             }
@@ -1575,10 +1741,22 @@ impl GalerEngine {
         }
         self.push_alert_toasts(&fired);
 
-        let fills =
-            self.router
-                .evaluate_live_price(&self.liquidity, instrument, bar.close, bar.time_ms);
-        if !fills.is_empty() {
+        let fills = self.router.evaluate_live_price_range(
+            &self.liquidity,
+            instrument,
+            bar.low,
+            bar.high,
+            bar.close,
+            bar.time_ms,
+        );
+        let shadow_transitions = self.shadow_ledger.on_price_range(
+            instrument.as_str(),
+            bar.low,
+            bar.high,
+            bar.close,
+            bar.time_ms,
+        );
+        if !fills.is_empty() || shadow_transitions > 0 {
             self.storage_dirty = true;
         }
         self.push_recent_fills(&fills);
@@ -1611,7 +1789,7 @@ impl GalerEngine {
 
         if let (Some(px), Some(q)) = (price, qty) {
             self.dom_deltas
-                .record_trade(instrument, px, q, is_buyer_maker);
+                .record_trade_at(instrument, px, q, is_buyer_maker, ts);
         }
 
         let tape = self
@@ -1754,7 +1932,7 @@ impl GalerEngine {
     ) -> (Vec<AlertEvent>, Vec<ExecutionReceipt>) {
         for t in trades {
             self.dom_deltas
-                .record_trade(instrument, t.price, t.quantity, t.is_buyer_maker);
+                .record_trade_at(instrument, t.price, t.quantity, t.is_buyer_maker, t.timestamp_ms);
         }
         if record_tape && !trades.is_empty() {
             let tape = self
@@ -1859,13 +2037,22 @@ impl GalerEngine {
         } else {
             Vec::new()
         };
-        let fills = self.router.evaluate_live_price(
+        let fills = self.router.evaluate_live_price_range(
             &self.liquidity,
             instrument,
+            sum.low,
+            sum.high,
             sum.close,
             sum.last_timestamp_ms,
         );
-        if !fills.is_empty() {
+        let shadow_transitions = self.shadow_ledger.on_price_range(
+            instrument.as_str(),
+            sum.low,
+            sum.high,
+            sum.close,
+            sum.last_timestamp_ms,
+        );
+        if !fills.is_empty() || shadow_transitions > 0 {
             self.storage_dirty = true;
         }
         self.push_recent_fills(&fills);
@@ -2219,7 +2406,10 @@ impl GalerEngine {
                     }
                 }
 
-                // Evaluate resting paper limit/stop/trailing orders & open position SL/TP brackets.
+                // Evaluate resting paper limit/stop/trailing orders & open position SL/TP brackets
+                // using range-safe conservative SL-first logic (and update paired A/B ShadowLedger).
+                let range_lo = prev_price.map_or(q.price, |p| p.min(q.price));
+                let range_hi = prev_price.map_or(q.price, |p| p.max(q.price));
                 let has_open_exposure = self
                     .router
                     .positions
@@ -2231,13 +2421,30 @@ impl GalerEngine {
                         .iter()
                         .any(|o| o.instrument == *inst);
                 if has_open_exposure {
-                    let fills =
-                        self.router
-                            .evaluate_live_price(&self.liquidity, inst, q.price, ts_ms);
+                    let fills = self.router.evaluate_live_price_range(
+                        &self.liquidity,
+                        inst,
+                        range_lo,
+                        range_hi,
+                        q.price,
+                        ts_ms,
+                    );
                     if !fills.is_empty() {
                         self.storage_dirty = true;
                         self.push_recent_fills(&fills);
                         all_fills.extend(fills);
+                    }
+                }
+                if self.shadow_ledger.has_active_for(&inst_key) {
+                    let sh_transitions = self.shadow_ledger.on_price_range(
+                        &inst_key,
+                        range_lo,
+                        range_hi,
+                        q.price,
+                        ts_ms,
+                    );
+                    if sh_transitions > 0 {
+                        self.storage_dirty = true;
                     }
                 }
             }
@@ -3646,6 +3853,21 @@ impl GalerEngine {
                     .or_else(|| payload.get("take_profit"))
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite() && *v > 0.0);
+                let bracket_plan: Option<BracketPlan> = payload
+                    .get("bracketPlan")
+                    .or_else(|| payload.get("bracket_plan"))
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let max_hold_ms = payload
+                    .get("maxHoldMs")
+                    .or_else(|| payload.get("max_hold_ms"))
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v > 0);
+                let expires_at_ms = payload
+                    .get("expiresAtMs")
+                    .or_else(|| payload.get("expires_at_ms"))
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v > 0);
 
                 if order_type != OrderType::Market {
                     let sym = payload
@@ -3812,10 +4034,12 @@ impl GalerEngine {
                             qty
                         };
                         let plan = self.plan_order_or_tradfi_quote(&sym, side, eff_qty)?;
-                        let receipt = self.router.execute_paper_with_brackets(
+                        let receipt = self.router.execute_paper_with_bracket_plan(
                             &plan,
                             stop_loss,
                             take_profit,
+                            bracket_plan,
+                            max_hold_ms,
                             self.sim_clock_ms,
                         )?;
                         self.storage_dirty = true;
@@ -3824,7 +4048,7 @@ impl GalerEngine {
                             .map_err(|e| GalerError::InvalidPayload(e.to_string()));
                     }
 
-                    let pending = self.router.place_pro_pending_order(
+                    let mut pending = self.router.place_pro_pending_order(
                         ProOrderRequest {
                             instrument: sym,
                             side,
@@ -3842,6 +4066,17 @@ impl GalerEngine {
                         },
                         nbbo_pair,
                     )?;
+                    if bracket_plan.is_some() || max_hold_ms.is_some() || expires_at_ms.is_some() {
+                        let _ = self.router.set_pending_order_bracket_plan(
+                            &pending.order_id,
+                            bracket_plan.clone(),
+                            max_hold_ms,
+                            expires_at_ms,
+                        );
+                        pending.bracket_plan = bracket_plan;
+                        pending.max_hold_ms = max_hold_ms;
+                        pending.expires_at_ms = expires_at_ms;
+                    }
                     self.storage_dirty = true;
                     return Ok(json!({
                         "status": "working",
@@ -3911,10 +4146,12 @@ impl GalerEngine {
                         "FOK order could not be filled in full".to_owned(),
                     ));
                 }
-                let receipt = self.router.execute_paper_with_brackets(
+                let receipt = self.router.execute_paper_with_bracket_plan(
                     &plan,
                     stop_loss,
                     take_profit,
+                    bracket_plan,
+                    max_hold_ms,
                     self.sim_clock_ms,
                 )?;
                 self.storage_dirty = true;
@@ -3922,12 +4159,16 @@ impl GalerEngine {
                 Ok(serde_json::to_value(receipt)
                     .map_err(|e| GalerError::InvalidPayload(e.to_string()))?)
             }
-            "router:positions" => Ok(json!({
-                "positions": self.router.positions.values().collect::<Vec<_>>(),
-                "pendingOrders": self.router.pending_orders,
-                "receipts": self.router.receipts,
-                "policy": self.router.policy,
-            })),
+            "router:positions" => {
+                let marks = self.current_mark_prices();
+                Ok(json!({
+                    "positions": self.router.positions.values().collect::<Vec<_>>(),
+                    "pendingOrders": self.router.pending_orders,
+                    "receipts": self.router.receipts,
+                    "policy": self.router.policy,
+                    "summary": self.router.summary(&marks),
+                }))
+            }
             "router:cancelOrder" => {
                 let order_id = payload
                     .get("orderId")
@@ -5235,8 +5476,7 @@ impl GalerEngine {
                     self.live_macro = Some(macro_snap);
                     if is_crypto_instrument(&sym) {
                         let deriv = fetch_crypto_derivatives(sym.as_str());
-                        self.live_derivatives
-                            .insert(sym.as_str().to_owned(), deriv);
+                        self.set_live_derivatives(sym.as_str(), deriv);
                     }
                 }
 
@@ -5252,6 +5492,33 @@ impl GalerEngine {
                     "macro": self.live_macro,
                     "derivatives": derivatives,
                     "liveQuote": live_quote,
+                }))
+            }
+            "shadow:scorecard" => {
+                let sc = self.shadow_scorecard();
+                serde_json::to_value(sc).map_err(|e| GalerError::InvalidPayload(e.to_string()))
+            }
+            "shadow:reset" => {
+                let prev_count = self.shadow_ledger.records.len();
+                self.shadow_ledger.reset();
+                self.storage_dirty = true;
+                Ok(json!({
+                    "ok": true,
+                    "cleared": prev_count,
+                    "total_records": 0,
+                }))
+            }
+            "calibration:summary" => {
+                let sc = self.shadow_scorecard();
+                Ok(json!({
+                    "ok": true,
+                    "shadowRecords": sc.total_records,
+                    "shadowClosed": sc.aggregate.n_closed,
+                    "shadowBrierScore": sc.aggregate.brier_score,
+                    "pullbackEvR": sc.pullback_limit_scaled.net_expectancy_r,
+                    "baselineEvR": sc.market_fixed_baseline.net_expectancy_r,
+                    "evDeltaR": sc.ev_delta_r,
+                    "calibrationModel": self.calibration_model_json,
                 }))
             }
             other => Err(GalerError::CommandUnknown(other.to_owned())),
@@ -5660,7 +5927,15 @@ mod tests {
         assert!(pos.net_qty.abs() < 1e-12);
         assert_eq!(pos.stop_loss, None);
         assert_eq!(pos.take_profit, None);
-        assert!((pos.realized_pnl - 3_500.0).abs() < 1e-6);
+        // Honest exact resting limit entry (90_000) -> exact take-profit exit (96_000) on 0.5 BTC = +3_000.0 (no phantom gap bonus!)
+        assert!((pos.realized_pnl - 3_000.0).abs() < 1e-6);
+        assert!(
+            fills_entry
+                .first()
+                .and_then(|r| r.legs.first())
+                .is_some_and(|l| (l.fee_bps - 2.0).abs() < 1e-6),
+            "resting limit fill must pay maker fee (2 bps)"
+        );
     }
 
     #[test]
@@ -7007,5 +7282,102 @@ mod tests {
             r_fund.pointer("/macro/btc_dominance_pct").and_then(Value::as_f64),
             Some(57.4)
         );
+    }
+
+    #[test]
+    fn oi_history_live_htf_resampling_shadow_commands_and_range_wick_execution() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+
+        // 1. Rolling 60-sample OI history + delta %
+        for i in 0..70_i64 {
+            engine.record_oi_sample(btc.as_str(), 1_000_000 + i * 60_000, 1_000.0 + (i as f64) * 10.0);
+        }
+        assert_eq!(
+            engine.oi_history.get(btc.as_str()).map(VecDeque::len),
+            Some(MAX_OI_HISTORY_SAMPLES)
+        );
+        let delta = engine.oi_delta_pct(btc.as_str(), 10).unwrap();
+        assert!(delta > 5.0, "expected positive OI delta %, got {delta}");
+
+        // 2. Zero-PRNG live_htf_series returns None on offline seeded series, then deterministically resamples live LTF
+        assert!(engine.live_htf_series(&btc, Timeframe::H1).is_none());
+        let mut live_15m = BarSeries::new(btc.clone(), Timeframe::M15);
+        let base_ts = 1_766_000_400_000_i64;
+        for i in 0..64_i64 {
+            let px = 100_000.0 + (i as f64) * 20.0;
+            live_15m
+                .push(Bar::new(base_ts + i * 900_000, px, px + 50.0, px - 40.0, px + 10.0, 12.0).unwrap())
+                .unwrap();
+        }
+        let _ = engine.ingest_live_feed(LiveFeedIngest {
+            instrument: btc.clone(),
+            timeframe: Timeframe::M15,
+            series: Some(live_15m),
+            books: Vec::new(),
+            quote: None,
+            live_trades: Vec::new(),
+            source_label: "Binance Live".to_owned(),
+        });
+        let h1 = engine.live_htf_series(&btc, Timeframe::H1).unwrap();
+        assert_eq!(h1.timeframe, Timeframe::H1);
+        assert!(h1.len() >= 15);
+
+        // 3. ShadowLedger + coalesced intrabar wick evaluation + commands (`shadow:scorecard`, `shadow:reset`, `calibration:summary`)
+        let pair = engine
+            .record_shadow_signal(
+                ShadowSignalInput {
+                    symbol: btc.as_str().to_owned(),
+                    asset_class: "crypto".to_owned(),
+                    timeframe: "15m".to_owned(),
+                    source: "swarm".to_owned(),
+                    regime: "TREND_UP".to_owned(),
+                    setup_family: "PULLBACK".to_owned(),
+                    direction: 1,
+                    entry_limit_px: 100_000.0,
+                    entry_market_px: 100_500.0,
+                    sl_px: 99_000.0,
+                    tp1_px: 101_100.0,
+                    tp2_px: 102_500.0,
+                    trail_atr: 400.0,
+                    horizon_ms: 14_400_000,
+                    ttl_ms: 3_600_000,
+                    predicted_p_tp: 0.55,
+                    maker_fee_bps: 2.0,
+                    taker_fee_bps: 10.0,
+                    funding_bps_per_8h: 1.0,
+                    is_synthetic: false,
+                },
+                10_000,
+            )
+            .unwrap();
+        assert!(pair.0.ends_with("-a"));
+        engine.storage_dirty = false;
+
+        // Intrabar wick dips to 99_950 then closes 100_400 -> fills Variant A limit & marks storage dirty!
+        let _ = engine.ingest_ws_trade_batch(
+            &btc,
+            Timeframe::M15,
+            &[],
+            Some(&TradeBatchSummary {
+                instrument: btc.clone(),
+                high: 100_500.0,
+                low: 99_950.0,
+                close: 100_400.0,
+                total_volume: 1.5,
+                last_timestamp_ms: 20_000,
+                trade_count: 3,
+            }),
+            false,
+        );
+        assert!(engine.storage_dirty);
+
+        let sc_val = engine.dispatch("shadow:scorecard", json!({})).unwrap();
+        assert_eq!(sc_val.get("total_records").and_then(Value::as_u64), Some(2));
+        let cal_val = engine.dispatch("calibration:summary", json!({})).unwrap();
+        assert_eq!(cal_val.get("shadowRecords").and_then(Value::as_u64), Some(2));
+        let rst_val = engine.dispatch("shadow:reset", json!({})).unwrap();
+        assert_eq!(rst_val.get("cleared").and_then(Value::as_u64), Some(2));
+        assert!(engine.shadow_ledger.records.is_empty());
     }
 }

@@ -126,14 +126,30 @@ impl StreamVenue {
         }
     }
 
-    pub const fn default_fee_bps(self) -> f64 {
+    /// Realistic Tier-0 resting post-only maker fee in basis points.
+    pub const fn default_maker_fee_bps(self) -> f64 {
         match self {
-            Self::Binance | Self::BinancePerp | Self::Bybit => 2.0,
-            Self::Okx => 2.5,
-            Self::Kraken => 3.5,
-            Self::Coinbase => 4.5,
+            Self::Binance | Self::BinancePerp | Self::Bybit | Self::Okx => 2.0,
+            Self::Kraken => 16.0,
+            Self::Coinbase => 40.0,
             Self::Yahoo => 0.0,
         }
+    }
+
+    /// Realistic Tier-0 aggressive market taker fee in basis points.
+    pub const fn default_taker_fee_bps(self) -> f64 {
+        match self {
+            Self::BinancePerp => 5.0,
+            Self::Okx => 8.0,
+            Self::Binance | Self::Bybit => 10.0,
+            Self::Kraken => 26.0,
+            Self::Coinbase => 60.0,
+            Self::Yahoo => 0.0,
+        }
+    }
+
+    pub const fn default_fee_bps(self) -> f64 {
+        self.default_taker_fee_bps()
     }
 
     pub const fn default_latency_ms(self) -> u32 {
@@ -353,12 +369,18 @@ impl LocalBookState {
             instrument.clone(),
             bids,
             asks,
-            venue.default_fee_bps(),
+            venue.default_taker_fee_bps(),
             venue.default_latency_ms(),
             timestamp_ms,
         )
         .ok()
-        .map(|b| b.with_quote_currency(quote_currency))
+        .map(|b| {
+            b.with_maker_taker_fees(
+                venue.default_maker_fee_bps(),
+                venue.default_taker_fee_bps(),
+            )
+            .with_quote_currency(quote_currency)
+        })
     }
 }
 
@@ -1085,16 +1107,25 @@ fn parse_depth_event(data: &Value, instrument: &InstrumentId) -> Option<LiveStre
     } else {
         "USDT"
     };
+    let stream_venue = if is_binance_perp_instrument(instrument) {
+        StreamVenue::BinancePerp
+    } else {
+        StreamVenue::Binance
+    };
     let book = VenueBook::new(
         venue,
         instrument.clone(),
         bids,
         asks,
-        2.0,
+        stream_venue.default_taker_fee_bps(),
         8,
         timestamp_ms,
     )
     .ok()?
+    .with_maker_taker_fees(
+        stream_venue.default_maker_fee_bps(),
+        stream_venue.default_taker_fee_bps(),
+    )
     .with_quote_currency(book_quote);
     Some(LiveStreamEvent::Depth {
         instrument: instrument.clone(),
@@ -2278,7 +2309,9 @@ mod tests {
         if let LiveStreamEvent::Depth { instrument, book } = depth_ev {
             assert_eq!(instrument, btc);
             assert_eq!(book.venue.as_str(), "binance");
-            assert!((book.fee_bps - 2.0).abs() < 1e-6);
+            assert!((book.maker_fee_bps - 2.0).abs() < 1e-6);
+            assert!((book.taker_fee_bps - 10.0).abs() < 1e-6);
+            assert!((book.fee_bps - 10.0).abs() < 1e-6);
             assert_eq!(book.latency_ms, 8);
             assert_eq!(book.bids.len(), 2);
             assert_eq!(book.asks.len(), 2);

@@ -713,6 +713,34 @@ impl GalerStorage {
     pub fn load_orchestrator_json(&self) -> GalerResult<Option<serde_json::Value>> {
         self.get_json("orchestrator:v1")
     }
+
+    /// Dedicated versioned `redb` persistence for bar-path `DecisionMemory` (`decision_ledger:v2`),
+    /// decoupled from `orchestrator:v1` chat history JSON.
+    pub fn save_decision_ledger_json(&self, state: &serde_json::Value) -> GalerResult<()> {
+        self.put_json("decision_ledger:v2", state)
+    }
+
+    pub fn load_decision_ledger_json(&self) -> GalerResult<Option<serde_json::Value>> {
+        self.get_json("decision_ledger:v2")
+    }
+
+    /// Dedicated versioned `redb` persistence for the fitted calibration model (`calibration_model:v1`).
+    pub fn save_calibration_model_json(&self, state: &serde_json::Value) -> GalerResult<()> {
+        self.put_json("calibration_model:v1", state)
+    }
+
+    pub fn load_calibration_model_json(&self) -> GalerResult<Option<serde_json::Value>> {
+        self.get_json("calibration_model:v1")
+    }
+
+    /// Dedicated versioned `redb` persistence for paired A/B `ShadowLedger` (`shadow_ledger:v1`).
+    pub fn save_shadow_ledger_json(&self, state: &serde_json::Value) -> GalerResult<()> {
+        self.put_json("shadow_ledger:v1", state)
+    }
+
+    pub fn load_shadow_ledger_json(&self) -> GalerResult<Option<serde_json::Value>> {
+        self.get_json("shadow_ledger:v1")
+    }
 }
 
 #[cfg(test)]
@@ -758,6 +786,18 @@ mod tests {
         storage.save_orchestrator_json(&state).unwrap();
         let loaded = storage.load_orchestrator_json().unwrap().unwrap();
         assert_eq!(loaded, state);
+
+        // Dedicated decoupled quant ledger / calibration / shadow keys
+        let dl = serde_json::json!({ "version": 2, "records": [] });
+        let cal = serde_json::json!({ "version": 1, "platt_a": 1.0, "platt_b": 0.0 });
+        let sh = serde_json::json!({ "records": [], "next_seq": 1 });
+        storage.save_decision_ledger_json(&dl).unwrap();
+        storage.save_calibration_model_json(&cal).unwrap();
+        storage.save_shadow_ledger_json(&sh).unwrap();
+        assert_eq!(storage.load_decision_ledger_json().unwrap().unwrap(), dl);
+        assert_eq!(storage.load_calibration_model_json().unwrap().unwrap(), cal);
+        assert_eq!(storage.load_shadow_ledger_json().unwrap().unwrap(), sh);
+        assert_eq!(storage.load_orchestrator_json().unwrap().unwrap(), state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

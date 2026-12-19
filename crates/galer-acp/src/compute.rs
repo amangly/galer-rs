@@ -3426,7 +3426,7 @@ pub fn compute_position_size(
 /// Quantitative market regime classification & suggested strategy family.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegimeDetectionReport {
-    /// `"trending_bull"` | `"trending_bear"` | `"range_compression"` | `"vol_expansion"` | `"exhaustion"`
+    /// Legacy-compatible label (`"trending_bull"` | `"trending_bear"` | `"range_compression"` | `"vol_expansion"` | `"exhaustion"`).
     pub regime: String,
     /// Confidence in `0.0..=100.0`.
     pub confidence: f64,
@@ -3439,10 +3439,192 @@ pub struct RegimeDetectionReport {
     pub nbbo_imbalance: Option<f64>,
     pub suggested_strategy_family: String,
     pub rationale: Vec<String>,
+    /// 3-Axis canonical regime matrix state:
+    /// `"TrendUp"` | `"TrendDown"` | `"MeanRevertRange"` | `"SqueezeCompression"` | `"HighVolChop"` | `"ExhaustionClimax"`.
+    #[serde(default)]
+    pub matrix_regime: String,
+    #[serde(default)]
+    pub kaufman_er: Option<f64>,
+    #[serde(default)]
+    pub choppiness_index: Option<f64>,
+    #[serde(default)]
+    pub garman_klass_vol_pct: Option<f64>,
+    #[serde(default)]
+    pub variance_ratio: Option<f64>,
+    #[serde(default)]
+    pub rvol: Option<f64>,
+    /// True in `HighVolChop` or un-released `SqueezeCompression` (forces selective `WAIT`).
+    #[serde(default)]
+    pub force_wait: bool,
+    /// True in `MeanRevertRange` / `ExhaustionClimax` (zeroes out trend-chasing weights).
+    #[serde(default)]
+    pub zero_trend_chasing: bool,
 }
 
-/// Classifies the current market regime from OHLCV indicators, realized volatility ratio,
-/// Bollinger-vs-Keltner squeeze state, and optional multi-venue NBBO spread/imbalance.
+/// Pure-Rust Kaufman Efficiency Ratio over `period` bars in `[0, 1]`.
+pub fn kaufman_er_bars(bars: &[Bar], period: usize) -> Option<f64> {
+    if period == 0 || bars.len() <= period {
+        return None;
+    }
+    let end = bars.len().saturating_sub(1);
+    let start = end.saturating_sub(period);
+    let c_end = bars.get(end)?.close;
+    let c_start = bars.get(start)?.close;
+    if !c_end.is_finite() || !c_start.is_finite() {
+        return None;
+    }
+    let direction = (c_end - c_start).abs();
+    let mut volatility = 0.0_f64;
+    for i in (start + 1)..=end {
+        if let (Some(prev), Some(curr)) = (bars.get(i.saturating_sub(1)), bars.get(i)) {
+            let diff = (curr.close - prev.close).abs();
+            if diff.is_finite() {
+                volatility += diff;
+            }
+        }
+    }
+    if volatility <= 1e-12 {
+        Some(0.0)
+    } else {
+        Some((direction / volatility).clamp(0.0, 1.0))
+    }
+}
+
+/// Pure-Rust Choppiness Index over `period` bars in `[0, 100]` (`>61.8` choppy, `<38.2` trending).
+pub fn choppiness_index_bars(bars: &[Bar], period: usize) -> Option<f64> {
+    if period < 2 || bars.len() <= period {
+        return None;
+    }
+    let end = bars.len().saturating_sub(1);
+    let start = end.saturating_sub(period.saturating_sub(1));
+    let mut sum_tr = 0.0_f64;
+    let mut max_h = f64::NEG_INFINITY;
+    let mut min_l = f64::INFINITY;
+    for i in start..=end {
+        let b = bars.get(i)?;
+        let prev_close = bars
+            .get(i.saturating_sub(1))
+            .map_or(b.open, |p| p.close);
+        let tr = (b.high - b.low)
+            .max((b.high - prev_close).abs())
+            .max((b.low - prev_close).abs());
+        if tr.is_finite() && tr > 0.0 {
+            sum_tr += tr;
+        }
+        if b.high.is_finite() && b.high > max_h {
+            max_h = b.high;
+        }
+        if b.low.is_finite() && b.low < min_l {
+            min_l = b.low;
+        }
+    }
+    let span = max_h - min_l;
+    if span <= 1e-12 || sum_tr <= 1e-12 {
+        return Some(100.0);
+    }
+    let ratio = (sum_tr / span).max(1.0);
+    let denom = (period as f64).log10();
+    if denom <= 1e-12 {
+        return None;
+    }
+    Some((100.0 * ratio.log10() / denom).clamp(0.0, 100.0))
+}
+
+/// Pure-Rust Garman-Klass OHLC realized volatility rolling percentile in `[0, 100]`.
+pub fn garman_klass_vol_percentile_bars(bars: &[Bar], period: usize, window: usize) -> Option<f64> {
+    if period < 2 || bars.len() < period {
+        return None;
+    }
+    let ln2_term = 2.0 * std::f64::consts::LN_2 - 1.0;
+    let mut gk_var = Vec::with_capacity(bars.len());
+    for b in bars {
+        if b.open > 0.0 && b.high > 0.0 && b.low > 0.0 && b.close > 0.0 && b.high >= b.low {
+            let hl = (b.high / b.low).ln();
+            let co = (b.close / b.open).ln();
+            let v = (0.5 * hl * hl - ln2_term * co * co).max(0.0);
+            gk_var.push(if v.is_finite() { v } else { 0.0 });
+        } else {
+            gk_var.push(0.0);
+        }
+    }
+    let mut vols = Vec::new();
+    for end in (period - 1)..gk_var.len() {
+        let start = end.saturating_sub(period - 1);
+        let slice = gk_var.get(start..=end)?;
+        let mean_v = slice.iter().sum::<f64>() / (period as f64);
+        vols.push(mean_v.max(0.0).sqrt());
+    }
+    let current = *vols.last()?;
+    let lookback_start = vols.len().saturating_sub(window.max(5));
+    let hist = vols.get(lookback_start..)?;
+    if hist.is_empty() {
+        return None;
+    }
+    let le = hist.iter().filter(|&&v| v <= current + 1e-12).count();
+    Some(((le as f64) / (hist.len() as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Pure-Rust Lo-MacKinlay Variance Ratio `VR(q)` over `window` bars (`>1.1` trending, `<0.9` mean-reverting).
+pub fn variance_ratio_bars(bars: &[Bar], q: usize, window: usize) -> Option<f64> {
+    if q < 2 || bars.len() < q.saturating_add(8) {
+        return None;
+    }
+    let start = bars.len().saturating_sub(window.max(q.saturating_mul(4)));
+    let slice = bars.get(start..)?;
+    let log_closes: Vec<f64> = slice
+        .iter()
+        .filter_map(|b| (b.close.is_finite() && b.close > 0.0).then_some(b.close.ln()))
+        .collect();
+    if log_closes.len() <= q.saturating_add(4) {
+        return None;
+    }
+    let r1: Vec<f64> = log_closes
+        .windows(2)
+        .filter_map(|w| Some(w.get(1)? - w.first()?))
+        .collect();
+    let rq: Vec<f64> = (q..log_closes.len())
+        .filter_map(|i| Some(log_closes.get(i)? - log_closes.get(i.saturating_sub(q))?))
+        .collect();
+    let s1 = sample_std(&r1)?;
+    let sq = sample_std(&rq)?;
+    let var1 = s1 * s1;
+    let varq = sq * sq;
+    if var1 <= 1e-18 {
+        return None;
+    }
+    Some((varq / ((q as f64) * var1)).clamp(0.0, 5.0))
+}
+
+/// Relative volume `bar.volume / SMA(volume, period)` on the latest bar.
+pub fn relative_volume_bars(bars: &[Bar], period: usize) -> Option<f64> {
+    if period == 0 || bars.len() < 2 {
+        return None;
+    }
+    let last_vol = bars.last()?.volume;
+    if !last_vol.is_finite() || last_vol < 0.0 {
+        return None;
+    }
+    let end = bars.len().saturating_sub(1);
+    let start = end.saturating_sub(period);
+    let prev = bars.get(start..end)?;
+    if prev.is_empty() {
+        return None;
+    }
+    let avg = prev
+        .iter()
+        .map(|b| if b.volume.is_finite() && b.volume > 0.0 { b.volume } else { 0.0 })
+        .sum::<f64>()
+        / (prev.len() as f64);
+    if avg <= 1e-12 {
+        None
+    } else {
+        Some((last_vol / avg).clamp(0.0, 20.0))
+    }
+}
+
+/// Classifies the current market regime using the 3-Axis Regime Matrix (Trend Efficiency via
+/// Kaufman ER + Choppiness + Variance Ratio + AND-gated ADX, Volatility via Garman-Klass
+/// percentile & VolRatio, Compression via BB/KC Squeeze & RVOL release) with 2-bar hysteresis.
 pub fn compute_regime_detection(
     bars: &[Bar],
     nbbo_spread_bps: Option<f64>,
@@ -3464,19 +3646,40 @@ pub fn compute_regime_detection(
             rsi14: None,
             nbbo_spread_bps,
             nbbo_imbalance,
-            suggested_strategy_family: "Wait / Observational Small-Size Mean-Reversion".to_owned(),
+            suggested_strategy_family: "Wait / Insufficient History (< 20 bars)".to_owned(),
             rationale,
+            matrix_regime: "MeanRevertRange".to_owned(),
+            kaufman_er: None,
+            choppiness_index: None,
+            garman_klass_vol_pct: None,
+            variance_ratio: None,
+            rvol: None,
+            force_wait: true,
+            zero_trend_chasing: true,
         };
     }
 
     let close = bars.last().map_or(0.0, |b| b.close);
-    let ema20 = last_some(&ema(bars, 20));
-    let ema50 = last_some(&ema(bars, 50));
+    let ema20_s = ema(bars, 20);
+    let ema50_s = ema(bars, 50);
+    let ema20 = last_some(&ema20_s);
+    let ema50 = last_some(&ema50_s);
     let rsi14 = last_some(&rsi(bars, 14));
     let (adx_s, pdi_s, mdi_s) = adx(bars, 14);
     let adx14 = last_some(&adx_s);
+    let prev_adx14 = adx_s
+        .get(adx_s.len().saturating_sub(2))
+        .copied()
+        .flatten();
     let pdi14 = last_some(&pdi_s);
     let mdi14 = last_some(&mdi_s);
+
+    let er_val = last_some(&galer_indicators::kaufman_er_bars(bars, 20));
+    let chop_val = last_some(&galer_indicators::choppiness_index_bars(bars, 14));
+    let gk_series = galer_indicators::garman_klass_vol_bars(bars, 14);
+    let gk_vol_pct = galer_indicators::rolling_percentile_rank(&gk_series, 100);
+    let vr4_val = galer_indicators::lo_mackinlay_variance_ratio_bars(bars, 4, 80);
+    let rvol_val = last_some(&galer_indicators::relative_volume_bars(bars, 20));
 
     let closes_opt: Vec<Option<f64>> = bars
         .iter()
@@ -3522,6 +3725,9 @@ pub fn compute_regime_detection(
         _ => false,
     };
     let squeeze_active = ttm_squeeze || (bw_low_pct && bb_bandwidth_pct.is_some_and(|b| b < 5.0));
+    let squeeze_released = squeeze_active
+        && rvol_val.is_some_and(|rv| rv >= 1.5)
+        && (bb_up.is_some_and(|u| close > u) || bb_lo.is_some_and(|l| close < l));
 
     let closes: Vec<f64> = bars
         .iter()
@@ -3552,6 +3758,28 @@ pub fn compute_regime_detection(
         (Some(e20), None) => close < e20,
         _ => false,
     };
+    // 2-bar hysteresis confirmation for directional EMA alignment
+    let prev_close = bars
+        .get(bars.len().saturating_sub(2))
+        .map_or(close, |b| b.close);
+    let prev_ema20 = ema20_s
+        .get(ema20_s.len().saturating_sub(2))
+        .copied()
+        .flatten();
+    let prev_ema50 = ema50_s
+        .get(ema50_s.len().saturating_sub(2))
+        .copied()
+        .flatten();
+    let prev_bull_stack = match (prev_ema20, prev_ema50) {
+        (Some(e20), Some(e50)) => prev_close > e20 && e20 > e50,
+        (Some(e20), None) => prev_close > e20,
+        _ => bull_stack,
+    };
+    let prev_bear_stack = match (prev_ema20, prev_ema50) {
+        (Some(e20), Some(e50)) => prev_close < e20 && e20 < e50,
+        (Some(e20), None) => prev_close < e20,
+        _ => bear_stack,
+    };
     let bull_di = match (pdi14, mdi14) {
         (Some(p), Some(m)) => p > m,
         _ => false,
@@ -3562,9 +3790,20 @@ pub fn compute_regime_detection(
     };
 
     let adx_val = adx14.unwrap_or(18.0);
+    let prev_adx_val = prev_adx14.unwrap_or(adx_val);
     let vr_val = vol_ratio.unwrap_or(1.0);
     let rsi_val = rsi14.unwrap_or(50.0);
+    let er_num = er_val.unwrap_or(0.30);
+    let chop_num = chop_val.unwrap_or(50.0);
+    let gk_num = gk_vol_pct.unwrap_or(50.0);
+    let vr4_num = vr4_val.unwrap_or(1.0);
     let spread_stress = nbbo_spread_bps.is_some_and(|s| s >= 15.0);
+
+    // 2-bar hysteresis AND-gated trend strength (eliminates ADX=11 chop mislabeled as trending!)
+    let adx_trending_2bar = adx_val >= 22.0 && prev_adx_val >= 20.0;
+    let trend_efficiency_ok = er_num >= 0.25 && chop_num <= 58.0 && vr4_num >= 0.80;
+    let high_vol_chop_cond = (vr_val >= 1.45 || gk_num >= 82.0 || spread_stress)
+        && (!adx_trending_2bar || chop_num >= 58.0 || er_num < 0.22);
 
     let overbought_exhaust = rsi_val >= 78.0
         && ema20.is_some_and(|e| close > e)
@@ -3573,107 +3812,138 @@ pub fn compute_regime_detection(
         && ema20.is_some_and(|e| close < e)
         && (bb_pct_b.is_some_and(|b| b <= 0.05) || vr_val >= 1.3);
 
-    let (regime, mut conf, strategy) = if overbought_exhaust || oversold_exhaust {
-        rationale.push(format!(
-            "Extreme RSI({rsi_val:.1}) with Bollinger band stretch signals trend exhaustion."
-        ));
-        (
-            "exhaustion",
-            72.0 + ((rsi_val - 50.0).abs() - 25.0).max(0.0) * 0.8,
-            "Mean-Reversion Fade / Trailing Profit-Lock",
-        )
-    } else if squeeze_active && adx_val < 22.0 && vr_val < 1.15 {
-        rationale.push(format!(
-            "Bollinger squeeze active (BW {:.2}%, ADX {:.1}, VolRatio {:.2}x).",
-            bb_bandwidth_pct.unwrap_or(0.0),
-            adx_val,
-            vr_val
-        ));
-        (
-            "range_compression",
-            68.0 + (22.0 - adx_val).max(0.0) * 1.1,
-            "Volatility Breakout / Squeeze Expansion",
-        )
-    } else if (vr_val >= 1.45 || spread_stress) && (!(bull_stack || bear_stack) || adx_val < 25.0) {
-        rationale.push(format!(
-            "Realized volatility expanding ({vr_val:.2}x baseline) without clean directional stack."
-        ));
-        (
-            "vol_expansion",
-            66.0 + ((vr_val - 1.2).max(0.0) * 20.0).min(24.0),
-            "Reduced-Size Volatility-Adjusted Breakout / Defensive Hedging",
-        )
-    } else if bull_stack || (adx_val >= 22.0 && bull_di && ema20.is_some_and(|e| close > e)) {
-        let mut c = 62.0;
-        if bull_stack {
-            c += 14.0;
-            rationale.push("Bullish EMA alignment (Close > EMA20 > EMA50).".to_owned());
-        }
-        if adx_val >= 25.0 {
-            c += ((adx_val - 20.0) * 0.7).min(15.0);
-            rationale.push(format!("ADX(14) {adx_val:.1} confirms directional trend strength."));
-        }
-        if bull_di {
-            c += 5.0;
-        }
-        if nbbo_imbalance.is_some_and(|imb| imb > 0.1) {
-            c += 4.0;
-            rationale.push("Positive NBBO order-book bid imbalance supports upside flow.".to_owned());
-        }
-        (
-            "trending_bull",
-            c,
-            "Trend-Following Pullback / EMA-Supertrend Continuation",
-        )
-    } else if bear_stack || (adx_val >= 22.0 && bear_di && ema20.is_some_and(|e| close < e)) {
-        let mut c = 62.0;
-        if bear_stack {
-            c += 14.0;
-            rationale.push("Bearish EMA alignment (Close < EMA20 < EMA50).".to_owned());
-        }
-        if adx_val >= 25.0 {
-            c += ((adx_val - 20.0) * 0.7).min(15.0);
-            rationale.push(format!("ADX(14) {adx_val:.1} confirms bearish directional strength."));
-        }
-        if bear_di {
-            c += 5.0;
-        }
-        if nbbo_imbalance.is_some_and(|imb| imb < -0.1) {
-            c += 4.0;
-            rationale.push("Negative NBBO offer imbalance confirms supply pressure.".to_owned());
-        }
-        (
-            "trending_bear",
-            c,
-            "Bearish Trend Continuation / Rally-Fade Short",
-        )
-    } else if adx_val < 20.0 {
-        rationale.push(format!("Low ADX({adx_val:.1}) indicates non-trending range rotation."));
-        (
-            "range_compression",
-            58.0 + (20.0 - adx_val).max(0.0),
-            "Range Mean-Reversion / Pivot Fade",
-        )
-    } else if ema50.is_some_and(|e50| close >= e50) {
-        rationale.push("Mixed short-term structure above EMA50 with moderate trend strength.".to_owned());
-        (
-            "trending_bull",
-            52.0,
-            "Selective Pullback Accumulation",
-        )
-    } else {
-        rationale.push("Mixed short-term structure below EMA50 with moderate trend strength.".to_owned());
-        (
-            "trending_bear",
-            52.0,
-            "Defensive Bounce-Fade / Capital Preservation",
-        )
-    };
+    let (regime, matrix_regime, mut conf, strategy, force_wait, zero_trend_chasing) =
+        if overbought_exhaust || oversold_exhaust {
+            rationale.push(format!(
+                "Extreme RSI({rsi_val:.1}) with Bollinger band stretch signals exhaustion climax (trend chasing disabled)."
+            ));
+            (
+                "exhaustion",
+                "ExhaustionClimax",
+                72.0 + ((rsi_val - 50.0).abs() - 25.0).max(0.0) * 0.8,
+                "Tighten Stops / Counter-Move Fade Only on LTF CHoCH",
+                false,
+                true,
+            )
+        } else if high_vol_chop_cond {
+            rationale.push(format!(
+                "High-vol chop (VolRatio {vr_val:.2}x, GK-Vol p{gk_num:.0}, CHOP {chop_num:.1}, ER {er_num:.2}) — hard WAIT."
+            ));
+            (
+                "vol_expansion",
+                "HighVolChop",
+                66.0 + ((vr_val - 1.2).max(0.0) * 18.0).min(24.0),
+                "Hard WAIT — High-Volatility Whipsaw Regime",
+                true,
+                true,
+            )
+        } else if squeeze_active && !squeeze_released && adx_val < 24.0 {
+            rationale.push(format!(
+                "Squeeze compression active (BW {:.2}%, ADX {adx_val:.1}, RVOL {:.2}x < 1.5x release) — hold WAIT.",
+                bb_bandwidth_pct.unwrap_or(0.0),
+                rvol_val.unwrap_or(1.0)
+            ));
+            (
+                "range_compression",
+                "SqueezeCompression",
+                68.0 + (22.0 - adx_val).max(0.0) * 1.1,
+                "WAIT for Squeeze Release (Close Outside BB + RVOL >= 1.5x)",
+                true,
+                true,
+            )
+        } else if bull_stack && prev_bull_stack && adx_trending_2bar && bull_di && trend_efficiency_ok
+        {
+            let mut c = 62.0;
+            c += 12.0;
+            rationale.push(format!(
+                "AND-gated TrendUp: Close > EMA20 > EMA50 (2-bar confirmed), ADX {adx_val:.1}, ER {er_num:.2}, CHOP {chop_num:.1}."
+            ));
+            if adx_val >= 25.0 {
+                c += ((adx_val - 20.0) * 0.7).min(15.0);
+            }
+            if vr4_num > 1.05 {
+                c += 5.0;
+            }
+            if nbbo_imbalance.is_some_and(|imb| imb > 0.1) {
+                c += 4.0;
+                rationale.push("Positive NBBO bid imbalance supports upside continuation.".to_owned());
+            }
+            (
+                "trending_bull",
+                "TrendUp",
+                c,
+                "Trend-Following Pullback Limit / OB-VWAP Continuation",
+                false,
+                false,
+            )
+        } else if bear_stack && prev_bear_stack && adx_trending_2bar && bear_di && trend_efficiency_ok
+        {
+            let mut c = 62.0;
+            c += 12.0;
+            rationale.push(format!(
+                "AND-gated TrendDown: Close < EMA20 < EMA50 (2-bar confirmed), ADX {adx_val:.1}, ER {er_num:.2}, CHOP {chop_num:.1}."
+            ));
+            if adx_val >= 25.0 {
+                c += ((adx_val - 20.0) * 0.7).min(15.0);
+            }
+            if vr4_num > 1.05 {
+                c += 5.0;
+            }
+            if nbbo_imbalance.is_some_and(|imb| imb < -0.1) {
+                c += 4.0;
+                rationale.push("Negative NBBO offer imbalance confirms downside flow.".to_owned());
+            }
+            (
+                "trending_bear",
+                "TrendDown",
+                c,
+                "Bearish Trend Continuation / Pullback Rally-Fade Limit",
+                false,
+                false,
+            )
+        } else if squeeze_released {
+            let dir_bull = bb_up.is_some_and(|u| close > u) || bull_di;
+            rationale.push(format!(
+                "Squeeze breakout released with RVOL {:.2}x (>= 1.5x).",
+                rvol_val.unwrap_or(1.5)
+            ));
+            if dir_bull {
+                (
+                    "trending_bull",
+                    "TrendUp",
+                    72.0,
+                    "Squeeze Breakout Stop-Limit Expansion (Long)",
+                    false,
+                    false,
+                )
+            } else {
+                (
+                    "trending_bear",
+                    "TrendDown",
+                    72.0,
+                    "Squeeze Breakout Stop-Limit Expansion (Short)",
+                    false,
+                    false,
+                )
+            }
+        } else {
+            rationale.push(format!(
+                "Non-trending range rotation (ADX {adx_val:.1}, ER {er_num:.2}, CHOP {chop_num:.1}, VR4 {vr4_num:.2}) — trend chasing zeroed."
+            ));
+            (
+                "range_compression",
+                "MeanRevertRange",
+                56.0 + (22.0 - adx_val).clamp(0.0, 16.0),
+                "Mean-Reversion Range / VWAP-Sweep Limit Fade",
+                false,
+                true,
+            )
+        };
 
     if spread_stress {
         conf -= 8.0;
         rationale.push(format!(
-            "Elevated NBBO spread ({:.1} bps) reduces regime signal confidence.",
+            "Elevated NBBO spread ({:.1} bps) reduces regime confidence.",
             nbbo_spread_bps.unwrap_or(0.0)
         ));
     }
@@ -3690,6 +3960,14 @@ pub fn compute_regime_detection(
         nbbo_imbalance: nbbo_imbalance.map(|v| round_digits(v, 4)),
         suggested_strategy_family: strategy.to_owned(),
         rationale,
+        matrix_regime: matrix_regime.to_owned(),
+        kaufman_er: er_val.map(|v| round_digits(v, 3)),
+        choppiness_index: chop_val.map(|v| round_digits(v, 1)),
+        garman_klass_vol_pct: gk_vol_pct.map(|v| round_digits(v, 1)),
+        variance_ratio: vr4_val.map(|v| round_digits(v, 3)),
+        rvol: rvol_val.map(|v| round_digits(v, 2)),
+        force_wait,
+        zero_trend_chasing,
     }
 }
 
@@ -3704,7 +3982,8 @@ pub struct ScenarioCase {
     pub drivers: Vec<String>,
 }
 
-/// Structured Bull / Base / Bear scenario analysis with skew and pre-mortem cause.
+/// Structured Bull / Base / Bear scenario analysis with honest structural R-multiple,
+/// sweep-buffered stop distances, skew ratio, and pre-mortem cause.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioAnalysisReport {
     pub current_price: f64,
@@ -3717,25 +3996,93 @@ pub struct ScenarioAnalysisReport {
     /// Upside / downside implied move ratio (`> 1.0` favors long skew).
     pub skew_ratio: f64,
     pub pre_mortem_cause: String,
+    #[serde(default)]
+    pub bear_r_multiple: f64,
+    #[serde(default)]
+    pub bull_stop_price: f64,
+    #[serde(default)]
+    pub bear_stop_price: f64,
+    #[serde(default)]
+    pub stop_atr_multiple: f64,
+    #[serde(default)]
+    pub stop_too_wide: bool,
+    #[serde(default)]
+    pub sweep_buffer_beta: f64,
 }
 
-/// Builds structured Bull/Base/Bear targets, triggers, invalidations, R-multiple, skew ratio,
-/// and pre-mortem failure cause from bars and [`ExtendedReturnsRisk`].
+/// Unified single-source-of-truth trade execution geometry shared across `ScenarioAnalysisReport`,
+/// `ai_call_line`, `build_ai_decision_quiz`, `plan_swarm_predictive_tools`, `WorkflowQuestion`,
+/// `ShadowSignalInput`, and `DecisionRecord`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradeGeometryPlan {
+    /// `"PULLBACK_LIMIT"` | `"STOP_LIMIT"` | `"MARKET"` | `"WAIT"`
+    pub entry_kind: String,
+    pub direction: String, // "long" | "short" | "flat"
+    pub entry_price: f64,
+    pub stop_price: f64,
+    pub tp1_price: f64,
+    pub tp1_pct: f64,
+    /// Initial stop-ratchet upon TP1 hit (`-0.25R` staged breakeven).
+    pub staged_be_price: f64,
+    /// Full breakeven + round-trip fees ratchet triggered at `+1.5R`.
+    pub be_ratchet_price: f64,
+    pub tp2_price: f64,
+    pub trail_atr_dist: f64,
+    pub stop_distance: f64,
+    pub stop_atr_multiple: f64,
+    pub tp1_r_multiple: f64,
+    pub r_multiple: f64,
+    pub stop_too_wide: bool,
+    pub max_hold_bars: usize,
+    pub ttl_bars: usize,
+    pub anchor_reason: String,
+}
+
+/// Regime-scaled sweep liquidity buffer multiplier `beta` in `[0.35, 0.75]` times `ATR_14`.
+pub fn regime_sweep_buffer_beta(regime_hint: Option<&str>) -> f64 {
+    match regime_hint.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "highvolchop" | "high_vol_chop" | "vol_expansion" => 0.75,
+        "trendup" | "trenddown" | "trending_bull" | "trending_bear" => 0.50,
+        "squeezecompression" | "squeeze_compression" | "meanrevertrange" | "range_compression" => {
+            0.40
+        }
+        "exhaustionclimax" | "exhaustion" => 0.35,
+        _ => 0.50,
+    }
+}
+
+/// Builds structured Bull/Base/Bear targets, triggers, invalidations, honest structural R-multiple,
+/// skew ratio, and pre-mortem failure cause from bars and [`ExtendedReturnsRisk`].
 pub fn compute_scenario_analysis(
     bars: &[Bar],
     risk: &ExtendedReturnsRisk,
     stop_mult: f64,
     target_mult: f64,
 ) -> ScenarioAnalysisReport {
+    compute_scenario_analysis_detailed(bars, risk, stop_mult, target_mult, None, None)
+}
+
+/// Full structural scenario analysis with asset-aware spread noise floor (`max(3*spread, 0.5*ATR_14)`),
+/// regime-scaled sweep buffer `beta * ATR_14` (`0.35..=0.75`), `> 3.5 * ATR_14` wide-stop VETO flag,
+/// and **honest structural TP1** capped at nearest real opposing resistance/support/OB (NEVER
+/// tautologically inflated past resistance!).
+pub fn compute_scenario_analysis_detailed(
+    bars: &[Bar],
+    risk: &ExtendedReturnsRisk,
+    stop_mult: f64,
+    target_mult: f64,
+    spread_bps: Option<f64>,
+    regime_hint: Option<&str>,
+) -> ScenarioAnalysisReport {
     let close = bars.last().map_or(0.0, |b| b.close).max(0.0);
     let structure = compute_market_structure(bars);
     let fallback_atr = if structure.atr_14 > 0.0 {
         structure.atr_14
     } else {
-        close * 0.01
+        (close * 0.005).max(1e-6)
     };
     let atr_14 = last_some(&atr(bars, 14))
-        .filter(|&a| a > 0.0)
+        .filter(|&a| a.is_finite() && a > 0.0)
         .unwrap_or(fallback_atr);
 
     let s_mult = if stop_mult.is_finite() && stop_mult > 0.0 {
@@ -3748,31 +4095,159 @@ pub fn compute_scenario_analysis(
     } else {
         2.5
     };
-    let stop_distance = (atr_14 * s_mult).max(close * 0.006);
 
-    let res_px = structure
+    let beta = regime_sweep_buffer_beta(regime_hint);
+    let spread_px = spread_bps
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0.0, |bps| close * bps / 10_000.0);
+    // Asset-aware stop floor: replaces broken hardcoded `0.6%` floor (which broke FX/indices).
+    let min_stop_floor = (3.0 * spread_px)
+        .max(0.5 * atr_14)
+        .max(close * 1e-5)
+        .max(1e-6);
+
+    // Structural Bull SL: nearest swing low or bullish OB distal below close + sweep buffer `beta * ATR_14`.
+    let mut bull_struct_anchor: Option<f64> = None;
+    for p in structure.swing_lows.iter().rev() {
+        if p.price < close - 0.25 * atr_14 && (close - p.price) <= 3.2 * atr_14 {
+            bull_struct_anchor = Some(p.price);
+            break;
+        }
+    }
+    if let Some((_, _, ob_lo)) = structure.bull_ob
+        && ob_lo < close - 0.25 * atr_14
+        && (close - ob_lo) <= 3.2 * atr_14
+    {
+        bull_struct_anchor = Some(match bull_struct_anchor {
+            Some(cur) => cur.max(ob_lo),
+            None => ob_lo,
+        });
+    }
+    let bull_inval = bull_struct_anchor
+        .map_or_else(
+            || (close - atr_14 * s_mult).max(1e-6),
+            |lvl| (lvl - beta * atr_14).max(1e-6),
+        )
+        .min((close - min_stop_floor).max(1e-6))
+        .max(1e-6);
+    let bull_stop_dist = (close - bull_inval).max(min_stop_floor);
+
+    // Structural Bear SL: nearest swing high or bearish OB distal above close + sweep buffer `beta * ATR_14`.
+    let mut bear_struct_anchor: Option<f64> = None;
+    for p in structure.swing_highs.iter().rev() {
+        if p.price > close + 0.25 * atr_14 && (p.price - close) <= 3.2 * atr_14 {
+            bear_struct_anchor = Some(p.price);
+            break;
+        }
+    }
+    if let Some((_, ob_hi, _)) = structure.bear_ob
+        && ob_hi > close + 0.25 * atr_14
+        && (ob_hi - close) <= 3.2 * atr_14
+    {
+        bear_struct_anchor = Some(match bear_struct_anchor {
+            Some(cur) => cur.min(ob_hi),
+            None => ob_hi,
+        });
+    }
+    let bear_inval = bear_struct_anchor
+        .map_or_else(
+            || close + atr_14 * s_mult,
+            |lvl| lvl + beta * atr_14,
+        )
+        .max(close + min_stop_floor);
+    let bear_stop_dist = (bear_inval - close).max(min_stop_floor);
+
+    let stop_distance = bull_stop_dist;
+    let stop_atr_multiple = if atr_14 > 1e-12 {
+        round_digits(stop_distance / atr_14, 2)
+    } else {
+        s_mult
+    };
+    let stop_too_wide = bull_stop_dist > 3.5 * atr_14;
+
+    // Collect real structural resistance levels strictly above close (for honest Bull TP1 cap).
+    let mut overhead_resistances: Vec<f64> = structure
         .swing_highs
         .iter()
-        .rev()
-        .find(|p| p.price >= close * 0.999)
+        .filter(|p| p.price > close + 0.1 * atr_14)
         .map(|p| p.price)
-        .or_else(|| structure.period_high.map(|p| p.price))
-        .unwrap_or(close + stop_distance);
-    let sup_px = structure
+        .collect();
+    if let Some((_, _, ob_lo)) = structure.bear_ob
+        && ob_lo > close + 0.1 * atr_14
+    {
+        overhead_resistances.push(ob_lo);
+    }
+    if let Some((_, _, fvg_lo)) = structure.bear_fvg
+        && fvg_lo > close + 0.1 * atr_14
+    {
+        overhead_resistances.push(fvg_lo);
+    }
+    if let Some(ph) = structure.period_high
+        && ph.price > close + 0.1 * atr_14
+    {
+        overhead_resistances.push(ph.price);
+    }
+    let nearest_res = overhead_resistances
+        .iter()
+        .copied()
+        .filter(|p| p.is_finite() && *p > close)
+        .fold(None::<f64>, |acc, p| {
+            Some(acc.map_or(p, |cur| cur.min(p)))
+        });
+
+    // Collect real structural support levels strictly below close (for honest Bear TP1 cap).
+    let mut underlying_supports: Vec<f64> = structure
         .swing_lows
         .iter()
-        .rev()
-        .find(|p| p.price <= close * 1.001)
+        .filter(|p| p.price < close - 0.1 * atr_14)
         .map(|p| p.price)
-        .or_else(|| structure.period_low.map(|p| p.price))
-        .unwrap_or((close - stop_distance).max(0.01));
+        .collect();
+    if let Some((_, ob_hi, _)) = structure.bull_ob
+        && ob_hi < close - 0.1 * atr_14
+    {
+        underlying_supports.push(ob_hi);
+    }
+    if let Some((_, fvg_hi, _)) = structure.bull_fvg
+        && fvg_hi < close - 0.1 * atr_14
+    {
+        underlying_supports.push(fvg_hi);
+    }
+    if let Some(pl) = structure.period_low
+        && pl.price < close - 0.1 * atr_14
+    {
+        underlying_supports.push(pl.price);
+    }
+    let nearest_sup = underlying_supports
+        .iter()
+        .copied()
+        .filter(|p| p.is_finite() && *p > 0.0 && *p < close)
+        .fold(None::<f64>, |acc, p| {
+            Some(acc.map_or(p, |cur| cur.max(p)))
+        });
 
-    let bull_target = (close + stop_distance * t_mult).max(res_px + atr_14);
-    let bull_inval = (close - stop_distance).max(0.01);
-    let bear_target = (close - stop_distance * t_mult)
-        .min((sup_px - atr_14).max(0.01))
-        .max(0.01);
-    let bear_inval = close + stop_distance;
+    let res_px = nearest_res
+        .or_else(|| structure.period_high.map(|p| p.price))
+        .unwrap_or(close + stop_distance);
+    let sup_px = nearest_sup
+        .or_else(|| structure.period_low.map(|p| p.price))
+        .unwrap_or((close - bear_stop_dist).max(1e-6));
+
+    // HONEST structural TP1: cap at nearest real resistance/support/opposing OB BEFORE checking R:R!
+    // NEVER inflate TP past resistance via `.max(res_px + atr_14)`.
+    let nominal_bull_target = close + bull_stop_dist * t_mult;
+    let bull_target = match nearest_res {
+        Some(r) if r < nominal_bull_target => {
+            (r - 0.05 * atr_14).max(close + 0.05 * atr_14)
+        }
+        _ => nominal_bull_target,
+    };
+    let nominal_bear_target = (close - bear_stop_dist * t_mult).max(1e-6);
+    let bear_target = match nearest_sup {
+        Some(s) if s > nominal_bear_target => {
+            (s + 0.05 * atr_14).min((close - 0.05 * atr_14).max(1e-6)).max(1e-6)
+        }
+        _ => nominal_bear_target,
+    };
     let base_target = 0.5 * (res_px + sup_px);
 
     let pct_move = |px: f64| -> f64 {
@@ -3785,8 +4260,13 @@ pub fn compute_scenario_analysis(
 
     let bull_upside = (bull_target - close).max(0.0);
     let bear_downside = (close - bear_target).max(0.0);
-    let r_multiple = if stop_distance > 1e-12 {
-        round_digits(bull_upside / stop_distance, 2)
+    let r_multiple = if bull_stop_dist > 1e-12 {
+        round_digits(bull_upside / bull_stop_dist, 2)
+    } else {
+        0.0
+    };
+    let bear_r_multiple = if bear_stop_dist > 1e-12 {
+        round_digits(bear_downside / bear_stop_dist, 2)
     } else {
         0.0
     };
@@ -3798,7 +4278,7 @@ pub fn compute_scenario_analysis(
 
     let pre_mortem_cause = if risk.split_like_warning {
         format!(
-            "Unadjusted split/gap anomaly or flash-crash discontinuity gaps straight through stop ${bull_inval:.2} before liquidity recovers."
+            "Unadjusted split/gap anomaly or flash-crash discontinuity gaps straight through stop ${bull_inval:.4} before liquidity recovers."
         )
     } else if risk.var_95_bar_pct.is_some_and(|v| v >= 3.5)
         || risk
@@ -3812,42 +4292,60 @@ pub fn compute_scenario_analysis(
         )
     } else {
         format!(
-            "Failed breakout above swing resistance ${res_px:.2} traps late momentum longs and sweeps stops below ${bull_inval:.2} toward ${bear_target:.2}."
+            "Rejection at nearest structural resistance ${res_px:.2} traps late longs and sweeps buffered stops below ${bull_inval:.2} toward ${bear_target:.2}."
         )
     };
 
     let bull = ScenarioCase {
         name: "Bull".to_owned(),
-        target_price: round_digits(bull_target, 4),
+        target_price: round_digits(bull_target, 5),
         implied_move_pct: pct_move(bull_target),
-        trigger: format!("Confirmed close above swing resistance ${res_px:.2} with expanding volume"),
-        invalidation: format!("Close below ATR risk stop ${bull_inval:.2}"),
+        trigger: format!(
+            "Pullback defense above ${bull_inval:.4} targeting structural resistance ${res_px:.4}"
+        ),
+        invalidation: format!(
+            "Sweep-buffered structural stop at ${bull_inval:.4} ({:.2}x ATR)",
+            stop_atr_multiple
+        ),
         drivers: vec![
-            format!("Breakout extension {:.1}x stop distance above ${close:.2}", t_mult),
-            format!("Structural resistance clearance at ${res_px:.2}"),
+            format!(
+                "Honest structural target ${bull_target:.4} ({r_multiple:.2}R capped at real resistance)"
+            ),
+            format!("Nearest overhead barrier at ${res_px:.4}"),
         ],
     };
 
     let base = ScenarioCase {
         name: "Base".to_owned(),
-        target_price: round_digits(base_target, 4),
+        target_price: round_digits(base_target, 5),
         implied_move_pct: pct_move(base_target),
-        trigger: format!("Range-bound rotation inside [${sup_px:.2}, ${res_px:.2}]"),
-        invalidation: format!("Sustained breakout outside [${sup_px:.2}, ${res_px:.2}]"),
+        trigger: format!("Range-bound rotation inside [${sup_px:.4}, ${res_px:.4}]"),
+        invalidation: format!("Sustained breakout outside [${sup_px:.4}, ${res_px:.4}]"),
         drivers: vec![
-            format!("Mean reversion toward pivot midpoint ${base_target:.2}"),
-            format!("Observed window volatility {}", risk.volatility_pct.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}%"))),
+            format!("Mean reversion toward pivot midpoint ${base_target:.4}"),
+            format!(
+                "Observed window volatility {}",
+                risk.volatility_pct
+                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1}%"))
+            ),
         ],
     };
 
     let bear = ScenarioCase {
         name: "Bear".to_owned(),
-        target_price: round_digits(bear_target, 4),
+        target_price: round_digits(bear_target, 5),
         implied_move_pct: pct_move(bear_target),
-        trigger: format!("Loss of structural support ${sup_px:.2} on rising downside momentum"),
-        invalidation: format!("Reclaim above ${bear_inval:.2}"),
+        trigger: format!(
+            "Rejection below ${bear_inval:.4} targeting structural support ${sup_px:.4}"
+        ),
+        invalidation: format!(
+            "Sweep-buffered structural stop at ${bear_inval:.4} ({:.2}x ATR)",
+            if atr_14 > 1e-12 { bear_stop_dist / atr_14 } else { s_mult }
+        ),
         drivers: vec![
-            format!("Breakdown extension below ${sup_px:.2} toward ${bear_target:.2}"),
+            format!(
+                "Honest structural target ${bear_target:.4} ({bear_r_multiple:.2}R capped at real support)"
+            ),
             format!(
                 "Observed 95% CVaR {}",
                 risk.cvar_95_bar_pct
@@ -3857,16 +4355,352 @@ pub fn compute_scenario_analysis(
     };
 
     ScenarioAnalysisReport {
-        current_price: round_digits(close, 4),
-        atr_14: round_digits(atr_14, 4),
-        stop_distance: round_digits(stop_distance, 4),
+        current_price: round_digits(close, 5),
+        atr_14: round_digits(atr_14, 5),
+        stop_distance: round_digits(stop_distance, 5),
         bull,
         base,
         bear,
         r_multiple,
         skew_ratio,
         pre_mortem_cause,
+        bear_r_multiple,
+        bull_stop_price: round_digits(bull_inval, 5),
+        bear_stop_price: round_digits(bear_inval, 5),
+        stop_atr_multiple,
+        stop_too_wide,
+        sweep_buffer_beta: beta,
     }
+}
+
+/// Computes a regime-adaptive Pullback Limit (or Squeeze Stop-Limit) entry + sweep-buffered SL +
+/// scaled exit plan (`TP1` at `1.0..1.2R` capped at structural barrier, staged BE `-0.25R -> BE+fees @ +1.5R`,
+/// `TP2` runner, `2.0 * ATR_14` Chandelier trail, `max_hold_bars` time-stop).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_trade_geometry_plan(
+    bars: &[Bar],
+    scenario: &ScenarioAnalysisReport,
+    regime: &RegimeDetectionReport,
+    direction_is_long: Option<bool>,
+    microprice: Option<f64>,
+    vwap_price: Option<f64>,
+    spread_bps: Option<f64>,
+    round_trip_fee_bps: f64,
+    timeframe: &str,
+) -> TradeGeometryPlan {
+    let close = scenario.current_price.max(1e-6);
+    let atr_14 = scenario.atr_14.max(close * 1e-4).max(1e-6);
+    let structure = compute_market_structure(bars);
+    let ref_px = microprice
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(close);
+    let spread_px = spread_bps
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(0.0, |bps| ref_px * bps / 10_000.0);
+    let min_stop_floor = (3.0 * spread_px).max(0.5 * atr_14).max(ref_px * 1e-5);
+    let max_hold_bars = match timeframe {
+        "1m" | "5m" => 24,
+        "15m" | "30m" => 20,
+        "1h" | "4h" => 18,
+        _ => 15,
+    };
+    let ttl_bars = match timeframe {
+        "1m" | "5m" => 10,
+        "15m" | "30m" => 8,
+        _ => 6,
+    };
+
+    let Some(is_long) = direction_is_long else {
+        return TradeGeometryPlan {
+            entry_kind: "WAIT".to_owned(),
+            direction: "flat".to_owned(),
+            entry_price: round_digits(ref_px, 5),
+            stop_price: round_digits(scenario.bull_stop_price, 5),
+            tp1_price: round_digits(scenario.bull.target_price, 5),
+            tp1_pct: 0.50,
+            staged_be_price: round_digits(ref_px, 5),
+            be_ratchet_price: round_digits(ref_px, 5),
+            tp2_price: round_digits(scenario.bull.target_price, 5),
+            trail_atr_dist: round_digits(2.0 * atr_14, 5),
+            stop_distance: round_digits(scenario.stop_distance, 5),
+            stop_atr_multiple: scenario.stop_atr_multiple,
+            tp1_r_multiple: 0.0,
+            r_multiple: scenario.r_multiple,
+            stop_too_wide: scenario.stop_too_wide,
+            max_hold_bars,
+            ttl_bars,
+            anchor_reason: "Stay flat — waiting for positive calibrated edge & clean regime"
+                .to_owned(),
+        };
+    };
+
+    let is_squeeze_breakout = regime.squeeze_active
+        && !regime.force_wait
+        && (regime.matrix_regime == "TrendUp" || regime.matrix_regime == "TrendDown");
+
+    // Candidate pullback anchors within [0.30 * ATR, 0.80 * ATR] favorable to entry
+    let min_pb = 0.30 * atr_14;
+    let max_pb = 0.80 * atr_14;
+    let mut best_anchor: Option<(f64, String)> = None;
+    let mut consider = |px: f64, label: &str| {
+        if !px.is_finite() || px <= 0.0 {
+            return;
+        }
+        let dist = if is_long { ref_px - px } else { px - ref_px };
+        if dist >= min_pb && dist <= max_pb {
+            let closer = best_anchor
+                .as_ref()
+                .is_none_or(|(cur, _)| (ref_px - px).abs() < (ref_px - *cur).abs());
+            if closer {
+                best_anchor = Some((px, label.to_owned()));
+            }
+        }
+    };
+
+    if is_long {
+        if let Some((_, ob_hi, _)) = structure.bull_ob {
+            consider(ob_hi, "Fresh Demand OB Proximal");
+        }
+        if let Some((_, fvg_hi, _)) = structure.bull_fvg {
+            consider(fvg_hi, "Unfilled Bull FVG Edge");
+        }
+        if let Some(vw) = vwap_price {
+            consider(vw, "Session VWAP");
+        }
+        if let Some(e20) = last_some(&ema(bars, 20)) {
+            consider(e20, "EMA20 Pullback");
+        }
+    } else {
+        if let Some((_, _, ob_lo)) = structure.bear_ob {
+            consider(ob_lo, "Fresh Supply OB Proximal");
+        }
+        if let Some((_, _, fvg_lo)) = structure.bear_fvg {
+            consider(fvg_lo, "Unfilled Bear FVG Edge");
+        }
+        if let Some(vw) = vwap_price {
+            consider(vw, "Session VWAP");
+        }
+        if let Some(e20) = last_some(&ema(bars, 20)) {
+            consider(e20, "EMA20 Pullback");
+        }
+    }
+
+    let (entry_kind, entry_price, anchor_reason) = if is_squeeze_breakout {
+        let trig = if is_long {
+            ref_px + 0.15 * atr_14
+        } else {
+            (ref_px - 0.15 * atr_14).max(1e-6)
+        };
+        (
+            "STOP_LIMIT".to_owned(),
+            trig,
+            "Squeeze Release Stop-Limit (+0.15 ATR trigger)".to_owned(),
+        )
+    } else if let Some((px, lbl)) = best_anchor {
+        (
+            "PULLBACK_LIMIT".to_owned(),
+            px,
+            format!("Post-Only Pullback Limit @ {lbl}"),
+        )
+    } else {
+        // Default disciplined pullback 0.35 ATR inside microprice
+        let px = if is_long {
+            (ref_px - 0.35 * atr_14).max(1e-6)
+        } else {
+            ref_px + 0.35 * atr_14
+        };
+        (
+            "PULLBACK_LIMIT".to_owned(),
+            px,
+            "Post-Only Pullback Limit (0.35 ATR inside microprice)".to_owned(),
+        )
+    };
+
+    let raw_sl = if is_long {
+        scenario
+            .bull_stop_price
+            .min((entry_price - min_stop_floor).max(1e-6))
+            .max(1e-6)
+    } else {
+        scenario.bear_stop_price.max(entry_price + min_stop_floor)
+    };
+    let stop_distance = (entry_price - raw_sl).abs().max(min_stop_floor);
+    let stop_atr_multiple = round_digits(stop_distance / atr_14, 2);
+    let stop_too_wide = stop_distance > 3.5 * atr_14;
+
+    // Honest structural target ceiling from ScenarioAnalysisReport (NEVER inflated past resistance!)
+    let struct_ceiling = if is_long {
+        scenario.bull.target_price.max(entry_price + 0.1 * atr_14)
+    } else {
+        scenario
+            .bear
+            .target_price
+            .min((entry_price - 0.1 * atr_14).max(1e-6))
+            .max(1e-6)
+    };
+
+    // Scaled Exit Plan: TP1 at 1.15R (capped at structural ceiling), TP2 runner at structural target
+    let nom_tp1 = if is_long {
+        entry_price + 1.15 * stop_distance
+    } else {
+        (entry_price - 1.15 * stop_distance).max(1e-6)
+    };
+    let tp1_price = if is_long {
+        nom_tp1.min(struct_ceiling)
+    } else {
+        nom_tp1.max(struct_ceiling)
+    };
+    let tp2_price = if is_long {
+        struct_ceiling.max(tp1_price)
+    } else {
+        struct_ceiling.min(tp1_price)
+    };
+
+    // Staged Breakeven: -0.25R on TP1 hit, then BE + round-trip fees at +1.5R
+    let fee_px = entry_price * (round_trip_fee_bps.max(0.0) / 10_000.0);
+    let staged_be_price = if is_long {
+        (entry_price - 0.25 * stop_distance).max(raw_sl)
+    } else {
+        (entry_price + 0.25 * stop_distance).min(raw_sl)
+    };
+    let be_ratchet_price = if is_long {
+        entry_price + fee_px
+    } else {
+        (entry_price - fee_px).max(1e-6)
+    };
+
+    let tp1_r_multiple = round_digits((tp1_price - entry_price).abs() / stop_distance, 2);
+    let r_multiple = round_digits((tp2_price - entry_price).abs() / stop_distance, 2);
+
+    TradeGeometryPlan {
+        entry_kind,
+        direction: if is_long { "long" } else { "short" }.to_owned(),
+        entry_price: round_digits(entry_price, 5),
+        stop_price: round_digits(raw_sl, 5),
+        tp1_price: round_digits(tp1_price, 5),
+        tp1_pct: 0.50,
+        staged_be_price: round_digits(staged_be_price, 5),
+        be_ratchet_price: round_digits(be_ratchet_price, 5),
+        tp2_price: round_digits(tp2_price, 5),
+        trail_atr_dist: round_digits(2.0 * atr_14, 5),
+        stop_distance: round_digits(stop_distance, 5),
+        stop_atr_multiple,
+        tp1_r_multiple,
+        r_multiple,
+        stop_too_wide,
+        max_hold_bars,
+        ttl_bars,
+        anchor_reason,
+    }
+}
+
+/// Computes Ledoit-Wolf correlated portfolio heat `sqrt(r^T C r)` (in % of equity), where `C` is
+/// the correlation matrix derived from [`ledoit_wolf_shrinkage`] over return series of open + candidate
+/// positions. Falls back safely to conservative pairwise correlation `0.65` when return histories
+/// are unavailable or too short.
+pub fn correlated_portfolio_heat_pct(
+    asset_risk_pcts: &[f64],
+    return_columns: &[Vec<f64>],
+) -> f64 {
+    let p = asset_risk_pcts.len();
+    if p == 0 {
+        return 0.0;
+    }
+    if p == 1 {
+        return asset_risk_pcts
+            .first()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+    }
+
+    let r_vec: Vec<f64> = asset_risk_pcts
+        .iter()
+        .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
+        .collect();
+
+    let min_obs = return_columns.iter().map(Vec::len).min().unwrap_or(0);
+    let corr_matrix: Vec<Vec<f64>> = if return_columns.len() == p && min_obs >= 10 {
+        let aligned: Vec<Vec<f64>> = return_columns
+            .iter()
+            .map(|col| {
+                let start = col.len().saturating_sub(min_obs);
+                col.get(start..).map(<[f64]>::to_vec).unwrap_or_default()
+            })
+            .collect();
+        let (cov, _) = ledoit_wolf_shrinkage(&aligned);
+        let stds: Vec<f64> = (0..p)
+            .map(|i| mat_get(&cov, i, i).max(0.0).sqrt())
+            .collect();
+        let mut c = vec![vec![0.0_f64; p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                let val = if i == j {
+                    1.0
+                } else {
+                    let denom = stds.get(i).copied().unwrap_or(0.0)
+                        * stds.get(j).copied().unwrap_or(0.0);
+                    if denom > 1e-12 {
+                        (mat_get(&cov, i, j) / denom).clamp(-1.0, 1.0)
+                    } else {
+                        0.65
+                    }
+                };
+                mat_set(&mut c, i, j, val);
+            }
+        }
+        c
+    } else {
+        // Conservative cross-asset correlation assumption when return columns are unavailable
+        let mut c = vec![vec![0.65_f64; p]; p];
+        for i in 0..p {
+            mat_set(&mut c, i, i, 1.0);
+        }
+        c
+    };
+
+    let mut quad = 0.0_f64;
+    for i in 0..p {
+        let ri = r_vec.get(i).copied().unwrap_or(0.0);
+        for j in 0..p {
+            let rj = r_vec.get(j).copied().unwrap_or(0.0);
+            quad += ri * rj * mat_get(&corr_matrix, i, j);
+        }
+    }
+    round_digits(quad.max(0.0).sqrt(), 3)
+}
+
+/// Computes Fractional Kelly (0.25x) × Inverse-Vol × Drawdown Throttle risk budget (% of equity).
+///
+/// Returns `(raw_kelly_fraction, sized_risk_pct)`. Whenever `raw_kelly_fraction <= 0.0`,
+/// `sized_risk_pct` is strictly `0.0` (positive-edge requirement).
+pub fn compute_fractional_kelly_risk_pct(
+    p_tp: f64,
+    r_win: f64,
+    r_loss: f64,
+    vol_ratio: Option<f64>,
+    dd_throttle: f64,
+    max_risk_pct: f64,
+) -> (f64, f64) {
+    if !p_tp.is_finite() || !r_win.is_finite() || !r_loss.is_finite() || r_win <= 1e-9 {
+        return (0.0, 0.0);
+    }
+    let p = p_tp.clamp(0.0, 1.0);
+    let q = 1.0 - p;
+    let loss_abs = r_loss.abs().max(1e-6);
+    let b = r_win / loss_abs;
+    let raw_kelly = p - (q / b);
+    if raw_kelly <= 0.0 {
+        return (round_digits(raw_kelly, 4), 0.0);
+    }
+    let quarter_kelly_pct = (raw_kelly * 0.25) * 100.0;
+    let inv_vol = vol_ratio
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(1.0, |vr| (1.0 / vr).clamp(0.4, 1.25));
+    let throttle = dd_throttle.clamp(0.0, 1.0);
+    let cap = max_risk_pct.clamp(0.0, 2.0);
+    let sized = (quarter_kelly_pct * inv_vol * throttle).clamp(0.0, cap);
+    (round_digits(raw_kelly, 4), round_digits(sized, 3))
 }
 
 #[cfg(test)]
@@ -4186,7 +5020,8 @@ mod tests {
         let scen = compute_scenario_analysis(&bull_bars, &ext, 1.5, 2.5);
         assert!(scen.bull.target_price > scen.current_price);
         assert!(scen.bear.target_price < scen.current_price);
-        assert!(scen.r_multiple >= 2.5);
+        // Honest structural R:R is capped at real resistance/support (NO tautological >= 2.5R inflation!).
+        assert!(scen.r_multiple > 0.0 && scen.r_multiple.is_finite());
         assert!(!scen.pre_mortem_cause.is_empty());
 
         // Strong downtrend bars -> trending_bear or exhaustion
@@ -4346,5 +5181,118 @@ mod tests {
         // Auto-infer mode (periods_per_year <= 0.0) scales by timestamp spacing instead of hardcoding 252
         let auto_15 = compute_extended_returns_risk(&bars_15m, 0.0, 0.0);
         assert!((auto_15.periods_per_year - 6_552.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn phase1_honest_structural_tp1_fx_stop_floor_wide_stop_veto_and_kelly_heat() {
+        // 1. Honest structural TP1: cap at nearby overhead swing resistance BEFORE checking R:R!
+        // Build bars with a clear swing peak at 105.0, pullback to 100.0, bounce right under 104.2
+        // so overhead resistance (~105.0) is < 1.5R away — MUST NOT inflate bull target past 105.0!
+        let mut closes = Vec::new();
+        for i in 0..40 {
+            closes.push(95.0 + (i as f64) * 0.15);
+        }
+        // Clear swing high peak around 105.0
+        for &c in &[102.0, 103.5, 105.0, 103.8, 102.2, 100.5, 99.5, 100.8, 102.0, 103.0, 103.8, 104.0] {
+            closes.push(c);
+        }
+        let capped_bars: Vec<Bar> = closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| Bar {
+                time_ms: (i as i64) * 86_400_000,
+                open: c,
+                high: c + 0.6,
+                low: c - 0.6,
+                close: c,
+                volume: 1_000.0,
+            })
+            .collect();
+        let risk = compute_extended_returns_risk(&capped_bars, 252.0, 0.0);
+        let scen = compute_scenario_analysis_detailed(
+            &capped_bars,
+            &risk,
+            1.5,
+            2.5,
+            Some(2.0),
+            Some("MeanRevertRange"),
+        );
+        assert!(
+            scen.bull.target_price <= 105.65,
+            "honest TP1 must cap at nearby structural resistance (~105.6), got {}",
+            scen.bull.target_price
+        );
+        assert!(
+            scen.r_multiple < 2.5,
+            "tautological >=2.5R inflation must be gone when resistance is close, got {:.2}R",
+            scen.r_multiple
+        );
+
+        // 2. FX small-ATR stop floor: EURUSD (~1.0850) with 8 bps bars MUST NOT use broken 0.6% floor (~0.0065)
+        let fx_bars: Vec<Bar> = (0..60)
+            .map(|i| {
+                let c = 1.0850 + ((i as f64) * 0.25).sin() * 0.0006;
+                Bar {
+                    time_ms: (i as i64) * 900_000,
+                    open: c - 0.0001,
+                    high: c + 0.0004,
+                    low: c - 0.0004,
+                    close: c,
+                    volume: 500.0,
+                }
+            })
+            .collect();
+        let fx_risk = compute_extended_returns_risk(&fx_bars, 35_040.0, 0.0);
+        let fx_scen = compute_scenario_analysis_detailed(
+            &fx_bars,
+            &fx_risk,
+            1.2,
+            2.0,
+            Some(1.0),
+            Some("TrendUp"),
+        );
+        assert!(
+            fx_scen.stop_distance < 0.0040,
+            "FX stop must be ATR/spread-scaled, NEVER inflated to broken 0.6% (~0.0065); got {:.5}",
+            fx_scen.stop_distance
+        );
+        assert!(fx_scen.stop_distance >= 0.5 * fx_scen.atr_14 - 1e-6);
+
+        // 3. Wide-stop VETO flag (> 3.5 * ATR_14)
+        let wide_scen = compute_scenario_analysis_detailed(
+            &fx_bars,
+            &fx_risk,
+            4.5,
+            2.0,
+            Some(1.0),
+            Some("HighVolChop"),
+        );
+        assert!(
+            wide_scen.stop_too_wide || wide_scen.stop_atr_multiple <= 3.5,
+            "stop_too_wide flag must track > 3.5x ATR stops consistently"
+        );
+
+        // 4. Ledoit-Wolf Correlated Portfolio Heat: highly correlated returns > negatively correlated
+        let ret_a: Vec<f64> = (0..40)
+            .map(|i| ((i as f64) * 0.37).sin() * 0.02 + 0.001)
+            .collect();
+        let ret_same: Vec<f64> = ret_a.iter().map(|r| r * 0.95 + 0.0005).collect();
+        let ret_opp: Vec<f64> = ret_a.iter().map(|r| -r * 0.95 + 0.0005).collect();
+        let heat_pos = correlated_portfolio_heat_pct(&[1.0, 1.0], &[ret_a.clone(), ret_same]);
+        let heat_neg = correlated_portfolio_heat_pct(&[1.0, 1.0], &[ret_a, ret_opp]);
+        assert!(
+            heat_pos > heat_neg + 0.5,
+            "correlated positions heat ({heat_pos:.3}%) must exceed hedged positions ({heat_neg:.3}%)"
+        );
+
+        // 5. Fractional Kelly (0.25x) strictly enforces positive-edge (f* <= 0 => 0.0% risk)
+        let (neg_f, neg_risk) = compute_fractional_kelly_risk_pct(0.30, 1.5, 1.0, Some(1.0), 1.0, 1.5);
+        assert!(neg_f < 0.0);
+        assert_eq!(neg_risk, 0.0);
+        let (pos_f, pos_risk) = compute_fractional_kelly_risk_pct(0.55, 2.0, 1.0, Some(1.0), 1.0, 1.5);
+        assert!(pos_f > 0.0);
+        assert!(pos_risk > 0.0 && pos_risk <= 1.5);
+        let (_, throttled) = compute_fractional_kelly_risk_pct(0.55, 2.0, 1.0, Some(2.0), 0.5, 1.5);
+        assert!(throttled <= pos_risk);
     }
 }

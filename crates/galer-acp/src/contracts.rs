@@ -167,13 +167,65 @@ pub struct ChatQuizOption {
     pub recommended: bool,
 }
 
+/// Calibrated empirical edge, regime, MTF alignment, and scaled-exit geometry attached to
+/// AI Pick quiz cards (`ChatQuiz`) and Workflows Inbox cards (`WorkflowQuestion`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct QuantDecisionMeta {
+    #[serde(default)]
+    pub p_tp_pct: Option<f64>,
+    #[serde(default)]
+    pub p_tp_lower_90_pct: Option<f64>,
+    #[serde(default)]
+    pub effective_n: Option<f64>,
+    #[serde(default)]
+    pub ev_r: Option<f64>,
+    #[serde(default)]
+    pub ev_r_lower_90: Option<f64>,
+    #[serde(default)]
+    pub wfe_pct: Option<f64>,
+    #[serde(default)]
+    pub dsr: Option<f64>,
+    #[serde(default)]
+    pub regime: String,
+    #[serde(default)]
+    pub htf_alignment: String,
+    /// `"PULLBACK_LIMIT"` | `"STOP_LIMIT"` | `"MARKET"` | `"WAIT"`
+    #[serde(default)]
+    pub entry_kind: String,
+    #[serde(default)]
+    pub entry_price: Option<f64>,
+    #[serde(default)]
+    pub stop_loss: Option<f64>,
+    #[serde(default)]
+    pub tp1_price: Option<f64>,
+    #[serde(default)]
+    pub be_ratchet_price: Option<f64>,
+    #[serde(default)]
+    pub tp2_price: Option<f64>,
+    #[serde(default)]
+    pub r_multiple: Option<f64>,
+    #[serde(default)]
+    pub max_hold_bars: Option<usize>,
+    #[serde(default)]
+    pub calendar_blackout: Option<String>,
+    #[serde(default)]
+    pub abstention_reasons: Vec<String>,
+    #[serde(default)]
+    pub gate_passed: bool,
+    #[serde(default)]
+    pub is_synthetic: bool,
+}
+
 /// Interactive `A / B / C / D` quick-choice quiz card rendered inside a chat turn when
 /// intent is ambiguous or to offer one-click Buy / Sell / Alert next steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatQuiz {
     pub question: String,
     pub options: Vec<ChatQuizOption>,
     /// Key selected by the user (`"A"`..`"D"`), if already answered.
     #[serde(default)]
     pub selected_key: Option<String>,
+    /// Optional calibrated walk-forward probability, regime, MTF & scaled-exit metadata.
+    #[serde(default)]
+    pub quant_meta: Option<QuantDecisionMeta>,
 }

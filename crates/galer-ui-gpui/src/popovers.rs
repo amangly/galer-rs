@@ -11324,6 +11324,9 @@ impl GalerWorkstationView {
                             .text_color(to_gpui_rgba(pal.fg_bright))
                             .child(q.title.clone()),
                     )
+                    .when_some(q.quant_meta.as_ref(), |el, qmeta| {
+                        el.child(crate::panels::render_quant_decision_meta_block(qmeta, pal))
+                    })
                     .child(
                         div()
                             .text_size(px(11.5))

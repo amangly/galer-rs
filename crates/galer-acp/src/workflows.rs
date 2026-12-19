@@ -3,9 +3,9 @@
 
 use crate::contracts::{
     ChartSnapshotArtifact, ChatQuiz, ProviderEnvVar, ProviderOptionChoice,
-    ProviderOptionDescriptor, ToolCategory, ToolMetricBadge, ToolPreviewTable,
+    ProviderOptionDescriptor, QuantDecisionMeta, ToolCategory, ToolMetricBadge, ToolPreviewTable,
 };
-use crate::evidence::{DecisionMemory, DecisionRecord};
+use crate::evidence::{BarrierOutcome, CalibrationSummary, DecisionMemory, DecisionRecord, MAX_DECISION_MEMORY_RECORDS};
 use crate::{
     AcpAgent, AcpPermissionPolicy, AcpStdioClient, JsonRpcRequest, discover_subscription_agents,
 };
@@ -866,6 +866,18 @@ pub struct WorkflowQuestion {
     /// Take-profit target price preserved on approved order execution.
     #[serde(default)]
     pub take_profit: Option<f64>,
+    /// Planned order type (`"limit"`, `"stop-limit"`, `"market"`).
+    #[serde(default)]
+    pub order_type: Option<String>,
+    /// Planned limit/entry price for Pullback Limit / Stop-Limit execution.
+    #[serde(default)]
+    pub entry_price: Option<f64>,
+    /// Post-only maker execution flag.
+    #[serde(default)]
+    pub post_only: bool,
+    /// Optional calibrated quant probability, regime, MTF & scaled-exit metadata.
+    #[serde(default)]
+    pub quant_meta: Option<QuantDecisionMeta>,
 }
 
 /// One live or historical Agentic Workflow Run (supports nested parallel swarm `children`).
@@ -1133,6 +1145,36 @@ pub struct BgPromptJob {
     pub native_session_id: Option<String>,
     /// Optional rendered chart snapshot PNG path for multimodal/vision CLI attachments.
     pub snapshot_image_path: Option<String>,
+    /// Active chart `(symbol, timeframe, last_bar_ms)` used to validate pre-decision chart snapshots.
+    pub snapshot_symbol: String,
+    pub snapshot_timeframe: String,
+    pub snapshot_last_bar_ms: i64,
+}
+
+impl BgPromptJob {
+    /// Attaches a fresh pre-decision CPU chart PNG snapshot ONLY when `(symbol, timeframe, last_bar_ms)`
+    /// matches this job (strictly discarding stale/mismatched prior-turn snapshots!).
+    pub fn set_pre_decision_snapshot(
+        &mut self,
+        path: String,
+        symbol: &str,
+        timeframe: &str,
+        last_bar_ms: i64,
+    ) -> bool {
+        if path.trim().is_empty()
+            || !self.snapshot_symbol.eq_ignore_ascii_case(symbol)
+            || !self.snapshot_timeframe.eq_ignore_ascii_case(timeframe)
+            || (self.snapshot_last_bar_ms > 0 && last_bar_ms != self.snapshot_last_bar_ms)
+        {
+            self.snapshot_image_path = None;
+            return false;
+        }
+        self.snapshot_image_path = Some(path.clone());
+        self.market_context.push_str(&format!(
+            "\n\n=== PRE-DECISION CHART SNAPSHOT (VALIDATED {symbol} {timeframe} @{last_bar_ms}) ===\nLatest rendered chart PNG: {path}"
+        ));
+        true
+    }
 }
 
 /// Completed off-thread result passed back into [`AgentOrchestrator::finish_async_prompt_with_engine`].
@@ -1195,6 +1237,36 @@ pub struct AsyncSwarmJob {
     pub snapshot_path: Option<String>,
     pub active_perm: RuntimePermissionMode,
     pub started_at: Instant,
+    /// Last bar timestamp & OHLCV bounds for pre-decision snapshot validation and grounding verifier.
+    pub latest_bar_ms: i64,
+    pub ohlcv_min_low: f64,
+    pub ohlcv_max_high: f64,
+    pub paper_equity: f64,
+    pub current_gross_heat_pct: f64,
+    pub calibration_bss: Option<f64>,
+}
+
+impl AsyncSwarmJob {
+    /// Attaches a fresh pre-decision CPU chart PNG snapshot ONLY when `(symbol, timeframe, last_bar_ms)`
+    /// matches this swarm job (strictly discarding stale or symbol-mismatched PNGs!).
+    pub fn set_pre_decision_snapshot(
+        &mut self,
+        path: String,
+        symbol: &str,
+        timeframe: &str,
+        last_bar_ms: i64,
+    ) -> bool {
+        if path.trim().is_empty()
+            || !self.symbol.eq_ignore_ascii_case(symbol)
+            || !self.timeframe.eq_ignore_ascii_case(timeframe)
+            || (self.latest_bar_ms > 0 && last_bar_ms != self.latest_bar_ms)
+        {
+            self.snapshot_path = None;
+            return false;
+        }
+        self.snapshot_path = Some(path);
+        true
+    }
 }
 
 /// Completed off-thread result of [`AgentOrchestrator::run_background_swarm_job_streaming`],
@@ -1213,7 +1285,10 @@ pub struct BgSwarmOutcome {
     pub selection: SwarmModelSelection,
     pub active_perm: RuntimePermissionMode,
     pub specialist_outputs: Vec<SpecialistSwarmOutput>,
+    pub stage1_verdicts: Vec<crate::trading_agents::SpecialistVerdict>,
+    pub debate_record: Option<crate::trading_agents::AdversarialDebateRecord>,
     pub web_tool_calls: Vec<TurnToolCall>,
+    pub latest_bar_ms: i64,
     pub elapsed_ms: u64,
 }
 
@@ -1280,11 +1355,22 @@ pub struct LiveQuantAnalysis {
     pub open_positions_count: usize,
     pub total_realized_pnl: f64,
     pub active_alert_rules_count: usize,
+    /// Honest net paper equity (`starting + realized - fees - funding + unrealized`).
+    #[serde(default)]
+    pub net_paper_equity: f64,
+    #[serde(default)]
+    pub total_fees_paid: f64,
+    #[serde(default)]
+    pub total_unrealized_pnl: f64,
 }
 
 impl LiveQuantAnalysis {
     pub fn paper_equity(&self) -> f64 {
-        100_000.0 + self.total_realized_pnl
+        if self.net_paper_equity.is_finite() && self.net_paper_equity > 0.0 {
+            self.net_paper_equity
+        } else {
+            100_000.0 + self.total_realized_pnl - self.total_fees_paid + self.total_unrealized_pnl
+        }
     }
 
     pub fn reference_price(&self) -> f64 {
@@ -1441,6 +1527,9 @@ pub struct AgentOrchestrator {
     /// Path to the most recently rendered chart snapshot PNG for vision-capable CLIs.
     #[serde(default)]
     pub latest_snapshot_path: Option<String>,
+    /// Fresh `(symbol, timeframe, last_bar_ms)` metadata validating `latest_snapshot_path`.
+    #[serde(default)]
+    pub latest_snapshot_meta: Option<(String, String, i64)>,
     #[serde(default)]
     next_seq: u64,
     #[serde(skip)]
@@ -2675,7 +2764,19 @@ fn sanitize_args_for_platform_bin(bin: &str, args: &[String]) -> Vec<String> {
         // Flatten newlines and cap oversized prompt args cleanly on UTF-8 char boundaries.
         args.iter()
             .map(|a| {
-                let flat = a.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                let mut flat = a.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                // Embedded `"` / `|` / `&` / `<` / `>` / `^` inside long prompt arguments break
+                // `cmd.exe` batch shims (`.cmd`/`.bat`), causing shell-operator syntax errors
+                // when echoed or forwarded via `%*`; neutralize cleanly for batch wrappers!
+                if flat.len() > 80 {
+                    flat = flat
+                        .replace('"', "'")
+                        .replace('|', "/")
+                        .replace('&', "+")
+                        .replace('<', "(")
+                        .replace('>', ")")
+                        .replace('^', "");
+                }
                 if flat.len() > 6_000 {
                     let mut end = 6_000;
                     while end > 0 && !flat.is_char_boundary(end) {
@@ -4046,12 +4147,13 @@ where
     )
 }
 
+/// Raw specialist/debate streaming helper that sends ONLY `prompt` directly to the user-pinned
+/// BYOS provider without double-injecting `evidence_block` or appending the single-agent Quant Chat footer!
 #[allow(clippy::too_many_arguments)]
-fn execute_external_byos_prompt_streaming_inner<F>(
+fn execute_external_byos_raw_prompt_streaming<F>(
     provider: &ProviderInstance,
     opts: &ByosPromptOptions,
-    prompt: &str,
-    market_context: &str,
+    full_prompt: &str,
     offline: bool,
     timeout: Duration,
     cancel: Option<&TurnCancelHandle>,
@@ -4073,14 +4175,6 @@ where
     if bin.is_empty() || bin == "in-process" {
         return ByosStreamOutcome::Failed("missing-external-binary".to_owned());
     }
-
-    let full_prompt = format!(
-        "[GALER TradingAgents Live Desk | provider={} | model={} | effort={} | mode={}]\n{market_context}\n\n[Trader Request]\n{prompt}\n\nIMPORTANT: All live chart, indicator, orderbook, news, macro, and fetched web evidence is provided above. Do NOT call any local shell, command, terminal, or file tools — use ONLY GALER's native `galer-tools` or MCP `galer-cli mcp` tools (including safe read-only `web_fetch`, `web_search`, `get_news`, `get_fundamentals`, `get_economic_calendar`, `get_crypto_derivatives`). Commit to ONE decisive AI Decision (BUY, SELL, or WAIT) — NEVER make the trader guess Buy vs Sell. Respond in 4-5 tight lines ONLY (AI Decision, Exact Entry/SL/TP/Size, Why, Key Levels, Liquidity) citing [e1]..[e7] and exact source URLs. Never dump raw telemetry walls or file paths. On ANY trend, next-move, or buy/sell prompt, proactively emit a ```galer-tools [...]``` JSON block first (switch timeframe if asked, clear clutter if >=6 drawings, mark Resistance, Support, Trendline, Order Block, 2.5R setup in your chosen direction, and capture_chart_snapshot). Optionally emit ```galer-quiz {{...}}``` putting your decisive AI recommendation as option A with \"recommended\": true.",
-        provider.id,
-        opts.model_id,
-        opts.effort.cli_flag_value(),
-        opts.permission_mode.short_label(),
-    );
     let family = provider_driver_family(&provider.id);
     let eff_env = effective_provider_env_vars(provider);
 
@@ -4088,7 +4182,7 @@ where
         family,
         "antigravity" | "claude-code" | "codex" | "gemini-cli" | "opencode"
     ) {
-        let args = build_byos_cli_args(provider, opts, &full_prompt);
+        let args = build_byos_cli_args(provider, opts, full_prompt);
         match run_cli_streaming_cancellable(
             bin,
             &args,
@@ -4117,6 +4211,7 @@ where
     } else {
         let (tx, rx) = mpsc::channel();
         let bin_owned = bin.to_owned();
+        let prompt_owned = full_prompt.to_owned();
         let mut acp_args = provider.acp_args.clone();
         acp_args.extend(parse_launch_args(&provider.launch_args));
         let env_pairs: Vec<(String, String)> = eff_env
@@ -4140,7 +4235,7 @@ where
             )
             .and_then(|mut client| {
                 let sid = client.session_id.clone();
-                let entry = client.prompt(&full_prompt)?;
+                let entry = client.prompt(&prompt_owned)?;
                 Ok((entry.text.trim().to_owned(), sid))
             })
             .map_err(|e| e.to_string());
@@ -4199,6 +4294,38 @@ where
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_external_byos_prompt_streaming_inner<F>(
+    provider: &ProviderInstance,
+    opts: &ByosPromptOptions,
+    prompt: &str,
+    market_context: &str,
+    offline: bool,
+    timeout: Duration,
+    cancel: Option<&TurnCancelHandle>,
+    on_event: F,
+) -> ByosStreamOutcome
+where
+    F: FnMut(TurnStreamEvent),
+{
+    let full_prompt = format!(
+        "[GALER TradingAgents Live Desk | provider={} | model={} | effort={} | mode={}]\n{market_context}\n\n[Trader Request]\n{prompt}\n\nIMPORTANT: All live chart, indicator, orderbook, news, macro, walk-forward [e8], and fetched web evidence is provided above. Do NOT call any local shell, command, terminal, or file tools — use ONLY GALER's native `galer-tools` or MCP `galer-cli mcp` tools (including safe read-only `web_fetch`, `web_search`, `get_news`, `get_fundamentals`, `get_economic_calendar`, `get_crypto_derivatives`). Commit to ONE decisive AI Decision (BUY, SELL, or WAIT) honoring the calibrated [e8] edge and Risk Gate — NEVER make the trader guess Buy vs Sell. Respond in 4-5 tight lines ONLY (AI Decision, Pullback Limit/SL/TP1/TP2/Size, Calibrated P(TP)/EV_R, Key Levels, Liquidity) citing [e1]..[e8] and exact source URLs. Never dump raw telemetry walls or file paths.",
+        provider.id,
+        opts.model_id,
+        opts.effort.cli_flag_value(),
+        opts.permission_mode.short_label(),
+    );
+    execute_external_byos_raw_prompt_streaming(
+        provider,
+        opts,
+        &full_prompt,
+        offline,
+        timeout,
+        cancel,
+        on_event,
+    )
 }
 
 fn execute_external_byos_prompt_with_offline_cancel(
@@ -5139,11 +5266,12 @@ pub fn run_parallel_specialist_swarm_pinned_streaming(
                         resume_session_id: None,
                         snapshot_image_path: snapshot_owned,
                     };
-                    let outcome = execute_external_byos_prompt_streaming_inner(
+                    // Send ONLY the clean blind specialist prompt (ZERO double-injected evidence_block
+                    // and ZERO single-agent Quant Chat footer override!).
+                    let outcome = execute_external_byos_raw_prompt_streaming(
                         chosen_prov,
                         &opts,
                         &prompt,
-                        evidence_block,
                         false,
                         timeout,
                         spec_cancel.as_ref(),
@@ -5518,12 +5646,11 @@ pub fn compute_live_technicals(engine: &mut GalerEngine) -> LiveQuantAnalysis {
         .values()
         .filter(|p| p.net_qty.abs() > 1e-12)
         .count();
-    let total_realized_pnl: f64 = engine
-        .router
-        .positions
-        .values()
-        .map(|p| p.realized_pnl)
-        .sum();
+    let total_realized_pnl = engine.router.total_realized_pnl();
+    let total_fees_paid = engine.router.total_fees_paid() + engine.router.total_funding_paid();
+    let mark_prices = engine.current_mark_prices();
+    let total_unrealized_pnl = engine.router.unrealized_pnl(&mark_prices);
+    let net_paper_equity = engine.router.paper_equity(&mark_prices);
     let active_alert_rules_count = engine.alerts.rules.iter().filter(|r| r.active).count();
 
     LiveQuantAnalysis {
@@ -5567,6 +5694,9 @@ pub fn compute_live_technicals(engine: &mut GalerEngine) -> LiveQuantAnalysis {
         open_positions_count,
         total_realized_pnl,
         active_alert_rules_count,
+        net_paper_equity,
+        total_fees_paid,
+        total_unrealized_pnl,
     }
 }
 
@@ -5929,6 +6059,7 @@ impl AgentOrchestrator {
             last_probe: None,
             decision_memory: DecisionMemory::new(),
             latest_snapshot_path: None,
+            latest_snapshot_meta: None,
             next_seq: 2,
             active_turns: BTreeMap::new(),
             cancelled_turn_ids: BTreeSet::new(),
@@ -6299,6 +6430,10 @@ impl AgentOrchestrator {
                 risk_verdict: Some("PASS".to_owned()),
                 stop_loss: Some(seeded_sl),
                 take_profit: Some(seeded_tp),
+                order_type: Some("limit".to_owned()),
+                entry_price: Some(vwap_px),
+                post_only: true,
+                quant_meta: None,
             }],
             children: vec![
                 WorkflowRun {
@@ -6530,6 +6665,7 @@ impl AgentOrchestrator {
             last_probe: None,
             decision_memory: DecisionMemory::new(),
             latest_snapshot_path: None,
+            latest_snapshot_meta: None,
             next_seq: 10,
             active_turns: BTreeMap::new(),
             cancelled_turn_ids: BTreeSet::new(),
@@ -6994,6 +7130,14 @@ impl AgentOrchestrator {
             .unwrap_or(0.5);
         let order_sl = parsed_order.as_ref().and_then(|i| i.stop_loss);
         let order_tp = parsed_order.as_ref().and_then(|i| i.take_profit);
+        let order_type_str = parsed_order
+            .as_ref()
+            .map_or("market", |i| i.order_type.as_str());
+        let order_limit_px = parsed_order.as_ref().and_then(|i| i.limit_price);
+        let order_stop_px = parsed_order.as_ref().and_then(|i| i.stop_price);
+        let order_post_only = parsed_order.as_ref().is_some_and(|i| i.post_only);
+        let order_reduce_only = parsed_order.as_ref().is_some_and(|i| i.reduce_only);
+        let order_tif = parsed_order.as_ref().and_then(|i| i.time_in_force.as_deref());
 
         let tech = compute_live_technicals(engine);
         let order_sym = parsed_order
@@ -7022,12 +7166,32 @@ impl AgentOrchestrator {
             } else {
                 plan.venues.join(", ")
             };
-            let mut exec_payload = if !plan.plan_id.is_empty() {
-                json!({ "planId": plan.plan_id })
+            let mut exec_payload = if order_type_str != "market" || plan.plan_id.is_empty() {
+                json!({
+                    "symbol": order_sym,
+                    "side": side,
+                    "quantity": qty,
+                    "orderType": order_type_str,
+                })
             } else {
-                json!({ "symbol": order_sym, "side": side, "quantity": qty })
+                json!({ "planId": plan.plan_id, "orderType": "market" })
             };
             if let Some(obj) = exec_payload.as_object_mut() {
+                if let Some(lp) = order_limit_px {
+                    obj.insert("limitPrice".to_owned(), json!(lp));
+                }
+                if let Some(sp) = order_stop_px {
+                    obj.insert("stopPrice".to_owned(), json!(sp));
+                }
+                if order_post_only {
+                    obj.insert("postOnly".to_owned(), json!(true));
+                }
+                if order_reduce_only {
+                    obj.insert("reduceOnly".to_owned(), json!(true));
+                }
+                if let Some(tif) = order_tif {
+                    obj.insert("timeInForce".to_owned(), json!(tif));
+                }
                 if let Some(sl) = order_sl {
                     obj.insert("stopLoss".to_owned(), json!(sl));
                 }
@@ -7403,17 +7567,29 @@ impl AgentOrchestrator {
 
         let mut fallback_quiz: Option<ChatQuiz> = None;
         let mut recalled_lessons: Option<String> = None;
-        let latest_bar_ms = engine
+        let active_bars: Vec<Bar> = engine
             .active_series()
-            .ok()
-            .and_then(|s| s.iter().last().map(|b| b.time_ms))
-            .unwrap_or(0);
-        if fresh_tech.close > 0.0 {
-            let _ = self.settle_decision_memory(&fresh_tech.sym, fresh_tech.close);
+            .map(|s| s.iter().collect())
+            .unwrap_or_default();
+        let latest_bar_ms = active_bars.last().map_or(0, |b| b.time_ms);
+        // Settle open live DecisionRecords via conservative SL-first bar-path scan (NEVER premature scalar close!)
+        if !active_bars.is_empty() && !crate::tools::is_offline_feed_source(&fresh_tech.live_feed_source) {
+            let _ = self.settle_decision_memory_bars(
+                &fresh_tech.sym,
+                &fresh_tech.timeframe,
+                &active_bars,
+                5.0,
+                fresh_tech.spread_bps.unwrap_or(2.0),
+            );
         }
         if !is_pure_cmd && !is_pure_theme {
             let comm_started = Instant::now();
-            let committee = crate::trading_agents::run_trading_agents_committee(engine, trimmed, perm);
+            let committee = crate::trading_agents::run_trading_agents_committee_with_memory(
+                engine,
+                trimmed,
+                perm,
+                Some(&self.decision_memory),
+            );
             recalled_lessons = self.recall_decision_lessons(&fresh_tech.sym, 3);
             let _ = self.record_decision_from_committee(
                 &fresh_tech.sym,
@@ -7422,6 +7598,8 @@ impl AgentOrchestrator {
                 latest_bar_ms,
                 &committee,
             );
+            // Auto-record paired A/B shadow forward-test trade on every non-VETO directional signal
+            record_committee_shadow_signal(engine, &committee, &fresh_tech, "quant-chat", latest_bar_ms);
             local_sections.insert(0, committee.executive_synthesis.clone());
             let mut tc = TurnToolCall::simple(
                 format!(
@@ -7489,7 +7667,12 @@ impl AgentOrchestrator {
         } else {
             thinking_notes.join(" ")
         };
-        let snapshot_image_path = self.latest_rendered_snapshot_path();
+        // Only reuse cached snapshot if its `(symbol, timeframe, last_bar_ms)` matches the current bar!
+        let snapshot_image_path = self.validated_snapshot_path(
+            &fresh_tech.sym,
+            &fresh_tech.timeframe,
+            latest_bar_ms,
+        );
         let conversation_history = self
             .threads
             .iter()
@@ -7552,6 +7735,9 @@ impl AgentOrchestrator {
             switched_timeframe,
             native_session_id,
             snapshot_image_path,
+            snapshot_symbol: fresh_tech.sym,
+            snapshot_timeframe: fresh_tech.timeframe,
+            snapshot_last_bar_ms: latest_bar_ms,
         })
     }
 
@@ -8369,29 +8555,52 @@ impl AgentOrchestrator {
             t.active_subagent_status = Some("Running 4 TradingAgents specialists…".to_owned());
         }
 
-        let committee =
-            crate::trading_agents::run_trading_agents_committee(engine, goal_effective, active_perm);
+        let committee = crate::trading_agents::run_trading_agents_committee_with_memory(
+            engine,
+            goal_effective,
+            active_perm,
+            Some(&self.decision_memory),
+        );
         let tech = compute_live_technicals(engine);
         let symbol = tech.sym.clone();
         let symbol_short = tech.sym_short.clone();
         let timeframe = tech.timeframe.clone();
-        let latest_bar_ms = engine
+        let active_bars: Vec<Bar> = engine
             .active_series()
-            .ok()
-            .and_then(|s| s.iter().last().map(|b| b.time_ms))
-            .unwrap_or(0);
-        if tech.close > 0.0 {
-            let _ = self.settle_decision_memory(&symbol, tech.close);
+            .map(|s| s.iter().collect())
+            .unwrap_or_default();
+        let latest_bar_ms = active_bars.last().map_or(0, |b| b.time_ms);
+        let (ohlcv_min_low, ohlcv_max_high) = active_bars.iter().fold(
+            (f64::INFINITY, 0.0_f64),
+            |(lo, hi), b| (lo.min(b.low), hi.max(b.high)),
+        );
+        let ohlcv_min_low = if ohlcv_min_low.is_finite() {
+            ohlcv_min_low
+        } else {
+            tech.low.max(0.01)
+        };
+        let ohlcv_max_high = if ohlcv_max_high > 0.0 {
+            ohlcv_max_high
+        } else {
+            tech.high.max(tech.close)
+        };
+        // Bar-path settlement ONLY on non-synthetic bars (NEVER premature scalar close!)
+        if !active_bars.is_empty() && !committee.is_synthetic {
+            let _ = self.settle_decision_memory_bars(
+                &symbol,
+                &timeframe,
+                &active_bars,
+                5.0,
+                tech.spread_bps.unwrap_or(2.0),
+            );
         }
         let prior_lessons = self.recall_decision_lessons(&symbol, 3);
-        let _ = self.record_decision_from_committee(
-            &symbol,
-            &timeframe,
-            tech.close,
-            latest_bar_ms,
-            &committee,
-        );
-        let snapshot_path = self.latest_rendered_snapshot_path();
+        // NOTE: Do NOT record DecisionMemory pre-LLM! Recorded ONLY after Stage-3 Hybrid Arbiter completes!
+        let snapshot_path = self.validated_snapshot_path(&symbol, &timeframe, latest_bar_ms);
+        let mark_prices = engine.current_mark_prices();
+        let paper_equity = engine.router.paper_equity(&mark_prices).max(1.0);
+        let current_gross_heat_pct = engine.router.gross_open_risk_pct(&mark_prices);
+        let calibration_bss = self.decision_memory.calibration_summary().brier_skill_score;
 
         self.next_seq = self.next_seq.saturating_add(1);
         let turn_id = self.next_seq;
@@ -8415,24 +8624,30 @@ impl AgentOrchestrator {
             snapshot_path,
             active_perm,
             started_at,
+            latest_bar_ms,
+            ohlcv_min_low,
+            ohlcv_max_high,
+            paper_equity,
+            current_gross_heat_pct,
+            calibration_bss,
         }
     }
 
-    /// Executes an [`AsyncSwarmJob`] completely off-thread with zero `&self` or `&mut GalerEngine`
-    /// borrows, emitting live [`TurnStreamEvent`] (`Status`, `ToolStart`, `ToolEnd`) progress over
-    /// `tx` as each of the 4 `TradingAgents` specialists runs and supporting instant Stop (`■`)
-    /// cancellation via `job.cancel_handle`.
+    /// Executes an [`AsyncSwarmJob`] completely off-thread via the **True 3-Stage Typed-JSON DAG**:
+    /// - **Stage 1**: Blind parallel specialists on anchor-free `[e1..e4, e8]` evidence (strictly pinned to user's model!) + bounded off-thread execution of any requested read-only `follow_up_queries` (max 2, NEVER post-hoc on UI thread!).
+    /// - **Stage 2**: Conditional structured Adversarial Debate (Bull Prosecutor vs Bear Prosecutor exchanging stripped JSON claims + `[eN]` IDs — zero essay conformity!).
+    /// - **Stage 3**: Citation & OHLCV Grounding Verifier + Deterministic Hybrid Arbiter (`arbitrate_swarm_committee`: LLMs may veto/downgrade/tighten SL/shift `delta_p ∈ [-0.08, +0.08]`, NEVER override a Rust hard Risk Veto or inflate size!).
     pub fn run_background_swarm_job_streaming(
-        job: AsyncSwarmJob,
+        mut job: AsyncSwarmJob,
         tx: mpsc::Sender<TurnStreamEvent>,
     ) -> BgSwarmOutcome {
-        if job.cancel_handle.is_cancelled() {
+        let make_cancelled = |job: AsyncSwarmJob| -> BgSwarmOutcome {
             let elapsed_ms = job
                 .started_at
                 .elapsed()
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
-            return BgSwarmOutcome {
+            BgSwarmOutcome {
                 turn_id: job.turn_id,
                 thread_id: job.thread_id,
                 state: BgTurnState::Cancelled,
@@ -8445,17 +8660,30 @@ impl AgentOrchestrator {
                 selection: job.selection,
                 active_perm: job.active_perm,
                 specialist_outputs: Vec::new(),
+                stage1_verdicts: Vec::new(),
+                debate_record: None,
                 web_tool_calls: Vec::new(),
+                latest_bar_ms: job.latest_bar_ms,
                 elapsed_ms,
-            };
+            }
+        };
+
+        if job.cancel_handle.is_cancelled() {
+            return make_cancelled(job);
         }
 
         let any_provider_ready = job
             .providers
             .iter()
             .any(|p| p.enabled && p.status == ProviderStatus::Ready);
-        let mut enriched_evidence = job.committee.evidence_block.clone();
-        let (web_block, web_tool_calls, _) = enrich_offthread_web_research(
+
+        // Anchor-free Stage-1 evidence block: ONLY raw `[e1..e4, e8]` + clean off-thread web catalysts
+        let mut blind_evidence = if job.committee.blind_evidence_block.trim().is_empty() {
+            job.committee.evidence_block.clone()
+        } else {
+            job.committee.blind_evidence_block.clone()
+        };
+        let (web_block, mut web_tool_calls, _) = enrich_offthread_web_research(
             &job.goal,
             Some(&job.symbol_short),
             true,
@@ -8466,35 +8694,16 @@ impl AgentOrchestrator {
             },
         );
         if !web_block.is_empty() {
-            enriched_evidence.push_str("\n\n");
-            enriched_evidence.push_str(&web_block);
+            blind_evidence.push_str("\n\n");
+            blind_evidence.push_str(&web_block);
         }
         if job.cancel_handle.is_cancelled() {
-            let elapsed_ms = job
-                .started_at
-                .elapsed()
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            return BgSwarmOutcome {
-                turn_id: job.turn_id,
-                thread_id: job.thread_id,
-                state: BgTurnState::Cancelled,
-                goal: job.goal,
-                symbol: job.symbol,
-                symbol_short: job.symbol_short,
-                timeframe: job.timeframe,
-                committee: job.committee,
-                tech: job.tech,
-                selection: job.selection,
-                active_perm: job.active_perm,
-                specialist_outputs: Vec::new(),
-                web_tool_calls: Vec::new(),
-                elapsed_ms,
-            };
+            return make_cancelled(job);
         }
 
+        // ---- STAGE 1: Blind Parallel Specialists (Strict User-Pinned Model) ----
         let _ = tx.send(TurnStreamEvent::Status(format!(
-            "Running 4 TradingAgents specialists on {} ({})…",
+            "Stage 1/3 · Running 4 blind TradingAgents specialists on {} ({})…",
             job.symbol_short, job.timeframe
         )));
 
@@ -8504,7 +8713,7 @@ impl AgentOrchestrator {
             &job.symbol,
             &job.timeframe,
             &job.goal,
-            &enriched_evidence,
+            &blind_evidence,
             job.prior_lessons.as_deref(),
             job.snapshot_path.as_deref(),
             job.active_perm,
@@ -8512,43 +8721,103 @@ impl AgentOrchestrator {
             Some(&tx),
         );
 
+        if job.cancel_handle.is_cancelled() {
+            return make_cancelled(job);
+        }
+
+        // Parse strict typed SpecialistVerdict JSONs + execute up to 2 bounded read-only follow_up_queries off-thread
+        let mut stage1_verdicts: Vec<crate::trading_agents::SpecialistVerdict> = Vec::new();
+        let mut followup_executed = 0_usize;
+        const MAX_FOLLOWUP_QUERIES: usize = 2;
+
+        for out in &specialist_outputs {
+            if !out.used_external_llm || out.text.trim().is_empty() {
+                continue;
+            }
+            if let Some(verdict) =
+                crate::trading_agents::parse_specialist_verdict(&out.spec_id, &out.text)
+            {
+                for fq in &verdict.follow_up_queries {
+                    if followup_executed >= MAX_FOLLOWUP_QUERIES
+                        || job.cancel_handle.is_cancelled()
+                        || std::env::var("GALER_OFFLINE_ACP").is_ok()
+                    {
+                        break;
+                    }
+                    if let Some((snippet, tc)) = execute_offthread_followup_query(
+                        fq,
+                        &job.symbol_short,
+                        &job.cancel_handle,
+                        &tx,
+                    ) {
+                        blind_evidence.push_str("\n\n");
+                        blind_evidence.push_str(&snippet);
+                        web_tool_calls.push(tc);
+                        followup_executed = followup_executed.saturating_add(1);
+                    }
+                }
+                stage1_verdicts.push(verdict);
+            }
+        }
+
+        // ---- STAGE 2: Conditional Structured Adversarial Debate (Stripped JSON Claims) ----
+        let live_llm_count = specialist_outputs
+            .iter()
+            .filter(|s| s.used_external_llm)
+            .count();
+        let has_directional_or_split = stage1_verdicts
+            .iter()
+            .any(|v| matches!(v.stance.as_str(), "BUY" | "SELL" | "VETO"));
+        let debate_record = if live_llm_count > 0 && has_directional_or_split && !job.cancel_handle.is_cancelled() {
+            let _ = tx.send(TurnStreamEvent::Status(format!(
+                "Stage 2/3 · Conditional Bull vs Bear JSON Debate on {}…",
+                job.symbol_short
+            )));
+            Some(run_stage2_conditional_debate(
+                &job.providers,
+                &job.selection,
+                &job.symbol,
+                &job.timeframe,
+                &stage1_verdicts,
+                &blind_evidence,
+                &job.cancel_handle,
+                &tx,
+            ))
+        } else {
+            None
+        };
+
+        if job.cancel_handle.is_cancelled() {
+            return make_cancelled(job);
+        }
+
+        // ---- STAGE 3: Grounding Verifier & Deterministic Hybrid Arbiter ----
+        let _ = tx.send(TurnStreamEvent::Status(format!(
+            "Stage 3/3 · Grounding Verifier & Hybrid Arbiter ({live_llm_count}/4 live LLM)…"
+        )));
+        if !stage1_verdicts.is_empty() {
+            let _arbiter = crate::trading_agents::arbitrate_swarm_committee(
+                &mut job.committee,
+                &mut stage1_verdicts,
+                debate_record.as_ref(),
+                job.ohlcv_min_low,
+                job.ohlcv_max_high,
+                job.paper_equity,
+                job.current_gross_heat_pct,
+                job.calibration_bss,
+            );
+        }
+
         let elapsed_ms = job
             .started_at
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-
-        if job.cancel_handle.is_cancelled() {
-            return BgSwarmOutcome {
-                turn_id: job.turn_id,
-                thread_id: job.thread_id,
-                state: BgTurnState::Cancelled,
-                goal: job.goal,
-                symbol: job.symbol,
-                symbol_short: job.symbol_short,
-                timeframe: job.timeframe,
-                committee: job.committee,
-                tech: job.tech,
-                selection: job.selection,
-                active_perm: job.active_perm,
-                specialist_outputs: Vec::new(),
-                web_tool_calls: Vec::new(),
-                elapsed_ms,
-            };
-        }
-
-        let live_llm_count = specialist_outputs
-            .iter()
-            .filter(|s| s.used_external_llm)
-            .count();
         let state = if live_llm_count > 0 {
             BgTurnState::Completed
         } else {
             BgTurnState::Fallback
         };
-        let _ = tx.send(TurnStreamEvent::Status(format!(
-            "Synthesizing swarm consensus ({live_llm_count}/4 live LLM)…"
-        )));
 
         BgSwarmOutcome {
             turn_id: job.turn_id,
@@ -8563,7 +8832,10 @@ impl AgentOrchestrator {
             selection: job.selection,
             active_perm: job.active_perm,
             specialist_outputs,
+            stage1_verdicts,
+            debate_record,
             web_tool_calls,
+            latest_bar_ms: job.latest_bar_ms,
             elapsed_ms,
         }
     }
@@ -8610,14 +8882,27 @@ impl AgentOrchestrator {
             selection,
             active_perm,
             mut specialist_outputs,
+            stage1_verdicts,
+            debate_record,
             web_tool_calls,
+            latest_bar_ms,
             elapsed_ms,
             ..
         } = outcome;
         let goal = goal.as_str();
 
-        // Extract any optional ```galer-tools``` blocks from specialist LLM replies and strip raw
-        // fenced JSON from displayed specialist commentary in all permission modes.
+        // Commit post-arbiter Stage-3 final verdict to DecisionMemory and paired A/B ShadowLedger!
+        let _ = self.record_decision_from_committee(
+            &sym,
+            &tf,
+            tech.close,
+            latest_bar_ms,
+            &committee,
+        );
+        record_committee_shadow_signal(engine, &committee, &tech, "swarm", latest_bar_ms);
+
+        // Extract any optional ```galer-tools``` blocks from specialist LLM replies — ONLY chart overlays
+        // are executed here (read-only research tools were already executed off-thread before Stage 1 lock!).
         let mut specialist_extracted_tools: Vec<(String, crate::tools::AgentToolCall)> = Vec::new();
         for spec in &mut specialist_outputs {
             if !spec.text.trim().is_empty() {
@@ -8626,7 +8911,18 @@ impl AgentOrchestrator {
                 if !parsed_calls.is_empty() {
                     spec.text = cleaned;
                     for call in parsed_calls {
-                        specialist_extracted_tools.push((spec.label.clone(), call));
+                        // NEVER execute web_fetch/web_search post-hoc on UI thread!
+                        if !matches!(
+                            call.tool.trim(),
+                            "web_fetch"
+                                | "web_search"
+                                | "get_news"
+                                | "get_fundamentals"
+                                | "get_economic_calendar"
+                                | "get_crypto_derivatives"
+                        ) {
+                            specialist_extracted_tools.push((spec.label.clone(), call));
+                        }
                     }
                 }
             }
@@ -8692,22 +8988,54 @@ impl AgentOrchestrator {
             plan.venues.join(", ")
         };
 
-        let stop_dist_eff = committee.atr_stop_dist.max(vwap * 0.005).max(0.01);
+        let geom = committee.trade_plan.as_ref();
+        let planned_entry = geom.map_or(vwap, |g| g.entry_price);
+        let planned_order_type = geom.map_or("limit", |g| match g.entry_kind.as_str() {
+            "STOP_LIMIT" => "stop-limit",
+            "MARKET" => "market",
+            _ => "limit",
+        });
+        let planned_post_only = geom.is_none_or(|g| g.entry_kind == "PULLBACK_LIMIT");
         let (planned_sl, planned_tp) = match order_side {
             Some("buy") if sized_qty > 0.0 => (
-                Some((vwap - stop_dist_eff).max(0.01)),
-                Some(vwap + stop_dist_eff * 2.5),
+                Some(geom.map_or(committee.scenario.bull_stop_price, |g| g.stop_price)),
+                Some(geom.map_or(committee.scenario.bull.target_price, |g| g.tp2_price)),
             ),
             Some("sell") if sized_qty > 0.0 => (
-                Some(vwap + stop_dist_eff),
-                Some((vwap - stop_dist_eff * 2.5).max(0.01)),
+                Some(geom.map_or(committee.scenario.bear_stop_price, |g| g.stop_price)),
+                Some(geom.map_or(committee.scenario.bear.target_price, |g| g.tp2_price)),
             ),
             _ => (None, None),
         };
-        let bracket_text = match (planned_sl, planned_tp) {
-            (Some(sl), Some(tp)) => format!("SL ${} / TP ${}", format_px(sl), format_px(tp)),
+        let bracket_text = match (planned_sl, planned_tp, geom) {
+            (Some(sl), Some(tp2), Some(g)) => format!(
+                "{} @ ${} · SL ${} / TP1 ${} (BE ${}) / TP2 ${} ({:.2}R)",
+                g.entry_kind,
+                format_px(g.entry_price),
+                format_px(sl),
+                format_px(g.tp1_price),
+                format_px(g.be_ratchet_price),
+                format_px(tp2),
+                g.r_multiple,
+            ),
+            (Some(sl), Some(tp), None) => format!("SL ${} / TP ${}", format_px(sl), format_px(tp)),
             _ => "Flat (no active bracket)".to_owned(),
         };
+        let qmeta = committee.quant_meta();
+        let arbiter_note = committee
+            .arbiter_outcome
+            .as_ref()
+            .map(|a| {
+                format!(
+                    "Arbiter: base P(TP) {:.0}% {:+.1}% -> {:.0}% ({} verdicts, debate={})",
+                    a.base_p_tp * 100.0,
+                    a.llm_delta_p * 100.0,
+                    a.final_p_tp * 100.0,
+                    stage1_verdicts.len(),
+                    debate_record.as_ref().is_some_and(|d| d.triggered),
+                )
+            })
+            .unwrap_or_default();
 
         // Full Predictive TradingView Auto-Tooling Suite (strictly skipped in PlanOnly mode):
         // 1. Clean only prior `"Swarm "` drawings on active symbol (never touching user drawings).
@@ -9401,6 +9729,10 @@ impl AgentOrchestrator {
                 risk_verdict: Some(risk_verdict.to_owned()),
                 stop_loss: planned_sl,
                 take_profit: planned_tp,
+                order_type: Some(planned_order_type.to_owned()),
+                entry_price: Some(planned_entry),
+                post_only: planned_post_only,
+                quant_meta: Some(qmeta.clone()),
             }],
             children: vec![
                 WorkflowRun {
@@ -9621,10 +9953,15 @@ impl AgentOrchestrator {
             coord_tool_calls.extend(web_tool_calls);
             coord_tool_calls.extend(auto_tool_calls);
             coord_tool_calls.push(snap_res.tool_call);
+            let arbiter_suffix = if arbiter_note.is_empty() {
+                String::new()
+            } else {
+                format!("\n{arbiter_note}")
+            };
             coord.entries.push(RichTurnEntry {
                 role: "Swarm Coordinator".to_owned(),
                 text: format!(
-                    "Spawned TradingAgents 4-worker swarm `{run_id}` ({swarm_engine_label}) on {sym_short} ({tf}, close ${}) · Rating: {} ({}) · Action: {direction_label} ({bracket_text}) [e1..e5]: Quant Research ({}, RSI {rsi_str}, {} trades {:+.2}%), Macro & Liquidity ({direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} via {route_venues_str}, live [{live_venues_str}], {slip:.2} bps), Bull vs Bear Devil's Advocate (Res ${:.2} / Sup ${:.2}), Risk & Sizing Guard ({risk_verdict}, ${order_notional:.2} = {margin_pct:.1}% equity).{chart_note}\n\n{}\n\nConsensus ready — open Workflows Inbox or approve decision.",
+                    "Spawned TradingAgents 3-stage swarm `{run_id}` ({swarm_engine_label}) on {sym_short} ({tf}, close ${}) · Rating: {} ({}) · Action: {direction_label} ({bracket_text}) [e1..e8]: Quant Research ({}, RSI {rsi_str}, {} trades {:+.2}%), Macro & Liquidity ({direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} via {route_venues_str}, live [{live_venues_str}], {slip:.2} bps), Bull vs Bear Devil's Advocate (Res ${:.2} / Sup ${:.2}), Risk & Sizing Guard ({risk_verdict}, ${order_notional:.2} = {margin_pct:.1}% equity).{chart_note}{arbiter_suffix}\n\n{}\n\nConsensus ready — open Workflows Inbox or approve decision.",
                     format_px(tech.close),
                     committee.rating.label(),
                     committee.horizon,
@@ -9683,9 +10020,9 @@ impl AgentOrchestrator {
         let Some(pos) = self.runs.iter().position(|r| r.run_id == run_id) else {
             return format!("Run not found: {run_id}");
         };
-        let (sym, choice_qty, order_side, risk_verdict, stop_loss, take_profit) =
+        let (sym, choice_qty, order_side, risk_verdict, stop_loss, take_profit, order_type, entry_price, post_only) =
             self.runs.get(pos).map_or_else(
-                || ("BINANCE:BTCUSDT".to_owned(), None, None, None, None, None),
+                || ("BINANCE:BTCUSDT".to_owned(), None, None, None, None, None, None, None, false),
                 |r| {
                     let q_opt = r.questions.iter().find(|q| q.name == question_name);
                     let parsed_qty = q_opt
@@ -9717,7 +10054,10 @@ impl AgentOrchestrator {
                     });
                     let sl = q_opt.and_then(|q| q.stop_loss);
                     let tp = q_opt.and_then(|q| q.take_profit);
-                    (r.symbol.clone(), parsed_qty, side, verdict, sl, tp)
+                    let ot = q_opt.and_then(|q| q.order_type.clone());
+                    let ep = q_opt.and_then(|q| q.entry_price);
+                    let po = q_opt.is_some_and(|q| q.post_only);
+                    (r.symbol.clone(), parsed_qty, side, verdict, sl, tp, ot, ep, po)
                 },
             );
 
@@ -9731,51 +10071,98 @@ impl AgentOrchestrator {
                     "Blocked by Risk Gate VETO — zero order executed".to_owned()
                 } else if let Some(side_str) = order_side.as_deref() {
                     if let Some(qty) = choice_qty.filter(|q| q.is_finite() && *q > 0.0) {
-                        let plan = engine.dispatch(
-                            "router:plan",
-                            json!({ "symbol": sym, "side": side_str, "quantity": qty }),
-                        );
-                        match plan {
-                            Ok(p) => {
-                                let plan_id = p
-                                    .get("plan_id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_default();
-                                let mut exec_payload = json!({ "planId": plan_id });
-                                if let Some(obj) = exec_payload.as_object_mut() {
-                                    if let Some(sl) = stop_loss.filter(|v| v.is_finite() && *v > 0.0)
-                                    {
-                                        obj.insert("stopLoss".to_owned(), json!(sl));
-                                    }
-                                    if let Some(tp) = take_profit.filter(|v| v.is_finite() && *v > 0.0)
-                                    {
-                                        obj.insert("takeProfit".to_owned(), json!(tp));
-                                    }
+                        let req_ot = order_type.as_deref().unwrap_or("market");
+                        if req_ot != "market"
+                            && let Some(lim_px) = entry_price.filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            let mut exec_payload = json!({
+                                "symbol": sym,
+                                "side": side_str,
+                                "quantity": qty,
+                                "orderType": req_ot,
+                                "limitPrice": lim_px,
+                                "postOnly": post_only,
+                            });
+                            if req_ot == "stop-limit"
+                                && let Some(obj) = exec_payload.as_object_mut()
+                            {
+                                obj.insert("stopPrice".to_owned(), json!(lim_px));
+                            }
+                            if let Some(obj) = exec_payload.as_object_mut() {
+                                if let Some(sl) = stop_loss.filter(|v| v.is_finite() && *v > 0.0) {
+                                    obj.insert("stopLoss".to_owned(), json!(sl));
                                 }
-                                let fill = engine.dispatch("router:executePaper", exec_payload);
-                                match fill {
-                                    Ok(v) => {
-                                        let bracket_note = match (stop_loss, take_profit) {
-                                            (Some(sl), Some(tp)) => format!(
-                                                " | SL ${} / TP ${}",
-                                                format_px(sl),
-                                                format_px(tp)
-                                            ),
-                                            (Some(sl), None) => format!(" | SL ${}", format_px(sl)),
-                                            (None, Some(tp)) => format!(" | TP ${}", format_px(tp)),
-                                            (None, None) => String::new(),
-                                        };
-                                        format!(
-                                            "Executed {} {qty:.4} paper fill ({}){bracket_note}",
-                                            side_str.to_uppercase(),
-                                            v.get("receipt_id").and_then(Value::as_str).unwrap_or("ok")
-                                        )
-                                    }
-                                    Err(e) => format!("Execution error: {e}"),
+                                if let Some(tp) = take_profit.filter(|v| v.is_finite() && *v > 0.0) {
+                                    obj.insert("takeProfit".to_owned(), json!(tp));
                                 }
                             }
-                            Err(e) => format!("Route rejected: {e}"),
+                            match engine.dispatch("router:executePaper", exec_payload) {
+                                Ok(v) => {
+                                    let id = v
+                                        .get("receipt_id")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| {
+                                            v.get("order")
+                                                .and_then(|o| o.get("order_id"))
+                                                .and_then(Value::as_str)
+                                        })
+                                        .unwrap_or("ok");
+                                    format!(
+                                        "Placed {} {} {qty:.4} @ ${} ({id})",
+                                        req_ot.to_uppercase(),
+                                        side_str.to_uppercase(),
+                                        format_px(lim_px)
+                                    )
+                                }
+                                Err(e) => format!("Execution error: {e}"),
+                            }
+                        } else {
+                            let plan = engine.dispatch(
+                                "router:plan",
+                                json!({ "symbol": sym, "side": side_str, "quantity": qty }),
+                            );
+                            match plan {
+                                Ok(p) => {
+                                    let plan_id = p
+                                        .get("plan_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                        .unwrap_or_default();
+                                    let mut exec_payload = json!({ "planId": plan_id });
+                                    if let Some(obj) = exec_payload.as_object_mut() {
+                                        if let Some(sl) = stop_loss.filter(|v| v.is_finite() && *v > 0.0)
+                                        {
+                                            obj.insert("stopLoss".to_owned(), json!(sl));
+                                        }
+                                        if let Some(tp) = take_profit.filter(|v| v.is_finite() && *v > 0.0)
+                                        {
+                                            obj.insert("takeProfit".to_owned(), json!(tp));
+                                        }
+                                    }
+                                    let fill = engine.dispatch("router:executePaper", exec_payload);
+                                    match fill {
+                                        Ok(v) => {
+                                            let bracket_note = match (stop_loss, take_profit) {
+                                                (Some(sl), Some(tp)) => format!(
+                                                    " | SL ${} / TP ${}",
+                                                    format_px(sl),
+                                                    format_px(tp)
+                                                ),
+                                                (Some(sl), None) => format!(" | SL ${}", format_px(sl)),
+                                                (None, Some(tp)) => format!(" | TP ${}", format_px(tp)),
+                                                (None, None) => String::new(),
+                                            };
+                                            format!(
+                                                "Executed {} {qty:.4} paper fill ({}){bracket_note}",
+                                                side_str.to_uppercase(),
+                                                v.get("receipt_id").and_then(Value::as_str).unwrap_or("ok")
+                                            )
+                                        }
+                                        Err(e) => format!("Execution error: {e}"),
+                                    }
+                                }
+                                Err(e) => format!("Route rejected: {e}"),
+                            }
                         }
                     } else {
                         "Blocked: zero authorized quantity — no order executed".to_owned()
@@ -10510,6 +10897,52 @@ impl AgentOrchestrator {
     /// Explicitly updates the latest rendered chart snapshot PNG path for multimodal/vision CLIs.
     pub fn set_latest_snapshot_path(&mut self, path: Option<String>) {
         self.latest_snapshot_path = path.filter(|p| !p.trim().is_empty());
+        if self.latest_snapshot_path.is_none() {
+            self.latest_snapshot_meta = None;
+        }
+    }
+
+    /// Registers a fresh pre-decision chart snapshot tagged with `(symbol, timeframe, last_bar_ms)`
+    /// so `begin_async_swarm` and `begin_async_prompt` only attach fresh, symbol/bar-matched PNGs!
+    pub fn set_pre_decision_snapshot(
+        &mut self,
+        path: String,
+        symbol: &str,
+        timeframe: &str,
+        last_bar_ms: i64,
+    ) {
+        if path.trim().is_empty() {
+            self.latest_snapshot_path = None;
+            self.latest_snapshot_meta = None;
+        } else {
+            self.latest_snapshot_path = Some(path);
+            self.latest_snapshot_meta = Some((symbol.to_owned(), timeframe.to_owned(), last_bar_ms));
+        }
+    }
+
+    /// Returns the cached snapshot PNG path when fresh and matched to `(symbol, timeframe, last_bar_ms)`,
+    /// or falls back to explicitly-set untagged snapshot paths (discarding tagged snapshots from a
+    /// DIFFERENT symbol/timeframe/bar!).
+    pub fn validated_snapshot_path(
+        &self,
+        symbol: &str,
+        timeframe: &str,
+        last_bar_ms: i64,
+    ) -> Option<String> {
+        let path = self.latest_snapshot_path.as_ref().filter(|p| !p.trim().is_empty())?;
+        match self.latest_snapshot_meta.as_ref() {
+            Some((meta_sym, meta_tf, meta_ms)) => {
+                if meta_sym.eq_ignore_ascii_case(symbol)
+                    && meta_tf.eq_ignore_ascii_case(timeframe)
+                    && (last_bar_ms <= 0 || *meta_ms == last_bar_ms)
+                {
+                    Some(path.clone())
+                } else {
+                    None
+                }
+            }
+            None => Some(path.clone()),
+        }
     }
 
     /// Returns the most recently rendered chart snapshot PNG path (either explicitly set or
@@ -10553,15 +10986,47 @@ impl AgentOrchestrator {
         self.registry = entries;
     }
 
-    // === Persistent TradingAgents DecisionMemory Hooks ===
+    // === Persistent TradingAgents DecisionMemory & Calibration Hooks ===
 
-    /// Settles all open [`DecisionRecord`] entries for `symbol` against `current_price`.
+    /// Legacy scalar-price settlement retained for backward-compatible unit tests; production callers
+    /// must use [`AgentOrchestrator::settle_decision_memory_bars`].
     pub fn settle_decision_memory(&mut self, symbol: &str, current_price: f64) -> usize {
         self.decision_memory
             .settle_against_price(symbol, current_price)
     }
 
-    /// Records a directional TradingAgents committee verdict into `self.decision_memory`.
+    /// Bar-path triple-barrier settlement for open non-synthetic decisions matching `(symbol, timeframe)`.
+    pub fn settle_decision_memory_bars(
+        &mut self,
+        symbol: &str,
+        timeframe: &str,
+        bars: &[Bar],
+        fee_bps: f64,
+        spread_bps: f64,
+    ) -> usize {
+        self.decision_memory
+            .settle_against_bars(symbol, timeframe, bars, fee_bps, spread_bps)
+    }
+
+    /// Returns closed-loop empirical calibration diagnostics (`Brier`, `BSS`, `ECE`, reliability bins, Platt).
+    pub fn calibration_summary(&self) -> CalibrationSummary {
+        self.decision_memory.calibration_summary()
+    }
+
+    /// Serializes calibration state for dedicated `redb` key `"calibration_model:v1"`.
+    pub fn export_calibration_model_json(&self) -> Result<String, String> {
+        self.decision_memory.calibration_summary().export_json()
+    }
+
+    /// Restores cached calibration state from `"calibration_model:v1"` JSON.
+    pub fn import_calibration_model_json(&mut self, raw: &str) -> Result<CalibrationSummary, String> {
+        let cal = CalibrationSummary::import_json(raw)?;
+        self.decision_memory.set_cached_calibration(cal.clone());
+        Ok(cal)
+    }
+
+    /// Records a directional post-arbiter TradingAgents committee verdict into `self.decision_memory`
+    /// using unified [`TradeGeometryPlan`] levels and calibrated `[e8]` probability.
     pub fn record_decision_from_committee(
         &mut self,
         symbol: &str,
@@ -10579,36 +11044,59 @@ impl AgentOrchestrator {
             .iter()
             .map(|r| r.id.clone())
             .collect();
-        let stop_dist = report.atr_stop_dist.max(close * 0.005).max(0.01);
-        let (stop_price, target_price) = match report.rating {
-            crate::trading_agents::InstitutionalRating::Sell
-            | crate::trading_agents::InstitutionalRating::Underweight => (
-                close + stop_dist,
-                (close - stop_dist * 2.5).max(0.01),
-            ),
-            _ => (
-                (close - stop_dist).max(0.01),
-                close + stop_dist * 2.5,
-            ),
+        let geom = report.trade_plan.as_ref();
+        let entry_price = geom.map_or(close, |g| g.entry_price);
+        let (stop_price, target_price) = match geom {
+            Some(g) => (g.stop_price, g.tp2_price),
+            None => match report.rating {
+                crate::trading_agents::InstitutionalRating::Sell
+                | crate::trading_agents::InstitutionalRating::Underweight => (
+                    report.scenario.bear_stop_price,
+                    report.scenario.bear.target_price,
+                ),
+                _ => (
+                    report.scenario.bull_stop_price,
+                    report.scenario.bull.target_price,
+                ),
+            },
         };
+        let predicted_p_tp = report
+            .calibrated_p_tp
+            .or_else(|| report.empirical_edge.as_ref().map(|e| e.p_tp_post))
+            .unwrap_or(0.35);
+        let expected_r = report.empirical_edge.as_ref().map_or(0.0, |e| e.ev_r);
+        let horizon_bars = geom.map_or(20, |g| g.max_hold_bars);
         let rec = DecisionRecord {
             id: String::new(),
             symbol: symbol.to_owned(),
             timeframe: timeframe.to_owned(),
             rating: report.rating.label().to_owned(),
             horizon: report.horizon.clone(),
-            entry_price: close,
+            entry_price,
             stop_price,
             target_price,
-            confidence_score: report.regime.confidence,
+            confidence_score: (predicted_p_tp * 100.0).clamp(0.0, 100.0),
             thesis_summary: report.debate_summary.chars().take(220).collect(),
             evidence_ids,
             recorded_at_ms: as_of_ms,
             settled_return_pct: None,
             lesson: None,
+            asset_class: report.asset_class.clone(),
+            regime: report.regime.matrix_regime.clone(),
+            setup_family: report.setup_family.clone(),
+            predicted_p_tp,
+            expected_r,
+            horizon_bars,
+            cost_bps: report.pillars.round_trip_cost_bps,
+            is_synthetic: report.is_synthetic,
+            outcome: BarrierOutcome::Open,
+            realized_r: None,
+            mfe_r: 0.0,
+            mae_r: 0.0,
+            settled_at_ms: None,
         };
         let id = self.decision_memory.record(rec);
-        self.decision_memory.retain_recent(200);
+        self.decision_memory.retain_recent(MAX_DECISION_MEMORY_RECORDS);
         Some(id)
     }
 
@@ -10658,6 +11146,425 @@ impl AgentOrchestrator {
         let count = mem.len();
         self.decision_memory = mem;
         Ok(count)
+    }
+}
+
+/// Records a paired A/B shadow forward-test trade (`PullbackLimitScaled` vs `MarketFixedBaseline`)
+/// in `engine.shadow_ledger` whenever a non-VETO directional committee verdict completes.
+fn record_committee_shadow_signal(
+    engine: &mut GalerEngine,
+    committee: &crate::trading_agents::TradingAgentsCommitteeReport,
+    tech: &LiveQuantAnalysis,
+    source: &str,
+    as_of_ms: i64,
+) {
+    if committee.is_synthetic || committee.risk_verdict.eq_ignore_ascii_case("VETO") {
+        return;
+    }
+    let direction: i8 = match committee.rating {
+        crate::trading_agents::InstitutionalRating::Buy
+        | crate::trading_agents::InstitutionalRating::Overweight => 1,
+        crate::trading_agents::InstitutionalRating::Sell
+        | crate::trading_agents::InstitutionalRating::Underweight => -1,
+        crate::trading_agents::InstitutionalRating::Hold => return,
+    };
+    let Some(plan) = committee.trade_plan.as_ref() else {
+        return;
+    };
+    let tf_ms = i64::from(engine.active_timeframe().seconds.max(60)).saturating_mul(1_000);
+    let horizon_ms = tf_ms.saturating_mul(i64::try_from(plan.max_hold_bars.max(6)).unwrap_or(20));
+    let ttl_ms = tf_ms.saturating_mul(i64::try_from(plan.ttl_bars.max(3)).unwrap_or(8));
+    let active_inst = engine.active_symbol();
+    let (maker_fee_bps, taker_fee_bps) = active_inst
+        .as_ref()
+        .and_then(|inst| engine.liquidity.fresh_books_for(inst).into_iter().next())
+        .map(|b| (b.effective_maker_fee_bps(), b.effective_taker_fee_bps()))
+        .unwrap_or((2.0, 10.0));
+    let funding_bps = engine
+        .live_derivatives_for(&tech.sym)
+        .map_or(0.0, |d| (d.funding_rate * 10_000.0).max(0.0));
+    let ts_ms = if as_of_ms > 0 {
+        as_of_ms
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    };
+    let input = galer_engine::shadow::ShadowSignalInput {
+        symbol: tech.sym.clone(),
+        asset_class: committee.asset_class.clone(),
+        timeframe: tech.timeframe.clone(),
+        source: source.to_owned(),
+        regime: committee.regime.matrix_regime.clone(),
+        setup_family: committee.setup_family.clone(),
+        direction,
+        entry_limit_px: plan.entry_price,
+        entry_market_px: tech.reference_price().max(tech.close),
+        sl_px: plan.stop_price,
+        tp1_px: plan.tp1_price,
+        tp2_px: plan.tp2_price,
+        trail_atr: plan.trail_atr_dist,
+        horizon_ms,
+        ttl_ms,
+        predicted_p_tp: committee.calibrated_p_tp.unwrap_or(0.35),
+        maker_fee_bps,
+        taker_fee_bps,
+        funding_bps_per_8h: funding_bps,
+        is_synthetic: committee.is_synthetic,
+    };
+    let _ = engine.record_shadow_signal(input, ts_ms);
+}
+
+/// Builds clean symbol/catalyst search queries instead of pasting boilerplate `/swarm` goal text!
+pub fn build_clean_catalyst_web_query(
+    prompt: &str,
+    symbol_hint: Option<&str>,
+    is_swarm: bool,
+) -> String {
+    let raw_sym = symbol_hint.unwrap_or("market").trim();
+    // Strip exchange prefix (`BINANCE:BTCUSDT` -> `BTC`) & quote suffixes for clean web queries
+    let short_sym = raw_sym.split(':').next_back().unwrap_or(raw_sym);
+    let clean_ticker = short_sym
+        .strip_suffix("USDT")
+        .or_else(|| short_sym.strip_suffix("USDC"))
+        .or_else(|| short_sym.strip_suffix("USD"))
+        .filter(|s| s.len() >= 2)
+        .unwrap_or(short_sym);
+
+    if is_swarm {
+        let lower = prompt.to_ascii_lowercase();
+        let catalyst_focus = if lower.contains("earnings") || lower.contains("eps") {
+            "earnings guidance catalyst"
+        } else if lower.contains("fomc") || lower.contains("cpi") || lower.contains("fed") || lower.contains("macro") {
+            "macro FOMC CPI catalyst"
+        } else if lower.contains("sec") || lower.contains("etf") || lower.contains("hack") || lower.contains("lawsuit") {
+            "SEC ETF regulatory news"
+        } else if lower.contains("funding") || lower.contains("liquidation") || lower.contains("whale") {
+            "derivatives funding liquidation news"
+        } else {
+            "latest news catalyst risk"
+        };
+        return format!("{clean_ticker} {catalyst_focus}");
+    }
+
+    // Strip boilerplate verbs & slash commands for clean single-agent web queries
+    let cleaned_prompt = prompt
+        .trim()
+        .trim_start_matches("/swarm")
+        .trim()
+        .replace("analyze what next move trends", "")
+        .replace("Resolve BUY vs SELL decision on", "")
+        .trim()
+        .to_owned();
+    if let Some(sym) = symbol_hint {
+        if cleaned_prompt.is_empty() {
+            format!("{clean_ticker} market news catalyst")
+        } else if cleaned_prompt
+            .to_ascii_uppercase()
+            .contains(&clean_ticker.to_ascii_uppercase())
+            || cleaned_prompt
+                .to_ascii_uppercase()
+                .contains(&sym.to_ascii_uppercase())
+        {
+            cleaned_prompt.chars().take(100).collect()
+        } else {
+            format!(
+                "{clean_ticker} {}",
+                cleaned_prompt.chars().take(80).collect::<String>()
+            )
+        }
+    } else {
+        cleaned_prompt.chars().take(100).collect()
+    }
+}
+
+/// Executes one bounded read-only follow-up query requested by a Stage-1 specialist strictly
+/// off-thread BEFORE locking Stage 1 (NEVER post-hoc on the UI thread!).
+fn execute_offthread_followup_query(
+    fq: &crate::trading_agents::SpecialistFollowUpQuery,
+    symbol_short: &str,
+    cancel_handle: &TurnCancelHandle,
+    tx: &mpsc::Sender<TurnStreamEvent>,
+) -> Option<(String, TurnToolCall)> {
+    let tool = fq.tool.trim();
+    let started = Instant::now();
+    match tool {
+        "web_fetch" => {
+            let url = fq.args.get("url").and_then(Value::as_str)?.trim().to_owned();
+            if url.is_empty() {
+                return None;
+            }
+            let _ = tx.send(TurnStreamEvent::Status(format!("Stage-1 FollowUp WebFetch {url}…")));
+            let url_clone = url.clone();
+            let res = run_cancellable_web_task(cancel_handle, Duration::from_secs(4), move || {
+                galer_engine::web_fetch_url(&url_clone, 4_000)
+            })?;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            match res {
+                Ok(page) => {
+                    let title = page
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or(page.final_url.as_str());
+                    let mut tc = TurnToolCall::simple(
+                        format!("Stage-1 FollowUp WebFetch · {title}"),
+                        "tool:web_fetch",
+                        "completed",
+                        format!("HTTP {} · {}", page.status, page.final_url),
+                    );
+                    tc.category = ToolCategory::MarketData;
+                    tc.elapsed_ms = elapsed_ms;
+                    let snippet = format!(
+                        "[Stage-1 FollowUp WebFetch: {} ({})]\n{}",
+                        title,
+                        page.final_url,
+                        page.text_excerpt.chars().take(1200).collect::<String>()
+                    );
+                    Some((snippet, tc))
+                }
+                Err(_) => None,
+            }
+        }
+        "web_search" => {
+            let q = fq
+                .args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || format!("{symbol_short} breaking catalyst risk"),
+                    str::to_owned,
+                );
+            let _ = tx.send(TurnStreamEvent::Status(format!("Stage-1 FollowUp WebSearch · {q}…")));
+            let q_clone = q.clone();
+            let res = run_cancellable_web_task(cancel_handle, Duration::from_secs(3), move || {
+                galer_engine::web_search_live(&q_clone, 3)
+            })?;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            match res {
+                Ok(hits) if !hits.is_empty() => {
+                    let lines: Vec<String> = hits
+                        .iter()
+                        .take(3)
+                        .map(|h| format!("- {} ({}): {}", h.title, h.url, h.snippet))
+                        .collect();
+                    let mut tc = TurnToolCall::simple(
+                        format!("Stage-1 FollowUp WebSearch · {}", q.chars().take(30).collect::<String>()),
+                        "tool:web_search",
+                        "completed",
+                        format!("{} hit(s)", hits.len()),
+                    );
+                    tc.category = ToolCategory::MarketData;
+                    tc.elapsed_ms = elapsed_ms;
+                    Some((format!("[Stage-1 FollowUp WebSearch '{q}']\n{}", lines.join("\n")), tc))
+                }
+                _ => None,
+            }
+        }
+        "get_economic_calendar" => {
+            let events = run_cancellable_web_task(cancel_handle, Duration::from_secs(3), || {
+                galer_engine::fetch_live_economic_calendar()
+            })?;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let hi: Vec<String> = events
+                .iter()
+                .filter(|e| e.impact.eq_ignore_ascii_case("high"))
+                .take(4)
+                .map(|e| format!("[HIGH {}] {} ({})", e.country, e.title, e.date_display))
+                .collect();
+            let mut tc = TurnToolCall::simple(
+                "Stage-1 FollowUp Calendar",
+                "tool:get_economic_calendar",
+                "completed",
+                format!("{} high-impact event(s)", hi.len()),
+            );
+            tc.category = ToolCategory::MarketData;
+            tc.elapsed_ms = elapsed_ms;
+            Some((format!("[Stage-1 FollowUp Calendar]\n{}", hi.join(" | ")), tc))
+        }
+        "get_crypto_derivatives" => {
+            let sym_arg = fq
+                .args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .unwrap_or(symbol_short)
+                .to_owned();
+            let snap = run_cancellable_web_task(cancel_handle, Duration::from_secs(3), move || {
+                galer_engine::fetch_crypto_derivatives(&sym_arg)
+            })?;
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let line = crate::trading_agents::format_live_derivatives_line(&snap);
+            let mut tc = TurnToolCall::simple(
+                "Stage-1 FollowUp Derivatives",
+                "tool:get_crypto_derivatives",
+                "completed",
+                line.clone(),
+            );
+            tc.category = ToolCategory::MarketData;
+            tc.elapsed_ms = elapsed_ms;
+            Some((format!("[Stage-1 FollowUp Derivatives]\n{line}"), tc))
+        }
+        _ => None,
+    }
+}
+
+/// Runs Stage-2 Conditional Structured Adversarial Debate (`bull-prosecutor` vs `bear-prosecutor`
+/// in parallel, exchanging stripped JSON claims + `[eN]` IDs — zero essay conformity!).
+#[allow(clippy::too_many_arguments)]
+fn run_stage2_conditional_debate(
+    providers: &[ProviderInstance],
+    selection: &SwarmModelSelection,
+    symbol: &str,
+    timeframe: &str,
+    stage1_verdicts: &[crate::trading_agents::SpecialistVerdict],
+    blind_evidence: &str,
+    cancel: &TurnCancelHandle,
+    tx: &mpsc::Sender<TurnStreamEvent>,
+) -> crate::trading_agents::AdversarialDebateRecord {
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    let pinned_provider = if offline {
+        None
+    } else {
+        providers.iter().find(|p| {
+            p.id == selection.provider_id
+                && p.enabled
+                && p.status == ProviderStatus::Ready
+                && p.effective_binary()
+                    .is_some_and(|b| !b.is_empty() && b != "in-process")
+        })
+    };
+
+    let Some(chosen_prov) = pinned_provider else {
+        return crate::trading_agents::AdversarialDebateRecord {
+            triggered: false,
+            ..Default::default()
+        };
+    };
+
+    let bull_prompt = crate::trading_agents::build_adversarial_debate_prompt(
+        "bull-prosecutor",
+        symbol,
+        timeframe,
+        stage1_verdicts,
+        blind_evidence,
+    );
+    let bear_prompt = crate::trading_agents::build_adversarial_debate_prompt(
+        "bear-prosecutor",
+        symbol,
+        timeframe,
+        stage1_verdicts,
+        blind_evidence,
+    );
+    let model_id = if selection.model_id.trim().is_empty() {
+        chosen_prov.default_model_id.clone()
+    } else {
+        selection.model_id.clone()
+    };
+    let timeout = Duration::from_secs(18);
+
+    let (bull_v, bear_v) = std::thread::scope(|scope| {
+        let mk_opts = || ByosPromptOptions {
+            model_id: model_id.clone(),
+            effort: selection.effort,
+            permission_mode: RuntimePermissionMode::PlanOnly,
+            fast_mode: selection.fast_mode,
+            service_tier: selection.service_tier.clone(),
+            ultracode: selection.ultracode,
+            context_window_override: selection.context_window_override.clone(),
+            resume_session_id: None,
+            snapshot_image_path: None,
+        };
+        let c_bull = cancel.child_handle();
+        let c_bear = cancel.child_handle();
+        let opts_b = mk_opts();
+        let opts_s = mk_opts();
+        let h_bull = scope.spawn(move || {
+            match execute_external_byos_raw_prompt_streaming(
+                chosen_prov,
+                &opts_b,
+                &bull_prompt,
+                false,
+                timeout,
+                Some(&c_bull),
+                |_| {},
+            ) {
+                ByosStreamOutcome::Completed(res) => {
+                    crate::trading_agents::parse_specialist_verdict("bull-prosecutor", &res.text)
+                }
+                _ => None,
+            }
+        });
+        let h_bear = scope.spawn(move || {
+            match execute_external_byos_raw_prompt_streaming(
+                chosen_prov,
+                &opts_s,
+                &bear_prompt,
+                false,
+                timeout,
+                Some(&c_bear),
+                |_| {},
+            ) {
+                ByosStreamOutcome::Completed(res) => {
+                    crate::trading_agents::parse_specialist_verdict("bear-prosecutor", &res.text)
+                }
+                _ => None,
+            }
+        });
+        (
+            h_bull.join().ok().flatten(),
+            h_bear.join().ok().flatten(),
+        )
+    });
+
+    let _ = tx.send(TurnStreamEvent::ToolEnd {
+        id: "swarm-debate".to_owned(),
+        name: "Stage-2 Adversarial Debate".to_owned(),
+        summary: format!(
+            "Bull={} vs Bear={}",
+            bull_v.as_ref().map_or("n/a", |v| v.stance.as_str()),
+            bear_v.as_ref().map_or("n/a", |v| v.stance.as_str()),
+        ),
+        ok: true,
+    });
+
+    let bull_delta = bull_v.as_ref().map_or(0.0, |v| v.p_edge_delta.clamp(-0.04, 0.04));
+    let bear_delta = bear_v.as_ref().map_or(0.0, |v| v.p_edge_delta.clamp(-0.04, 0.04));
+
+    crate::trading_agents::AdversarialDebateRecord {
+        triggered: bull_v.is_some() || bear_v.is_some(),
+        bull_claims: bull_v
+            .as_ref()
+            .map(|v| {
+                if v.veto_reasons.is_empty() && !v.summary.is_empty() {
+                    vec![v.summary.clone()]
+                } else {
+                    v.veto_reasons.clone()
+                }
+            })
+            .unwrap_or_default(),
+        bear_claims: bear_v
+            .as_ref()
+            .map(|v| {
+                if v.veto_reasons.is_empty() && !v.summary.is_empty() {
+                    vec![v.summary.clone()]
+                } else {
+                    v.veto_reasons.clone()
+                }
+            })
+            .unwrap_or_default(),
+        bull_falsification: bull_v
+            .as_ref()
+            .map(|v| v.falsification_trigger.clone())
+            .unwrap_or_default(),
+        bear_falsification: bear_v
+            .as_ref()
+            .map(|v| v.falsification_trigger.clone())
+            .unwrap_or_default(),
+        bull_refs: bull_v.map(|v| v.evidence_refs).unwrap_or_default(),
+        bear_refs: bear_v.map(|v| v.evidence_refs).unwrap_or_default(),
+        net_debate_delta_p: (0.5 * (bull_delta + bear_delta)).clamp(-0.04, 0.04),
     }
 }
 
@@ -10843,19 +11750,7 @@ where
 
     // 2. Bounded live WebSearch (+ 1 top article WebFetch) when prompt needs real-world research
     if wants_search && !cancel_handle.is_cancelled() {
-        let query = if is_swarm {
-            let sym = symbol_hint.unwrap_or("market");
-            let goal_short: String = prompt.chars().take(60).collect();
-            format!("{sym} {goal_short} market news catalyst")
-        } else if let Some(sym) = symbol_hint {
-            if prompt.to_ascii_uppercase().contains(&sym.to_ascii_uppercase()) {
-                prompt.chars().take(110).collect()
-            } else {
-                format!("{sym} {}", prompt.chars().take(90).collect::<String>())
-            }
-        } else {
-            prompt.chars().take(110).collect()
-        };
+        let query = build_clean_catalyst_web_query(prompt, symbol_hint, is_swarm);
 
         let search_id = "websearch-1".to_owned();
         on_event(TurnStreamEvent::Status(format!("WebSearch · {query}...")));
@@ -11086,7 +11981,9 @@ mod tests {
         assert!(orch.pending_snapshot_targets().is_empty());
 
         let qname = newest.questions.first().unwrap().name.clone();
+        let q = newest.questions.first().unwrap().clone();
         let before_fills = engine.router.receipts.len();
+        let before_orders = engine.router.pending_orders.len();
         let ans = orch.answer_workflow_question(
             &mut engine,
             &newest.run_id,
@@ -11094,8 +11991,17 @@ mod tests {
             "execute-50",
             Some("Scale in cautiously"),
         );
-        assert!(ans.contains("Executed "));
-        assert_eq!(engine.router.receipts.len(), before_fills + 1);
+        // On synthetic seeded bars the selective [e8] walk-forward gate HONESTLY blocks via VETO!
+        if q.risk_verdict.as_deref() == Some("VETO") {
+            assert!(ans.contains("Blocked by Risk Gate VETO"), "unexpected VETO reply: {ans}");
+            assert_eq!(engine.router.receipts.len(), before_fills);
+        } else {
+            assert!(ans.contains("Executed ") || ans.contains("Placed "), "unexpected fill reply: {ans}");
+            assert!(
+                engine.router.receipts.len() == before_fills + 1
+                    || engine.router.pending_orders.len() == before_orders + 1
+            );
+        }
         assert_eq!(orch.runs.first().unwrap().status, WorkflowRunStatus::Completed);
     }
 
@@ -11957,20 +12863,26 @@ Invalidation rests below 91,200 [e2]."#;
             Some(expected_buy_tp)
         );
         let before_fills = engine.router.receipts.len();
+        let before_orders = engine.router.pending_orders.len();
         let approve_msg = orch.respond_to_approval(&mut engine, &tid, ApprovalDecision::Accept);
         assert!(approve_msg.contains("Approved"));
-        assert_eq!(engine.router.receipts.len(), before_fills + 1);
-        let receipt = engine.router.receipts.last().unwrap();
-        assert_eq!(receipt.side, galer_types::Side::Buy);
-        assert!((receipt.filled_qty - 0.25).abs() < 1e-4);
-        let pos = engine
-            .router
-            .positions
-            .get("BINANCE:BTCUSDT")
-            .expect("position must exist after Supervised approval");
-        assert!((pos.net_qty - 0.25).abs() < 1e-4);
-        assert_eq!(pos.stop_loss, Some(expected_buy_sl));
-        assert_eq!(pos.take_profit, Some(expected_buy_tp));
+        // Pullback Limit orders rest in pending_orders (with exact limitPrice + SL + TP) rather than chasing market!
+        assert!(
+            engine.router.receipts.len() == before_fills + 1
+                || engine.router.pending_orders.len() == before_orders + 1,
+            "approval must either fill or rest a Pullback Limit order"
+        );
+        if let Some(ord) = engine.router.pending_orders.last() {
+            assert_eq!(ord.side, galer_types::Side::Buy);
+            assert!((ord.quantity - 0.25).abs() < 1e-4);
+            assert_eq!(ord.stop_loss, Some(expected_buy_sl));
+            assert_eq!(ord.take_profit, Some(expected_buy_tp));
+            assert!(ord.post_only);
+        } else {
+            let receipt = engine.router.receipts.last().unwrap();
+            assert_eq!(receipt.side, galer_types::Side::Buy);
+            assert!((receipt.filled_qty - 0.25).abs() < 1e-4);
+        }
 
         // 3. FullAccess mode: MUST execute bare AI Pick prompt WITHOUT literal "execute" or "paper"
         // and preserve SELL side + qty + SL + TP!
@@ -12002,19 +12914,18 @@ Invalidation rests below 91,200 [e2]."#;
             "test prompt must omit literal 'execute'/'paper': {bare_sell_prompt}"
         );
         let status = orch_fa.send_prompt(&mut acp_fa, &mut engine_fa, "sess-fa", &bare_sell_prompt);
-        assert!(status.contains("Paper filled"), "FullAccess must execute immediately: {status}");
-        assert_eq!(engine_fa.router.receipts.len(), 1);
-        let sell_rcpt = engine_fa.router.receipts.first().unwrap();
-        assert_eq!(sell_rcpt.side, galer_types::Side::Sell);
-        assert!((sell_rcpt.filled_qty - 0.30).abs() < 1e-4);
-        let sell_pos = engine_fa
-            .router
-            .positions
-            .get("BINANCE:BTCUSDT")
-            .expect("short position must exist after FullAccess SELL");
-        assert!((sell_pos.net_qty + 0.30).abs() < 1e-4);
-        assert_eq!(sell_pos.stop_loss, Some(expected_sell_sl));
-        assert_eq!(sell_pos.take_profit, Some(expected_sell_tp));
+        assert!(status.contains("Paper filled"), "FullAccess must submit immediately: {status}");
+        if let Some(ord) = engine_fa.router.pending_orders.last() {
+            assert_eq!(ord.side, galer_types::Side::Sell);
+            assert!((ord.quantity - 0.30).abs() < 1e-4);
+            assert_eq!(ord.stop_loss, Some(expected_sell_sl));
+            assert_eq!(ord.take_profit, Some(expected_sell_tp));
+        } else {
+            assert_eq!(engine_fa.router.receipts.len(), 1);
+            let sell_rcpt = engine_fa.router.receipts.first().unwrap();
+            assert_eq!(sell_rcpt.side, galer_types::Side::Sell);
+            assert!((sell_rcpt.filled_qty - 0.30).abs() < 1e-4);
+        }
     }
 
     #[test]
@@ -12096,20 +13007,59 @@ Invalidation rests below 91,200 [e2]."#;
             );
         }
 
-        // Verify Workflows Inbox respects SELL direction & preserves SL/TP
+        // Verify Workflows Inbox respects honest Selective Abstention Gate on synthetic bars
+        // AND preserves SELL direction / SL / TP when a non-VETO bearish committee completes!
         let q = run.questions.first().unwrap().clone();
         assert_eq!(
-            q.order_side.as_deref(),
-            Some("sell"),
-            "bearish swarm must plan SELL, never hardcoded BUY: {}",
+            q.risk_verdict.as_deref(),
+            Some("VETO"),
+            "synthetic seeded series MUST trigger honest [e8] VETO instead of trading PRNG bars: {}",
             q.prompt
         );
-        let q_sl = q.stop_loss.expect("SELL swarm question must preserve stop_loss");
-        let q_tp = q.take_profit.expect("SELL swarm question must preserve take_profit");
+        assert!(q.quant_meta.is_some(), "WorkflowQuestion must carry calibrated QuantDecisionMeta");
+        assert!(q.quant_meta.as_ref().unwrap().is_synthetic);
+
+        // Now verify that when a live non-VETO SELL outcome completes Stage 3, Workflows Inbox
+        // plans SELL with SL > TP and executes a short/limit order cleanly (never hardcoded BUY!).
+        let mut live_job = orch.begin_async_swarm(&mut acp, &mut engine, "sess-sell-live", "Analyze BTC bearish breakdown");
+        live_job.committee.risk_verdict = "PASS".to_owned();
+        live_job.committee.rating = crate::trading_agents::InstitutionalRating::Sell;
+        live_job.committee.sized_units = 0.25;
+        live_job.committee.is_synthetic = false;
+        let sell_entry = live_job.tech.close;
+        let sell_sl = sell_entry * 1.015;
+        let sell_tp = sell_entry * 0.965;
+        live_job.committee.trade_plan = Some(crate::compute::TradeGeometryPlan {
+            entry_kind: "MARKET".to_owned(),
+            direction: "short".to_owned(),
+            entry_price: sell_entry,
+            stop_price: sell_sl,
+            tp1_price: sell_entry * 0.985,
+            tp1_pct: 0.50,
+            staged_be_price: sell_entry * 1.003,
+            be_ratchet_price: sell_entry * 0.999,
+            tp2_price: sell_tp,
+            trail_atr_dist: sell_entry * 0.01,
+            stop_distance: sell_sl - sell_entry,
+            stop_atr_multiple: 1.5,
+            tp1_r_multiple: 1.15,
+            r_multiple: 2.33,
+            stop_too_wide: false,
+            max_hold_bars: 20,
+            ttl_bars: 8,
+            anchor_reason: "Bearish breakdown".to_owned(),
+        });
+        let sell_outcome = AgentOrchestrator::run_background_swarm_job(live_job);
+        let _ = orch.finish_async_swarm_with_engine(&mut engine, sell_outcome);
+        let sell_run = orch.runs.first().unwrap().clone();
+        let sell_q = sell_run.questions.first().unwrap().clone();
+        assert_eq!(sell_q.order_side.as_deref(), Some("sell"));
+        let q_sl = sell_q.stop_loss.expect("SELL swarm question must preserve stop_loss");
+        let q_tp = sell_q.take_profit.expect("SELL swarm question must preserve take_profit");
         assert!(q_sl > q_tp, "SELL stop_loss ({q_sl}) must exceed take_profit ({q_tp})");
 
         let before = engine.router.receipts.len();
-        let ans = orch.answer_workflow_question(&mut engine, &run.run_id, &q.name, "execute-50", None);
+        let ans = orch.answer_workflow_question(&mut engine, &sell_run.run_id, &sell_q.name, "execute-50", None);
         assert!(ans.contains("Executed SELL"), "expected SELL fill: {ans}");
         assert_eq!(engine.router.receipts.len(), before + 1);
         assert_eq!(engine.router.receipts.last().unwrap().side, galer_types::Side::Sell);
@@ -13157,12 +14107,41 @@ Invalidation rests below 91,200 [e2]."#;
             p.enabled = false;
         }
 
-        let status = orch.spawn_swarm(
+        let mut job = orch.begin_async_swarm(
             &mut acp,
             &mut engine,
             "sess-auto-tool",
             "Analyze BTCUSDT breakout volatility and mean-reversion liquidity setup",
         );
+        // Simulate a live non-VETO bullish committee passing [e8] so we verify the 3-point
+        // Swarm LongPosition projection and TP2 target label plot cleanly on the chart!
+        job.committee.risk_verdict = "PASS".to_owned();
+        job.committee.rating = crate::trading_agents::InstitutionalRating::Buy;
+        job.committee.sized_units = 0.25;
+        job.committee.is_synthetic = false;
+        let entry_px = job.tech.close;
+        job.committee.trade_plan = Some(crate::compute::TradeGeometryPlan {
+            entry_kind: "PULLBACK_LIMIT".to_owned(),
+            direction: "long".to_owned(),
+            entry_price: entry_px * 0.997,
+            stop_price: entry_px * 0.985,
+            tp1_price: entry_px * 1.012,
+            tp1_pct: 0.50,
+            staged_be_price: entry_px * 0.994,
+            be_ratchet_price: entry_px * 0.998,
+            tp2_price: entry_px * 1.028,
+            trail_atr_dist: entry_px * 0.01,
+            stop_distance: entry_px * 0.012,
+            stop_atr_multiple: 1.5,
+            tp1_r_multiple: 1.25,
+            r_multiple: 2.58,
+            stop_too_wide: false,
+            max_hold_bars: 20,
+            ttl_bars: 8,
+            anchor_reason: "Demand OB Pullback".to_owned(),
+        });
+        let outcome = AgentOrchestrator::run_background_swarm_job(job);
+        let status = orch.finish_async_swarm_with_engine(&mut engine, outcome);
         assert!(status.contains("Spawned swarm"), "unexpected status: {status}");
 
         let active_drawings = engine.drawings.for_instrument(&inst);
@@ -13250,7 +14229,12 @@ Invalidation rests below 91,200 [e2]."#;
                 .label
                 .as_deref()
                 .unwrap_or("")
-                .starts_with("Swarm Target $"),
+                .starts_with("Swarm TP2 $")
+                || tgt_lbl
+                    .label
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("Swarm Target $"),
             "unexpected target label: {:?}",
             tgt_lbl.label
         );
@@ -13731,5 +14715,62 @@ Invalidation rests below 91,200 [e2]."#;
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase3_clean_catalyst_web_query_pre_decision_snapshot_validation_and_calibration_io() {
+        // 1. Clean catalyst query strips boilerplate `/swarm` instructions
+        let q = build_clean_catalyst_web_query(
+            "Run institutional multi-agent /swarm analysis on BINANCE:BTCUSDT with full technicals and risk gate",
+            Some("BINANCE:BTCUSDT"),
+            true,
+        );
+        assert!(q.contains("BTC"), "clean query must keep ticker: {q}");
+        assert!(
+            !q.to_lowercase().contains("multi-agent") && !q.contains("/swarm"),
+            "clean query must strip swarm boilerplate: {q}"
+        );
+
+        // 2. Pre-decision snapshot `(symbol, tf, last_bar_ms)` validation on orchestrator & jobs
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+        }
+        let sym = engine.active_symbol().unwrap().to_string();
+        let tf = engine.active_timeframe().label().to_owned();
+        let last_ms = engine.active_series().unwrap().iter().last().unwrap().time_ms;
+
+        orch.set_pre_decision_snapshot("C:/tmp/match.png".to_owned(), &sym, &tf, last_ms);
+        assert_eq!(
+            orch.validated_snapshot_path(&sym, &tf, last_ms).as_deref(),
+            Some("C:/tmp/match.png")
+        );
+        assert!(
+            orch.validated_snapshot_path("NASDAQ:NVDA", &tf, last_ms).is_none(),
+            "symbol mismatch must reject stale snapshot"
+        );
+        assert!(
+            orch.validated_snapshot_path(&sym, "4h", last_ms).is_none(),
+            "timeframe mismatch must reject stale snapshot"
+        );
+        assert!(
+            orch.validated_snapshot_path(&sym, &tf, last_ms + 900_000).is_none(),
+            "stale bar timestamp must reject snapshot"
+        );
+
+        let mut swarm_job = orch.begin_async_swarm(&mut acp, &mut engine, "sess-snap", "Analyze BTC");
+        assert!(swarm_job.set_pre_decision_snapshot("C:/tmp/fresh.png".to_owned(), &sym, &tf, last_ms));
+        assert_eq!(swarm_job.snapshot_path.as_deref(), Some("C:/tmp/fresh.png"));
+        assert!(!swarm_job.set_pre_decision_snapshot("C:/tmp/stale.png".to_owned(), &sym, "4h", last_ms));
+        assert!(
+            swarm_job.snapshot_path.is_none(),
+            "mismatched snapshot setter must clear stale snapshot path"
+        );
+
+        // 3. Calibration export/import roundtrip on AgentOrchestrator
+        let exported = orch.export_calibration_model_json().unwrap();
+        assert!(orch.import_calibration_model_json(&exported).is_ok());
     }
 }

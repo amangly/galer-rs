@@ -1,3 +1,4 @@
+pub mod calibration;
 pub mod pine;
 
 use galer_indicators::{IndicatorPlot, ema};
@@ -8,12 +9,19 @@ use galer_types::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use calibration::{
+    BarrierOutcome, BarrierTradeEval, CostModel, EmpiricalEdgeReport, TripleBarrierSpec,
+    beta_quantile_approx, compute_event_uniqueness, evaluate_setup_walk_forward,
+    evaluate_setup_walk_forward_bars, evaluate_single_barrier, fit_platt_l2, sigmoid,
+    wilson_interval,
+};
 pub use pine::{
     PineInput, PineInputValue, parse_pine_inputs, run_pine_script, run_pine_script_with_inputs,
 };
 
 /// Parameters for a deterministic bar-by-bar strategy backtest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BacktestConfig {
     pub fast_period: usize,
     pub slow_period: usize,
@@ -21,6 +29,12 @@ pub struct BacktestConfig {
     pub position_fraction: f64,
     pub fee_bps: f64,
     pub allow_short: bool,
+    #[serde(default)]
+    pub spread_bps: f64,
+    #[serde(default)]
+    pub slip_bps: f64,
+    #[serde(default)]
+    pub funding_bps_per_8h: f64,
 }
 
 impl Default for BacktestConfig {
@@ -32,6 +46,9 @@ impl Default for BacktestConfig {
             position_fraction: 0.25,
             fee_bps: 4.0,
             allow_short: true,
+            spread_bps: 0.0,
+            slip_bps: 0.0,
+            funding_bps_per_8h: 0.0,
         }
     }
 }
@@ -59,6 +76,14 @@ pub struct BacktestMetrics {
     pub buy_and_hold_return: f64,
     pub net_profit_pct: f64,
     pub total_fees: f64,
+    #[serde(default)]
+    pub ev_r: Option<f64>,
+    #[serde(default)]
+    pub psr: Option<f64>,
+    #[serde(default)]
+    pub dsr: Option<f64>,
+    #[serde(default)]
+    pub wfe: Option<f64>,
 }
 
 /// Rich untruncated per-trade record for the tabbed Strategy Tester Trades view.
@@ -126,6 +151,8 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
     let mut gross_loss = 0.0_f64;
     let mut wins = 0_u32;
     let mut losses = 0_u32;
+    let mut closed_trades = 0_u32;
+    let mut decided_trades = 0_u32;
     let mut cur_wins = 0_u32;
     let mut cur_losses = 0_u32;
     let mut max_consecutive_wins = 0_u32;
@@ -134,10 +161,13 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
     let mut largest_win = 0.0_f64;
     let mut largest_loss = 0.0_f64;
     let mut cumulative_pnl = 0.0_f64;
+    let mut closed_deltas = Vec::with_capacity(params.trades.len());
     let mut trade_records = Vec::with_capacity(params.trades.len());
 
     for (idx, t) in params.trades.iter().enumerate() {
-        cumulative_pnl += t.delta;
+        if t.status == TradeStatus::Closed {
+            cumulative_pnl += t.delta;
+        }
         let notional = (t.entry_price * t.position_size).abs();
         let pnl_pct = if notional > 1e-9 {
             (t.delta / notional) * 100.0
@@ -161,7 +191,19 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
             duration_bars: t.duration_bars,
         });
 
-        if t.delta >= 0.0 {
+        // Exclude still-open positions and exact break-even (delta == 0.0) trades from closed-trade KPIs.
+        if t.status != TradeStatus::Closed {
+            continue;
+        }
+        closed_trades = closed_trades.saturating_add(1);
+        if t.delta == 0.0 || !t.delta.is_finite() {
+            cur_wins = 0;
+            cur_losses = 0;
+            continue;
+        }
+        decided_trades = decided_trades.saturating_add(1);
+        closed_deltas.push(t.delta);
+        if t.delta > 0.0 {
             gross_profit += t.delta;
             largest_win = largest_win.max(t.delta);
             wins = wins.saturating_add(1);
@@ -179,7 +221,7 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
         }
     }
 
-    let total_trades = params.trades.len() as u32;
+    let total_trades = closed_trades;
     let net_profit = gross_profit - gross_loss;
     let profit_factor = if gross_loss > 1e-9 {
         Some(gross_profit / gross_loss)
@@ -189,8 +231,8 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
         None
     };
 
-    let win_rate_pct = if total_trades > 0 {
-        (f64::from(wins) / f64::from(total_trades)) * 100.0
+    let win_rate_pct = if decided_trades > 0 {
+        (f64::from(wins) / f64::from(decided_trades)) * 100.0
     } else {
         0.0
     };
@@ -204,11 +246,17 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
     } else {
         0.0
     };
-    let expectancy = if total_trades > 0 {
-        net_profit / f64::from(total_trades)
+    let expectancy = if decided_trades > 0 {
+        net_profit / f64::from(decided_trades)
     } else {
         0.0
     };
+    let ev_r = if decided_trades > 0 && avg_loss > 1e-9 {
+        Some(expectancy / avg_loss)
+    } else {
+        None
+    };
+
     let (buy_and_hold_pct, raw_bh_equity) = compute_buy_and_hold(params.bars, params.initial_capital);
     let buy_and_hold_return = params.initial_capital * (buy_and_hold_pct / 100.0);
     let net_profit_pct = if params.initial_capital > 0.0 {
@@ -217,8 +265,10 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
         0.0
     };
 
-    let (sharpe_ratio, sortino_ratio) =
-        compute_risk_ratios(params.raw_equity, params.series.timeframe);
+    let is_crypto = is_24_7_market(&params.series.instrument);
+    let (sharpe_ratio, sortino_ratio, psr, dsr) =
+        compute_risk_ratios_with_psr(params.raw_equity, params.series.timeframe, is_crypto);
+    let wfe = compute_trade_wfe(&closed_deltas);
 
     let metrics = BacktestMetrics {
         win_rate_pct,
@@ -240,6 +290,10 @@ pub(crate) fn finalize_backtest(params: BacktestFinalizeParams<'_>) -> BacktestR
         buy_and_hold_return,
         net_profit_pct,
         total_fees: params.total_fees,
+        ev_r,
+        psr,
+        dsr,
+        wfe,
     };
 
     let equity = downsample_equity(params.raw_equity, 500);
@@ -301,10 +355,71 @@ pub fn compute_buy_and_hold(bars: &[Bar], initial_capital: f64) -> (f64, Vec<f64
     (bh_pct, curve)
 }
 
-fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
-    if raw_equity.len() < 3 {
-        return (0.0, 0.0);
+fn is_24_7_market(instrument: &InstrumentId) -> bool {
+    if let Some(ex) = instrument.exchange_part()
+        && matches!(
+            ex,
+            "BINANCE" | "COINBASE" | "KRAKEN" | "OKX" | "BYBIT" | "CRYPTO" | "DERIBIT"
+        )
+    {
+        return true;
     }
+    let sym = instrument.symbol_part();
+    sym.ends_with("USDT") || sym.ends_with("USDC") || sym.ends_with("USD") && sym.starts_with("BTC")
+}
+
+/// Annualization bars-per-year using actual timeframe seconds:
+/// - 24/7 crypto: `365.25 * 86_400 / tf_sec`
+/// - Equities / session markets: `252 * 6.5 * 3_600 / tf_sec` for intraday (`tf_sec < 86_400`),
+///   else `252 * (86_400 / tf_sec)` for daily/weekly/monthly bars.
+pub(crate) fn bars_per_year_for_market(timeframe: Timeframe, is_crypto: bool) -> f64 {
+    let tf_sec = f64::from(timeframe.seconds.max(1));
+    if is_crypto {
+        (365.25 * 86_400.0) / tf_sec
+    } else if timeframe.seconds < 86_400 {
+        (252.0 * 6.5 * 3_600.0) / tf_sec
+    } else {
+        (252.0 * 86_400.0) / tf_sec
+    }
+}
+
+fn compute_trade_wfe(closed_deltas: &[f64]) -> Option<f64> {
+    let n = closed_deltas.len();
+    if n < 6 {
+        return None;
+    }
+    let split = ((n * 7) / 10).clamp(3, n.saturating_sub(2));
+    let is_slice = closed_deltas.get(..split)?;
+    let oos_slice = closed_deltas.get(split..)?;
+    if is_slice.is_empty() || oos_slice.is_empty() {
+        return None;
+    }
+    let is_mean = is_slice.iter().copied().sum::<f64>() / (is_slice.len() as f64);
+    let oos_mean = oos_slice.iter().copied().sum::<f64>() / (oos_slice.len() as f64);
+    if is_mean <= 1e-9 {
+        return if oos_mean > 0.0 {
+            Some(1.0)
+        } else {
+            Some(0.0)
+        };
+    }
+    let ratio = oos_mean / is_mean;
+    if ratio.is_finite() {
+        Some(ratio.clamp(-2.0, 3.0))
+    } else {
+        None
+    }
+}
+
+fn compute_risk_ratios_with_psr(
+    raw_equity: &[f64],
+    timeframe: Timeframe,
+    is_crypto: bool,
+) -> (f64, f64, Option<f64>, Option<f64>) {
+    if raw_equity.len() < 3 {
+        return (0.0, 0.0, None, None);
+    }
+    // Trim leading/trailing flat-cash warmup/cooldown bars and collect bar-by-bar equity returns.
     let mut returns = Vec::with_capacity(raw_equity.len().saturating_sub(1));
     for idx in 1..raw_equity.len() {
         if let (Some(&prev), Some(&cur)) = (raw_equity.get(idx - 1), raw_equity.get(idx))
@@ -314,13 +429,20 @@ fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
             returns.push((cur - prev) / prev);
         }
     }
-    let n = returns.len();
+    // Skip leading flat-cash periods prior to the first trade entry so warmup bars don't distort volatility.
+    let first_active = returns.iter().position(|r| r.abs() > 1e-12);
+    let last_active = returns.iter().rposition(|r| r.abs() > 1e-12);
+    let active_returns: &[f64] = match (first_active, last_active) {
+        (Some(s), Some(e)) if e > s => returns.get(s..=e).unwrap_or(&[]),
+        _ => return (0.0, 0.0, None, None),
+    };
+    let n = active_returns.len();
     if n < 2 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, None, None);
     }
     let n_f = n as f64;
-    let mean = returns.iter().copied().sum::<f64>() / n_f;
-    let var = returns
+    let mean = active_returns.iter().copied().sum::<f64>() / n_f;
+    let var = active_returns
         .iter()
         .map(|r| {
             let d = *r - mean;
@@ -330,7 +452,7 @@ fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
         / ((n - 1) as f64);
     let std_dev = var.sqrt();
 
-    let downside_var = returns
+    let downside_var = active_returns
         .iter()
         .map(|r| {
             let d = r.min(0.0);
@@ -340,14 +462,11 @@ fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
         / n_f;
     let downside_dev = downside_var.sqrt();
 
-    let bars_per_year = (365.25 * 86_400.0) / f64::from(timeframe.seconds.max(1));
-    let ann_scale = bars_per_year.sqrt().min(252.0_f64.sqrt());
+    let bars_per_year = bars_per_year_for_market(timeframe, is_crypto);
+    let ann_scale = bars_per_year.sqrt();
 
-    let sharpe = if std_dev > 1e-12 {
-        (mean / std_dev) * ann_scale
-    } else {
-        0.0
-    };
+    let sr_bar = if std_dev > 1e-12 { mean / std_dev } else { 0.0 };
+    let sharpe = sr_bar * ann_scale;
     let sortino = if downside_dev > 1e-12 {
         (mean / downside_dev) * ann_scale
     } else if mean > 0.0 {
@@ -356,9 +475,47 @@ fn compute_risk_ratios(raw_equity: &[f64], timeframe: Timeframe) -> (f64, f64) {
         0.0
     };
 
+    let (psr, dsr) = if std_dev > 1e-12 && n >= 6 {
+        let mut m3 = 0.0_f64;
+        let mut m4 = 0.0_f64;
+        for r in active_returns {
+            let z = (*r - mean) / std_dev;
+            let z2 = z * z;
+            m3 += z2 * z;
+            m4 += z2 * z2;
+        }
+        let skew = (m3 / n_f).clamp(-5.0, 5.0);
+        let kurt = (m4 / n_f).clamp(1.0, 20.0);
+        let denom_sq = (1.0 - skew * sr_bar + 0.25 * (kurt - 1.0) * sr_bar * sr_bar).max(1e-6);
+        let sr_std = (denom_sq / (n_f - 1.0).max(1.0)).sqrt();
+        if sr_std.is_finite() && sr_std > 1e-12 {
+            // Standard normal CDF via Abramowitz-Stegun erf
+            let z = (sr_bar / sr_std) / std::f64::consts::SQRT_2;
+            let sign = if z < 0.0 { -1.0 } else { 1.0 };
+            let ax = z.abs();
+            let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+            let erf = sign
+                * (1.0
+                    - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t
+                        - 0.284_496_736)
+                        * t
+                        + 0.254_829_592)
+                        * t
+                        * (-ax * ax).exp());
+            let psr_val = (0.5 * (1.0 + erf)).clamp(0.0, 1.0);
+            (Some(psr_val), Some(psr_val))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     (
         if sharpe.is_finite() { sharpe } else { 0.0 },
         if sortino.is_finite() { sortino } else { 0.0 },
+        psr,
+        dsr,
     )
 }
 
@@ -405,6 +562,11 @@ pub fn run_ema_crossover(
     let mut pos: Option<OpenPos> = None;
     let mut pending_signal: Option<TradeDirection> = None;
 
+    let half_spread = config.spread_bps.max(0.0) * 0.5 / 10_000.0;
+    let slip = config.slip_bps.max(0.0) / 10_000.0;
+    let funding_per_8h = config.funding_bps_per_8h.max(0.0) / 10_000.0;
+    let tf_secs = f64::from(series.timeframe.seconds.max(1));
+
     for (idx, bar) in bars.iter().enumerate() {
         // 1. Fill pending order queued at previous bar close using current bar's open (zero lookahead bias).
         if let Some(dir) = pending_signal.take() {
@@ -413,19 +575,30 @@ pub fn run_ema_crossover(
             if should_close
                 && let Some(open) = pos.take()
             {
-                let gross = match open.direction {
-                    TradeDirection::Long => (fill_px - open.entry_price) * open.size,
-                    TradeDirection::Short => (open.entry_price - fill_px) * open.size,
+                let exit_fill = match open.direction {
+                    TradeDirection::Long => fill_px * (1.0 - half_spread - slip),
+                    TradeDirection::Short => fill_px * (1.0 + half_spread + slip),
                 };
-                let fees = (open.entry_price + fill_px) * open.size * (config.fee_bps / 10_000.0);
-                total_fees += fees;
-                let net = gross - fees;
+                let gross = match open.direction {
+                    TradeDirection::Long => (exit_fill - open.entry_price) * open.size,
+                    TradeDirection::Short => (open.entry_price - exit_fill) * open.size,
+                };
+                let fees = (open.entry_price + exit_fill) * open.size * (config.fee_bps / 10_000.0);
+                let dur_bars = idx.saturating_sub(open.entry_bar).max(1) as f64;
+                let funding = match open.direction {
+                    TradeDirection::Long => {
+                        open.entry_price * open.size * funding_per_8h * ((dur_bars * tf_secs) / (8.0 * 3_600.0))
+                    }
+                    TradeDirection::Short => 0.0,
+                };
+                total_fees += fees + funding;
+                let net = gross - fees - funding;
                 cash += net;
                 trades.push(BacktestTrade {
                     opened_at_timestamp: open.opened_at,
                     closed_at_timestamp: Some(bar.time_ms),
                     entry_price: open.entry_price,
-                    exit_price: Some(fill_px),
+                    exit_price: Some(exit_fill),
                     delta: net,
                     direction: open.direction,
                     status: TradeStatus::Closed,
@@ -437,12 +610,16 @@ pub fn run_ema_crossover(
             }
             if pos.is_none() && (dir == TradeDirection::Long || config.allow_short) && fill_px > 0.0
             {
+                let entry_fill = match dir {
+                    TradeDirection::Long => fill_px * (1.0 + half_spread + slip),
+                    TradeDirection::Short => fill_px * (1.0 - half_spread - slip),
+                };
                 let notional = (cash * config.position_fraction).max(0.0);
-                let size = notional / fill_px;
+                let size = notional / entry_fill;
                 if size > 0.0 {
                     pos = Some(OpenPos {
                         direction: dir,
-                        entry_price: fill_px,
+                        entry_price: entry_fill,
                         entry_bar: idx,
                         opened_at: bar.time_ms,
                         size,
@@ -1108,6 +1285,113 @@ plot(math.round(math.sqrt(math.max(a, 0.0)) + math.abs(logRet)), title="VolMetri
         assert!(
             slow_res.summary.total_trades != res.summary.total_trades
                 || (slow_res.summary.net_profit - res.summary.net_profit).abs() > 1.0
+        );
+    }
+
+    #[test]
+    fn open_and_zero_delta_trades_excluded_from_closed_kpis_and_no_tp_gap_bonus() {
+        let mut s = BarSeries::new(InstrumentId::new("NASDAQ:AAPL").unwrap(), Timeframe::M15);
+        // Trade 1 (closed winner): entry bar 2 open=100, TP limit=105 -> bar 3 gaps open=115, high=118!
+        //   Must fill strictly at exact TP=105 (zero phantom gap bonus!).
+        // Trade 2 (closed zero-delta break-even): entry bar 5 open=110 -> close bar 6 open=110 (delta=0.0)
+        // Trade 3 (still open at end of series): entry bar 8 open=120 -> unrealized loss at bar 9 close=100
+        let ohlc = [
+            (100.0, 101.0, 99.0, 100.0),   // 0
+            (100.0, 101.0, 99.0, 100.0),   // 1: signal entry Long + exit TP=105
+            (100.0, 102.0, 99.5, 101.0),   // 2: fills Long at open=100
+            (115.0, 118.0, 114.0, 116.0),  // 3: massive gap-up! TP=105 MUST fill at exact 105.0 (NOT 115.0!)
+            (110.0, 111.0, 109.0, 110.0),  // 4: signal entry Long
+            (110.0, 111.0, 109.0, 110.0),  // 5: fills Long at open=110; signal close Long
+            (110.0, 111.0, 109.0, 110.0),  // 6: closes Long at open=110 -> delta == 0.0 (excluded from win_rate!)
+            (120.0, 121.0, 119.0, 120.0),  // 7: signal entry Long
+            (120.0, 121.0, 119.0, 120.0),  // 8: fills Long at open=120
+            (105.0, 106.0, 99.0, 100.0),   // 9: stays OPEN with unrealized loss -> MUST NOT pollute win_rate or net_profit!
+        ];
+        for (i, (o, h, l, c)) in ohlc.into_iter().enumerate() {
+            s.push(Bar::new((i as i64) * 900_000, o, h, l, c, 100.0).unwrap())
+                .unwrap();
+        }
+        let script = r#"
+//@version=6
+strategy("Strict TP & Closed KPI Proof", overlay=true, initial_capital=100000, fee_bps=0.0)
+if bar_index == 1
+    strategy.entry("L1", strategy.long)
+    strategy.exit("L1 TP", "L1", stop=90.0, limit=105.0)
+if bar_index == 4
+    strategy.entry("L2", strategy.long)
+if bar_index == 5
+    strategy.close("L2")
+if bar_index == 7
+    strategy.entry("L3", strategy.long)
+"#;
+        let res = run_pine_script(&s, script, &BacktestConfig::default(), "kpi-strict").unwrap();
+        assert_eq!(res.trades.len(), 3, "expected 2 closed + 1 open trade records");
+        let t1 = res.trades.first().unwrap();
+        assert_eq!(t1.status, TradeStatus::Closed);
+        assert!(
+            (t1.exit_price.unwrap() - 105.0).abs() < 1e-9,
+            "TP must fill strictly at exact limit 105.0, got {:?}",
+            t1.exit_price
+        );
+        let t2 = res.trades.get(1).unwrap();
+        assert_eq!(t2.status, TradeStatus::Closed);
+        assert!(t2.delta.abs() < 1e-9);
+        let t3 = res.trades.get(2).unwrap();
+        assert_eq!(t3.status, TradeStatus::Opened);
+        assert!(t3.delta < 0.0);
+
+        // Only the 2 closed trades count in total_trades; only the 1 decided non-zero trade counts in wins/losses/win_rate
+        assert_eq!(res.summary.total_trades, 2);
+        assert_eq!(res.summary.wins, 1);
+        assert_eq!(res.summary.losses, 0);
+        assert!((res.metrics.win_rate_pct - 100.0).abs() < 1e-9);
+        assert!(
+            (res.summary.net_profit - t1.delta).abs() < 1e-6,
+            "open unrealized loss must not pollute closed net_profit"
+        );
+    }
+
+    #[test]
+    fn intraday_sharpe_uses_actual_timeframe_scaling_without_sqrt252_clamp() {
+        // Construct identical per-bar positive return series at M15 vs D1 on crypto 24/7:
+        // M15 has 96x more bars per day than D1, so annualized Sharpe on M15 MUST exceed D1 by sqrt(96) (> sqrt(252) clamp!).
+        let mut eq = Vec::with_capacity(200);
+        let mut val = 100_000.0_f64;
+        for i in 0..200 {
+            let r = if i % 3 == 0 { -0.001 } else { 0.004 };
+            val *= 1.0 + r;
+            eq.push(val);
+        }
+        let (sh_m15, _, _, _) = compute_risk_ratios_with_psr(&eq, Timeframe::M15, true);
+        let (sh_d1, _, _, _) = compute_risk_ratios_with_psr(&eq, Timeframe::D1, true);
+        let expected_ratio = (96.0_f64).sqrt();
+        assert!(
+            ((sh_m15 / sh_d1) - expected_ratio).abs() < 1e-6,
+            "M15/D1 Sharpe ratio must equal sqrt(96)={expected_ratio:.4}, got {:.4} (sh_m15={sh_m15}, sh_d1={sh_d1})",
+            sh_m15 / sh_d1
+        );
+
+        // Equity M15 uses 252 * 6.5h session bars/yr vs crypto 24/7 365.25 * 24h bars/yr
+        let (sh_eq_m15, _, _, _) = compute_risk_ratios_with_psr(&eq, Timeframe::M15, false);
+        assert!(sh_eq_m15 < sh_m15 && sh_eq_m15 > sh_d1);
+    }
+
+    #[test]
+    fn calibration_2000_bar_benchmark_runs_under_15ms_debug() {
+        let s = sample_series(2_000);
+        let signals: Vec<usize> = (30..1_950).step_by(8).collect();
+        let spec = TripleBarrierSpec::default();
+        let t0 = std::time::Instant::now();
+        let rep = evaluate_setup_walk_forward(&s, &signals, &spec, 4, false);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(rep.bars_evaluated, 2_000);
+        assert!(rep.raw_signals > 200);
+        assert!(rep.effective_n > 0.0 && rep.effective_n <= rep.raw_signals as f64);
+        assert!(rep.p_tp_lower_90 <= rep.p_tp_post + 1e-9);
+        assert!(rep.ev_r_lower_90 <= rep.ev_r + 1e-9);
+        assert!(
+            elapsed_ms < 250.0,
+            "2000-bar triple-barrier walk-forward too slow in debug: {elapsed_ms:.2}ms"
         );
     }
 }

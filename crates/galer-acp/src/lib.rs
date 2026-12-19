@@ -1154,10 +1154,48 @@ impl AcpAgent {
                         && (lower.contains("execute")
                             || lower.contains("paper")
                             || crate::tools::is_imperative_order_request(prompt));
-                    if should_execute
-                        && let Some(pid) = p.get("plan_id").and_then(Value::as_str)
-                    {
-                        let mut exec_payload = json!({ "planId": pid });
+                    if should_execute {
+                        let order_type = parsed_intent
+                            .as_ref()
+                            .map_or("market", |i| i.order_type.as_str());
+                        let limit_price = parsed_intent.as_ref().and_then(|i| i.limit_price);
+                        let stop_price = parsed_intent.as_ref().and_then(|i| i.stop_price);
+                        let post_only = parsed_intent.as_ref().is_some_and(|i| i.post_only);
+                        let reduce_only = parsed_intent.as_ref().is_some_and(|i| i.reduce_only);
+                        let tif = parsed_intent.as_ref().and_then(|i| i.time_in_force.as_deref());
+
+                        let mut exec_payload = if order_type != "market" {
+                            let mut obj = json!({
+                                "side": side,
+                                "quantity": qty,
+                                "orderType": order_type,
+                            });
+                            if let Some(m) = obj.as_object_mut() {
+                                if let Some(ref sym_id) = resolved_sym {
+                                    m.insert("symbol".to_owned(), json!(sym_id.as_str()));
+                                }
+                                if let Some(lp) = limit_price {
+                                    m.insert("limitPrice".to_owned(), json!(lp));
+                                }
+                                if let Some(sp) = stop_price {
+                                    m.insert("stopPrice".to_owned(), json!(sp));
+                                }
+                                if post_only {
+                                    m.insert("postOnly".to_owned(), json!(true));
+                                }
+                                if reduce_only {
+                                    m.insert("reduceOnly".to_owned(), json!(true));
+                                }
+                                if let Some(t) = tif {
+                                    m.insert("timeInForce".to_owned(), json!(t));
+                                }
+                            }
+                            obj
+                        } else if let Some(pid) = p.get("plan_id").and_then(Value::as_str) {
+                            json!({ "planId": pid })
+                        } else {
+                            json!({ "side": side, "quantity": qty, "orderType": "market" })
+                        };
                         if let Some(obj) = exec_payload.as_object_mut() {
                             if let Some(sl) = stop_loss {
                                 obj.insert("stopLoss".to_owned(), json!(sl));
@@ -1179,9 +1217,17 @@ impl AcpAgent {
                                 (None, Some(tp)) => format!(" | TP ${tp:.2}"),
                                 (None, None) => String::new(),
                             };
+                            let fill_id = fill
+                                .get("receipt_id")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    fill.get("order")
+                                        .and_then(|o| o.get("order_id"))
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("ok");
                             summary.push_str(&format!(
-                                " Paper filled: {} (fees ${:.2}){bracket_note}.",
-                                fill.get("receipt_id").and_then(Value::as_str).unwrap_or("?"),
+                                " Paper filled: {fill_id} (fees ${:.2}){bracket_note}.",
                                 fill.get("total_fees").and_then(Value::as_f64).unwrap_or(0.0)
                             ));
                             return (summary, 2);
@@ -2152,7 +2198,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools_vec.len(), 38);
+        assert_eq!(tools_vec.len(), 42);
         let tool_names: Vec<&str> = tools_vec
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -2298,7 +2344,7 @@ mod tests {
             .unwrap()
             .as_array()
             .unwrap();
-        assert_eq!(mcp_tools.len(), 38);
+        assert_eq!(mcp_tools.len(), 42);
         assert!(
             mcp_tools
                 .iter()

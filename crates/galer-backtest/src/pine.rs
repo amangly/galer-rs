@@ -501,6 +501,10 @@ struct StrategyBroker {
     total_fees: f64,
     position_fraction: f64,
     fee_bps: f64,
+    spread_bps: f64,
+    slip_bps: f64,
+    funding_bps_per_8h: f64,
+    timeframe_seconds: u32,
     allow_short: bool,
     raw_equity: Vec<f64>,
     trades: Vec<BacktestTrade>,
@@ -513,9 +517,9 @@ struct StrategyBroker {
 impl StrategyBroker {
     fn new(
         initial_capital: f64,
-        position_fraction: f64,
-        fee_bps: f64,
-        allow_short: bool,
+        config: &BacktestConfig,
+        eff_fee_bps: f64,
+        timeframe_seconds: u32,
         bar_count: usize,
     ) -> Self {
         Self {
@@ -523,15 +527,43 @@ impl StrategyBroker {
             peak_equity: initial_capital,
             max_drawdown: 0.0,
             total_fees: 0.0,
-            position_fraction,
-            fee_bps,
-            allow_short,
+            position_fraction: config.position_fraction,
+            fee_bps: eff_fee_bps,
+            spread_bps: config.spread_bps.max(0.0),
+            slip_bps: config.slip_bps.max(0.0),
+            funding_bps_per_8h: config.funding_bps_per_8h.max(0.0),
+            timeframe_seconds: timeframe_seconds.max(1),
+            allow_short: config.allow_short,
             raw_equity: Vec::with_capacity(bar_count),
             trades: Vec::new(),
             pos: None,
             pending_orders: Vec::new(),
             sl_fills: 0,
             tp_fills: 0,
+        }
+    }
+
+    fn adverse_fill_price(&self, base_px: f64, side_is_buy: bool) -> f64 {
+        let half_spread = self.spread_bps * 0.5 / 10_000.0;
+        let slip = self.slip_bps / 10_000.0;
+        if side_is_buy {
+            base_px * (1.0 + half_spread + slip)
+        } else {
+            base_px * (1.0 - half_spread - slip)
+        }
+    }
+
+    fn funding_cost(&self, open: &OpenPosition, exit_bar: usize) -> f64 {
+        if self.funding_bps_per_8h <= 0.0 {
+            return 0.0;
+        }
+        match open.direction {
+            TradeDirection::Long => {
+                let dur_bars = exit_bar.saturating_sub(open.entry_bar).max(1) as f64;
+                let hours = (dur_bars * f64::from(self.timeframe_seconds)) / 3_600.0;
+                open.entry_price * open.size * (self.funding_bps_per_8h / 10_000.0) * (hours / 8.0)
+            }
+            TradeDirection::Short => 0.0,
         }
     }
 
@@ -553,24 +585,34 @@ impl StrategyBroker {
                     if should_close
                         && let Some(closed) = self.pos.take()
                     {
-                        let (net, fees) = close_position(&closed, fill_price, self.fee_bps);
-                        self.total_fees += fees;
+                        let exit_fill = self.adverse_fill_price(
+                            fill_price,
+                            closed.direction == TradeDirection::Short,
+                        );
+                        let (mut net, fees) = close_position(&closed, exit_fill, self.fee_bps);
+                        let funding = self.funding_cost(&closed, idx);
+                        net -= funding;
+                        self.total_fees += fees + funding;
                         self.cash += net;
                         self.trades
-                            .push(closed_trade(&closed, fill_price, bar.time_ms, idx, net));
+                            .push(closed_trade(&closed, exit_fill, bar.time_ms, idx, net));
                     }
                     if self.pos.is_none()
                         && (direction == TradeDirection::Long || self.allow_short)
                         && fill_price.is_finite()
                         && fill_price > 0.0
                     {
+                        let entry_fill = self.adverse_fill_price(
+                            fill_price,
+                            direction == TradeDirection::Long,
+                        );
                         let notional = (self.cash * self.position_fraction).max(0.0);
-                        let size = notional / fill_price;
+                        let size = notional / entry_fill;
                         if size > 0.0 {
                             self.pos = Some(OpenPosition {
                                 id,
                                 direction,
-                                entry_price: fill_price,
+                                entry_price: entry_fill,
                                 entry_bar: idx,
                                 opened_at: bar.time_ms,
                                 size,
@@ -591,11 +633,17 @@ impl StrategyBroker {
                     if matches
                         && let Some(closed) = self.pos.take()
                     {
-                        let (net, fees) = close_position(&closed, fill_price, self.fee_bps);
-                        self.total_fees += fees;
+                        let exit_fill = self.adverse_fill_price(
+                            fill_price,
+                            closed.direction == TradeDirection::Short,
+                        );
+                        let (mut net, fees) = close_position(&closed, exit_fill, self.fee_bps);
+                        let funding = self.funding_cost(&closed, idx);
+                        net -= funding;
+                        self.total_fees += fees + funding;
                         self.cash += net;
                         self.trades
-                            .push(closed_trade(&closed, fill_price, bar.time_ms, idx, net));
+                            .push(closed_trade(&closed, exit_fill, bar.time_ms, idx, net));
                     }
                 }
                 PendingOrder::Exit {
@@ -644,11 +692,21 @@ impl StrategyBroker {
             open.mfe = open.mfe.max(favorable);
             open.mae = open.mae.min(adverse);
 
-            if let Some((exit_px, is_stop)) = check_intrabar_bracket(open, bar)
+            if let Some((raw_exit_px, is_stop)) = check_intrabar_bracket(open, bar)
                 && let Some(closed) = self.pos.take()
             {
-                let (net, fees) = close_position(&closed, exit_px, self.fee_bps);
-                self.total_fees += fees;
+                let exit_px = if is_stop {
+                    self.adverse_fill_price(
+                        raw_exit_px,
+                        closed.direction == TradeDirection::Short,
+                    )
+                } else {
+                    raw_exit_px
+                };
+                let (mut net, fees) = close_position(&closed, exit_px, self.fee_bps);
+                let funding = self.funding_cost(&closed, idx);
+                net -= funding;
+                self.total_fees += fees + funding;
                 self.cash += net;
                 if is_stop {
                     self.sl_fills = self.sl_fills.saturating_add(1);
@@ -769,9 +827,9 @@ pub fn run_pine_script_with_inputs(
 
     let broker = StrategyBroker::new(
         eff_capital,
-        config.position_fraction,
+        config,
         eff_fee_bps,
-        config.allow_short,
+        series.timeframe.seconds,
         bars.len(),
     );
 
@@ -2475,6 +2533,7 @@ fn window_extreme(buf: &[Option<f64>], period: usize, highest: bool) -> Option<f
 
 fn check_intrabar_bracket(open: &OpenPosition, bar: &Bar) -> Option<(f64, bool)> {
     // Conservative ordering: stop-loss checked before take-profit if both hit within the same bar.
+    // Take-profit fills strictly at the exact limit price `lp` (zero phantom gap bonus).
     match open.direction {
         TradeDirection::Long => {
             if let Some(sp) = open.stop_price
@@ -2485,7 +2544,7 @@ fn check_intrabar_bracket(open: &OpenPosition, bar: &Bar) -> Option<(f64, bool)>
             if let Some(lp) = open.limit_price
                 && bar.high >= lp
             {
-                return Some((lp.max(bar.open), false));
+                return Some((lp, false));
             }
             None
         }
@@ -2498,7 +2557,7 @@ fn check_intrabar_bracket(open: &OpenPosition, bar: &Bar) -> Option<(f64, bool)>
             if let Some(lp) = open.limit_price
                 && bar.low <= lp
             {
-                return Some((lp.min(bar.open), false));
+                return Some((lp, false));
             }
             None
         }

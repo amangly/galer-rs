@@ -589,3 +589,21 @@ id = "markets:fundamentals"
 category = "market"
 label = "Fetch or inspect live instrument fundamentals and macro snapshot"
 status = "implemented"
+
+[[commands]]
+id = "shadow:scorecard"
+category = "quant"
+label = "Inspect live paired A/B ShadowLedger scorecard"
+status = "implemented"
+
+[[commands]]
+id = "shadow:reset"
+category = "quant"
+label = "Reset live paired A/B ShadowLedger records"
+status = "implemented"
+
+[[commands]]
+id = "calibration:summary"
+category = "quant"
+label = "Inspect live calibration model and shadow Brier health"
+status = "implemented"

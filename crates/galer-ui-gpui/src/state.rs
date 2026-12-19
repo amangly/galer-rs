@@ -423,16 +423,23 @@ pub enum StrategyTesterTab {
     Overview,
     Performance,
     Trades,
+    LiveScorecard,
 }
 
 impl StrategyTesterTab {
-    pub const ALL: [Self; 3] = [Self::Overview, Self::Performance, Self::Trades];
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Performance,
+        Self::Trades,
+        Self::LiveScorecard,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Performance => "Performance",
             Self::Trades => "Trades",
+            Self::LiveScorecard => "Live Scorecard",
         }
     }
 }
@@ -1178,5 +1185,13 @@ mod tests {
         assert_eq!(store.get(InputTarget::QuantPrompt), "/swarm NVDA");
         assert!(store.history_next());
         assert_eq!(store.get(InputTarget::QuantPrompt), "draft in progress");
+    }
+
+    #[test]
+    fn strategy_tester_tabs_include_live_scorecard() {
+        use super::StrategyTesterTab;
+        assert_eq!(StrategyTesterTab::ALL.len(), 4);
+        assert_eq!(StrategyTesterTab::LiveScorecard.label(), "Live Scorecard");
+        assert!(StrategyTesterTab::ALL.contains(&StrategyTesterTab::LiveScorecard));
     }
 }

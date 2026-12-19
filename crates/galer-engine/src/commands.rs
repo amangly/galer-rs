@@ -773,6 +773,30 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         undoable: false,
         description: "Return cached or freshly fetched live fundamentals, macro regime, and crypto derivatives telemetry.",
     },
+    CommandSpec {
+        id: "shadow:scorecard",
+        category: "quant",
+        label: "Inspect live paired A/B ShadowLedger scorecard",
+        shortcut: None,
+        undoable: false,
+        description: "Return aggregate, PullbackLimitScaled vs MarketFixedBaseline, and per-regime live shadow forward-test metrics.",
+    },
+    CommandSpec {
+        id: "shadow:reset",
+        category: "quant",
+        label: "Reset live paired A/B ShadowLedger records",
+        shortcut: None,
+        undoable: false,
+        description: "Clear all recorded shadow forward-test trades and mark durable storage dirty.",
+    },
+    CommandSpec {
+        id: "calibration:summary",
+        category: "quant",
+        label: "Inspect live calibration model and shadow Brier health",
+        shortcut: None,
+        undoable: false,
+        description: "Return Brier score, calibration metadata, and shadow ledger sample summary persisted in redb.",
+    },
 ];
 
 pub fn all_commands() -> &'static [CommandSpec] {

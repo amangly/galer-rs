@@ -18,14 +18,16 @@ use crate::state::{
     WatchlistDockTab,
 };
 use galer_acp::{
-    AgentOrchestrator, AgentThread, ApprovalDecision, ChatQuiz, PendingApproval, ReasoningEffort,
-    RuntimePermissionMode, ThreadStatus, ToolCategory, ToolMetricBadge, ToolPreviewTable,
-    TurnToolCall, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus, WorkflowTone,
+    AgentOrchestrator, AgentThread, ApprovalDecision, CalibrationSummary, ChatQuiz,
+    PendingApproval, QuantDecisionMeta, ReasoningEffort, RuntimePermissionMode, ThreadStatus,
+    ToolCategory, ToolMetricBadge, ToolPreviewTable, TurnToolCall, WorkflowRun, WorkflowRunStatus,
+    WorkflowStepStatus, WorkflowTone,
 };
 use galer_data::{
     MarketSession, classify_instrument_asset_class, default_symbol_directory, is_crypto_instrument,
 };
 use galer_indicators::{ema, evaluate_slug, rsi};
+use galer_router::shadow::{ShadowScorecard, ShadowVariantMetrics};
 use galer_theme::{Rgba8, ThemePalette};
 use galer_types::{Bar, ColorScheme, InstrumentId, OrderKind};
 use galer_workspace::{BottomTab, InspectorTab, OrderBookSubTab, WatchlistFilter};
@@ -80,31 +82,14 @@ struct PaperAccountMetrics {
 }
 
 fn compute_paper_account(view: &GalerWorkstationView) -> PaperAccountMetrics {
-    let mut realized = 0.0_f64;
-    let mut unrealized = 0.0_f64;
-    let mut fees = 0.0_f64;
-    let mut open_positions = 0_usize;
-
-    for pos in view.engine.router.positions.values() {
-        realized += pos.realized_pnl;
-        fees += pos.total_fees;
-        if pos.net_qty.abs() > 1e-9 {
-            open_positions = open_positions.saturating_add(1);
-            let mark = view
-                .engine
-                .quotes
-                .get(pos.instrument.as_str())
-                .map_or(pos.avg_entry_price, |q| q.last);
-            unrealized += (mark - pos.avg_entry_price) * pos.net_qty;
-        }
-    }
-
+    let marks = view.engine.current_mark_prices();
+    let sum = view.engine.router.summary(&marks);
     PaperAccountMetrics {
-        equity: PAPER_STARTING_EQUITY + realized + unrealized - fees,
-        realized_pnl: realized,
-        unrealized_pnl: unrealized,
-        total_fees: fees,
-        open_positions,
+        equity: sum.paper_equity,
+        realized_pnl: sum.realized_pnl,
+        unrealized_pnl: sum.unrealized_pnl,
+        total_fees: sum.total_fees + sum.total_funding,
+        open_positions: sum.open_positions,
     }
 }
 
@@ -970,6 +955,732 @@ fn render_tool_call_card(
     card.into_any_element()
 }
 
+/// Formats the primary calibrated walk-forward probability & expectancy summary line from
+/// [`QuantDecisionMeta`] (e.g. `"P(TP) 46% [LB 37%, n=34] · EV +0.31R · WFE 68%"`).
+pub(crate) fn format_calibrated_edge_line(meta: &QuantDecisionMeta) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p_tp) = meta.p_tp_pct.filter(|v| v.is_finite()) {
+        let mut p_seg = format!("P(TP) {p_tp:.0}%");
+        let lb_opt = meta.p_tp_lower_90_pct.filter(|v| v.is_finite());
+        let neff_opt = meta.effective_n.filter(|v| v.is_finite() && *v > 0.0);
+        match (lb_opt, neff_opt) {
+            (Some(lb), Some(neff)) => {
+                p_seg.push_str(&format!(" [LB {lb:.0}%, n={neff:.0}]"));
+            }
+            (Some(lb), None) => {
+                p_seg.push_str(&format!(" [LB {lb:.0}%]"));
+            }
+            (None, Some(neff)) => {
+                p_seg.push_str(&format!(" [n={neff:.0}]"));
+            }
+            (None, None) => {}
+        }
+        parts.push(p_seg);
+    }
+    if let Some(ev) = meta.ev_r.filter(|v| v.is_finite()) {
+        parts.push(format!("EV {ev:+.2}R"));
+    }
+    if let Some(wfe) = meta.wfe_pct.filter(|v| v.is_finite()) {
+        parts.push(format!("WFE {wfe:.0}%"));
+    }
+    if let Some(r_mult) = meta.r_multiple.filter(|v| v.is_finite() && *v > 0.0) {
+        parts.push(format!("R:R {r_mult:.2}R"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Formats the scaled-exit execution plan line (`Entry · SL · TP1 / BE / TP2 · TTL`).
+pub(crate) fn format_scaled_plan_line(meta: &QuantDecisionMeta) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(entry) = meta.entry_price.filter(|v| v.is_finite() && *v > 0.0) {
+        parts.push(format!("Entry {}", format_price(entry)));
+    }
+    if let Some(sl) = meta.stop_loss.filter(|v| v.is_finite() && *v > 0.0) {
+        parts.push(format!("SL {}", format_price(sl)));
+    }
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(tp1) = meta.tp1_price.filter(|v| v.is_finite() && *v > 0.0) {
+        targets.push(format!("TP1 {}", format_price(tp1)));
+    }
+    if let Some(be) = meta.be_ratchet_price.filter(|v| v.is_finite() && *v > 0.0) {
+        targets.push(format!("BE {}", format_price(be)));
+    }
+    if let Some(tp2) = meta.tp2_price.filter(|v| v.is_finite() && *v > 0.0) {
+        targets.push(format!("TP2 {}", format_price(tp2)));
+    }
+    if !targets.is_empty() {
+        parts.push(targets.join(" / "));
+    }
+    if let Some(bars) = meta.max_hold_bars.filter(|b| *b > 0) {
+        parts.push(format!("Max {bars}b"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Strips a redundant leading `"HTF:"` / `"HTF "` prefix before formatting the HTF pill.
+pub(crate) fn format_htf_alignment_pill(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if trimmed.get(..4).is_some_and(|p| {
+        p.eq_ignore_ascii_case("htf:") || p.eq_ignore_ascii_case("htf ")
+    }) {
+        trimmed.get(4..).unwrap_or(trimmed).trim()
+    } else {
+        trimmed
+    };
+    if body.is_empty() {
+        None
+    } else {
+        Some(format!("HTF: {body}"))
+    }
+}
+
+/// Maps raw `entry_kind` token to a crisp human-readable badge `(label, accent_color)`.
+pub(crate) fn entry_kind_badge(entry_kind: &str, pal: ThemePalette) -> (&'static str, Rgba8) {
+    let trimmed = entry_kind.trim();
+    if trimmed.eq_ignore_ascii_case("PULLBACK_LIMIT") {
+        ("Pullback Limit", t3_soft_emerald(pal))
+    } else if trimmed.eq_ignore_ascii_case("STOP_LIMIT") {
+        ("Stop-Limit", t3_calm_blue(pal))
+    } else if trimmed.eq_ignore_ascii_case("MARKET") {
+        ("Market", t3_soft_amber(pal))
+    } else {
+        ("WAIT", t3_soft_amber(pal))
+    }
+}
+
+/// Renders a compact, reusable calibrated metrics + Regime/HTF/Entry + TP1/BE/TP2 + Blackout/Abstention
+/// strip for Quant Chat AI Pick cards and Workflows Inbox decision cards.
+pub(crate) fn render_quant_decision_meta_block(
+    meta: &QuantDecisionMeta,
+    pal: ThemePalette,
+) -> AnyElement {
+    let emerald = t3_soft_emerald(pal);
+    let rose = t3_soft_rose(pal);
+    let amber = t3_soft_amber(pal);
+    let blue = t3_calm_blue(pal);
+    let hairline = t3_hairline(pal);
+
+    let make_pill = |label: String, fg: Rgba8, alpha: u8| {
+        div()
+            .px(px(5.0))
+            .py(px(1.5))
+            .rounded(px(4.0))
+            .bg(to_gpui_rgba(Rgba8::rgba(fg.r, fg.g, fg.b, alpha)))
+            .border_1()
+            .border_color(to_gpui_rgba(Rgba8::rgba(fg.r, fg.g, fg.b, 64)))
+            .text_size(px(9.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(to_gpui_rgba(fg))
+            .child(label)
+    };
+
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(7.0))
+        .rounded(px(6.0))
+        .bg(to_gpui_rgba(pal.bg))
+        .border_1()
+        .border_color(to_gpui_rgba(hairline));
+
+    // Line 1: Calibrated walk-forward probability + EV_R + WFE
+    if let Some(edge_line) = format_calibrated_edge_line(meta) {
+        let ev_col = if !meta.gate_passed {
+            amber
+        } else if meta.ev_r.is_some_and(|v| v > 0.0) {
+            emerald
+        } else {
+            rose
+        };
+        let gate_lbl = if meta.is_synthetic {
+            "SYNTHETIC"
+        } else if meta.gate_passed {
+            "GATE PASS"
+        } else {
+            "WAIT GATE"
+        };
+        let gate_col = if meta.is_synthetic {
+            rose
+        } else if meta.gate_passed {
+            emerald
+        } else {
+            amber
+        };
+        block = block.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_family(crate::MONO_FONT)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(ev_col))
+                        .child(edge_line),
+                )
+                .child(make_pill(gate_lbl.to_owned(), gate_col, 24)),
+        );
+    }
+
+    // Line 2: Regime + HTF Alignment + Entry Kind badges
+    let mut badges = div().flex().items_center().flex_wrap().gap(px(4.0));
+    let mut has_badge = false;
+    if !meta.regime.trim().is_empty() {
+        let r_up = meta.regime.to_ascii_uppercase();
+        let r_col = if r_up.contains("TREND_UP") || r_up.contains("BULL") {
+            emerald
+        } else if r_up.contains("TREND_DOWN") || r_up.contains("BEAR") || r_up.contains("CHOP") {
+            rose
+        } else if r_up.contains("SQUEEZE") || r_up.contains("EXHAUST") {
+            amber
+        } else {
+            blue
+        };
+        badges = badges.child(make_pill(format!("Regime: {}", meta.regime.trim()), r_col, 22));
+        has_badge = true;
+    }
+    if let Some(htf_label) = format_htf_alignment_pill(&meta.htf_alignment) {
+        let h_up = meta.htf_alignment.to_ascii_uppercase();
+        let h_col = if h_up.contains("ALIGNED") || h_up.contains("BULL") || h_up.contains("CONF") {
+            emerald
+        } else if h_up.contains("COUNTER") || h_up.contains("BEAR") || h_up.contains("BLOCK") {
+            rose
+        } else {
+            blue
+        };
+        badges = badges.child(make_pill(htf_label, h_col, 22));
+        has_badge = true;
+    }
+    if !meta.entry_kind.trim().is_empty() {
+        let (ek_lbl, ek_col) = entry_kind_badge(&meta.entry_kind, pal);
+        badges = badges.child(make_pill(ek_lbl.to_owned(), ek_col, 24));
+        has_badge = true;
+    }
+    if has_badge {
+        block = block.child(badges);
+    }
+
+    // Line 3: Scaled Entry / SL / TP1 / BE / TP2 plan
+    if let Some(plan_line) = format_scaled_plan_line(meta) {
+        block = block.child(
+            div()
+                .font_family(crate::MONO_FONT)
+                .text_size(px(9.5))
+                .text_color(to_gpui_rgba(pal.fg_soft))
+                .child(plan_line),
+        );
+    }
+
+    // Line 4: Event Blackout + Abstention Reason pills
+    if meta.calendar_blackout.is_some() || !meta.abstention_reasons.is_empty() {
+        let mut pills = div().flex().items_center().flex_wrap().gap(px(4.0));
+        if let Some(ref blk) = meta.calendar_blackout
+            && !blk.trim().is_empty()
+        {
+            pills = pills.child(make_pill(format!("BLACKOUT: {}", blk.trim()), rose, 32));
+        }
+        for reason in meta.abstention_reasons.iter().take(4) {
+            if !reason.trim().is_empty() {
+                pills = pills.child(make_pill(reason.trim().to_owned(), amber, 24));
+            }
+        }
+        block = block.child(pills);
+    }
+
+    block.into_any_element()
+}
+
+/// Renders one side-by-side paired A/B Shadow forward-test variant card inside `Live Scorecard`.
+fn render_shadow_variant_card(
+    title: &str,
+    subtitle: &str,
+    accent: Rgba8,
+    m: &ShadowVariantMetrics,
+    pal: ThemePalette,
+) -> AnyElement {
+    let emerald = t3_soft_emerald(pal);
+    let rose = t3_soft_rose(pal);
+    let amber = t3_soft_amber(pal);
+
+    let ev_col = if m.n_closed == 0 {
+        pal.fg_muted
+    } else if m.net_expectancy_r >= 0.0 {
+        emerald
+    } else {
+        rose
+    };
+    let wr_text = if m.n_closed > 0 {
+        format!(
+            "{:.1}% [{:.0}–{:.0}%]",
+            m.win_rate_pct, m.wilson_lb_pct, m.wilson_ub_pct
+        )
+    } else {
+        "—".to_owned()
+    };
+    let pf_text = m
+        .profit_factor
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
+    let fill_text = if m.n_signals > 0 {
+        format!("{:.0}% ({}/{})", m.fill_rate_pct, m.n_filled, m.n_signals)
+    } else {
+        "—".to_owned()
+    };
+
+    let stat_rows: [(&str, String, Rgba8); 8] = [
+        (
+            "Signals / Closed",
+            format!("{} sig · {} cl · {} open", m.n_signals, m.n_closed, m.n_open),
+            pal.fg_bright,
+        ),
+        ("Fill %", fill_text, pal.fg_bright),
+        ("Win Rate (95% CI)", wr_text, pal.fg_bright),
+        ("Net EV_R", format!("{:+.2}R", m.net_expectancy_r), ev_col),
+        ("Profit Factor", pf_text, pal.fg_bright),
+        (
+            "MFE Capture %",
+            format!("{:.1}%", m.mfe_capture_pct),
+            if m.mfe_capture_pct >= 50.0 { emerald } else { pal.fg_soft },
+        ),
+        (
+            "Winner MAE p90",
+            format!("{:.2}R", m.winner_mae_p90_r),
+            amber,
+        ),
+        (
+            "Friction Tax R",
+            format!("{:.3}R", m.avg_friction_r),
+            if m.avg_friction_r > 0.15 { rose } else { pal.fg_soft },
+        ),
+    ];
+
+    let mut card = div()
+        .flex_1()
+        .min_w(px(235.0))
+        .p(px(8.0))
+        .rounded(px(6.0))
+        .bg(to_gpui_rgba(pal.surface_elev))
+        .border_1()
+        .border_color(to_gpui_rgba(pal.border_faint))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .pb(px(3.0))
+                .border_b_1()
+                .border_color(to_gpui_rgba(pal.border_faint))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(99.0))
+                                .flex_shrink_0()
+                                .bg(to_gpui_rgba(accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                .child(title.to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(9.0))
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .child(subtitle.to_owned()),
+                ),
+        );
+
+    for (lbl, val, col) in stat_rows {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .child(lbl),
+                )
+                .child(
+                    div()
+                        .font_family(crate::MONO_FONT)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_gpui_rgba(col))
+                        .child(val),
+                ),
+        );
+    }
+
+    card.into_any_element()
+}
+
+/// Renders the `Live Scorecard` sub-tab inside the Bottom Strategy Drawer:
+/// - Paired A/B Live Shadow Comparison (`Pullback Limit + Scaled Exit` vs `Market-Chase + Fixed TP Baseline`)
+/// - Calibration & Reliability Health (`Brier Score`, `BSS`, `ECE`, `Settled Decisions`, and
+///   reliability bins using `motion::spring_progress_fill`).
+fn render_live_scorecard_panel(
+    scorecard: &ShadowScorecard,
+    cal: &CalibrationSummary,
+    pal: ThemePalette,
+) -> AnyElement {
+    let emerald = t3_soft_emerald(pal);
+    let rose = t3_soft_rose(pal);
+    let amber = t3_soft_amber(pal);
+    let blue = t3_calm_blue(pal);
+
+    let brier_txt = cal
+        .brier_score
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}"));
+    let bss_txt = cal
+        .brier_skill_score
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:+.3}"));
+    let bss_col = match cal.brier_skill_score.filter(|v| v.is_finite()) {
+        Some(v) if v > 0.0 => emerald,
+        Some(v) if v < 0.0 => rose,
+        _ => pal.fg_muted,
+    };
+    let ece_txt = cal
+        .ece
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_owned(), |v| format!("{:.1}%", v * 100.0));
+    let platt_txt = if cal.platt_active {
+        format!(
+            "Platt ({:.2}, {:.2})",
+            cal.platt_a.unwrap_or(1.0),
+            cal.platt_b.unwrap_or(0.0)
+        )
+    } else {
+        "Prior (<30)".to_owned()
+    };
+
+    let mut cal_card = div()
+        .w(px(300.0))
+        .flex_shrink_0()
+        .p(px(8.0))
+        .rounded(px(6.0))
+        .bg(to_gpui_rgba(pal.surface_elev))
+        .border_1()
+        .border_color(to_gpui_rgba(pal.border_faint))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .pb(px(3.0))
+                .border_b_1()
+                .border_color(to_gpui_rgba(pal.border_faint))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .child("Calibration & Reliability"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(9.0))
+                        .text_color(to_gpui_rgba(if cal.platt_active { emerald } else { pal.fg_muted }))
+                        .child(platt_txt),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(to_gpui_rgba(pal.bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child("Brier"),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::MONO_FONT)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                .child(brier_txt),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(to_gpui_rgba(pal.bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child("BSS"),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::MONO_FONT)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(bss_col))
+                                .child(bss_txt),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(to_gpui_rgba(pal.bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child("ECE"),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::MONO_FONT)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                .child(ece_txt),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(to_gpui_rgba(pal.bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(8.5))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child("Settled"),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::MONO_FONT)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                .child(format!("{}", cal.settled_count)),
+                        ),
+                ),
+        );
+
+    let mut bins_col = div().flex().flex_col().gap(px(3.0));
+    if cal.reliability_bins.is_empty() {
+        bins_col = bins_col.child(
+            div()
+                .text_size(px(9.5))
+                .text_color(to_gpui_rgba(pal.fg_muted))
+                .child("Reliability bins populate automatically as live bar-path decisions settle."),
+        );
+    } else {
+        for (b_idx, bin) in cal.reliability_bins.iter().take(5).enumerate() {
+            let obs_frac = (bin.observed_rate as f32).clamp(0.0, 1.0);
+            let gap = (bin.observed_rate - bin.predicted_mean).abs();
+            let fill_col = if bin.count == 0 {
+                pal.border_strong
+            } else if gap <= 0.08 {
+                emerald
+            } else if gap <= 0.16 {
+                amber
+            } else {
+                rose
+            };
+            bins_col = bins_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .flex_shrink_0()
+                            .font_family(crate::MONO_FONT)
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgba(pal.fg_muted))
+                            .child(format!("p{:.0}%", bin.bin_center * 100.0)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.0))
+                            .rounded(px(99.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .overflow_hidden()
+                            .child(motion::spring_progress_fill(
+                                SharedString::from(format!("cal-rel-bin-{b_idx}")),
+                                obs_frac,
+                                6.0,
+                                fill_col,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(74.0))
+                            .flex_shrink_0()
+                            .font_family(crate::MONO_FONT)
+                            .text_size(px(9.0))
+                            .text_color(to_gpui_rgba(pal.fg_soft))
+                            .child(format!(
+                                "{:.0}% (n={})",
+                                bin.observed_rate * 100.0,
+                                bin.count
+                            )),
+                    ),
+            );
+        }
+    }
+    cal_card = cal_card.child(bins_col);
+
+    let ab_delta_col = if scorecard.ev_delta_r >= 0.0 {
+        emerald
+    } else {
+        rose
+    };
+    let delta_strip = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .bg(to_gpui_rgba(pal.surface_elev))
+        .border_1()
+        .border_color(to_gpui_rgba(pal.border_faint))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_gpui_rgba(pal.fg_soft))
+                .child("Paired A/B Execution Edge (A vs B on Live WS Ticks)"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .font_family(crate::MONO_FONT)
+                .text_size(px(9.5))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(ab_delta_col))
+                        .child(format!("ΔEV {:+.2}R", scorecard.ev_delta_r)),
+                )
+                .child(
+                    div()
+                        .text_color(to_gpui_rgba(emerald))
+                        .child(format!("Friction Saved {:+.3}R", scorecard.friction_saved_r)),
+                )
+                .child(
+                    div()
+                        .text_color(to_gpui_rgba(pal.fg_muted))
+                        .child(format!("Regimes: {}", scorecard.by_regime.len())),
+                ),
+        );
+
+    div()
+        .id("bt-live-scorecard-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(6.0))
+        .overflow_y_scroll()
+        .child(delta_strip)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .child(render_shadow_variant_card(
+                    "A · Pullback Limit + Scaled",
+                    "Maker · TP1/BE",
+                    emerald,
+                    &scorecard.pullback_limit_scaled,
+                    pal,
+                ))
+                .child(render_shadow_variant_card(
+                    "B · Market-Chase + Fixed TP",
+                    "Taker Baseline",
+                    blue,
+                    &scorecard.market_fixed_baseline,
+                    pal,
+                ))
+                .child(cal_card),
+        )
+        .into_any_element()
+}
+
 /// Interactive T3-style `A / B / C / D` quick-choice quiz card rendered inside an assistant turn.
 /// Clicking any unanswered option marks it selected and immediately dispatches its trading prompt;
 /// traders can also type `A`, `B`, `C`, or `D` in the composer to answer via keyboard.
@@ -1061,6 +1772,10 @@ fn render_chat_quiz_card(
                         }),
                 ),
         );
+
+    if let Some(ref qmeta) = quiz.quant_meta {
+        card = card.child(render_quant_decision_meta_block(qmeta, pal));
+    }
 
     let mut rows = div().flex().flex_col().gap(px(4.0));
     for (opt_idx, opt) in quiz.options.iter().enumerate() {
@@ -5126,6 +5841,9 @@ impl GalerWorkstationView {
                 }
 
                 let run_id_modal = run.run_id.clone();
+                if let Some(ref qmeta) = q.quant_meta {
+                    row = row.child(render_quant_decision_meta_block(qmeta, pal));
+                }
                 row = row
                     .child(
                         div()
@@ -11665,50 +12383,76 @@ impl GalerWorkstationView {
                     StrategyTesterTab::Overview => 1,
                     StrategyTesterTab::Performance => 2,
                     StrategyTesterTab::Trades => 3,
+                    StrategyTesterTab::LiveScorecard => 4,
                 };
                 let mut box_el = div().flex().flex_col().gap(px(5.0)).h_full().overflow_hidden();
-                if let Some(bt) = &self.engine.last_backtest {
+
+                let mut sub_tabs = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                for (t_idx, st) in StrategyTesterTab::ALL.into_iter().enumerate() {
+                    let sel = st == active_bt_tab;
+                    let st_bg = if sel { pal.selected_bg } else { pal.bg };
+                    sub_tabs = sub_tabs.child(motion::interactive_pill(
+                        div()
+                            .id(SharedString::from(format!("bt-subtab-{t_idx}")))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(to_gpui_rgba(st_bg))
+                            .text_size(px(10.0))
+                            .font_weight(if sel {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(to_gpui_rgba(if sel {
+                                pal.fg_bright
+                            } else {
+                                pal.fg_muted
+                            }))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.strategy_tester_tab = st;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(st.label()),
+                        st_bg,
+                        pal,
+                    ));
+                }
+
+                let scorecard = if active_bt_tab == StrategyTesterTab::LiveScorecard {
+                    Some(self.engine.shadow_scorecard())
+                } else {
+                    None
+                };
+                let cal_summary = if active_bt_tab == StrategyTesterTab::LiveScorecard {
+                    Some(self.orchestrator.calibration_summary())
+                } else {
+                    None
+                };
+
+                let summary = if let Some(ref sc) = scorecard {
+                    let bss_txt = cal_summary
+                        .as_ref()
+                        .and_then(|c| c.brier_skill_score)
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:+.3}"));
+                    format!(
+                        "Shadow A/B ({} records) · ΔEV {:+.2}R · Friction Saved {:+.2}R · Settled {} · BSS {bss_txt}",
+                        sc.total_records,
+                        sc.ev_delta_r,
+                        sc.friction_saved_r,
+                        cal_summary.as_ref().map_or(0, |c| c.settled_count),
+                    )
+                } else if let Some(bt) = &self.engine.last_backtest {
                     let title_lbl = if bt.script_title.is_empty() {
                         bt.run_token.as_str()
                     } else {
                         bt.script_title.as_str()
                     };
-                    let mut sub_tabs = div().flex().items_center().gap(px(4.0));
-                    for (t_idx, st) in StrategyTesterTab::ALL.into_iter().enumerate() {
-                        let sel = st == active_bt_tab;
-                        let st_bg = if sel { pal.selected_bg } else { pal.bg };
-                        sub_tabs = sub_tabs.child(motion::interactive_pill(
-                            div()
-                                .id(SharedString::from(format!("bt-subtab-{t_idx}")))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(to_gpui_rgba(st_bg))
-                                .text_size(px(10.0))
-                                .font_weight(if sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(to_gpui_rgba(if sel {
-                                    pal.fg_bright
-                                } else {
-                                    pal.fg_muted
-                                }))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.strategy_tester_tab = st;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(st.label()),
-                            st_bg,
-                            pal,
-                        ));
-                    }
-                    let summary = format!(
+                    format!(
                         "{title_lbl} ({} bars) · PnL ${:+.2} ({:+.2}%) · B&H {:+.1}% · Win {:.1}% ({}W/{}L) · Sharpe {:.2}",
                         bt.bars,
                         bt.summary.net_profit,
@@ -11718,325 +12462,382 @@ impl GalerWorkstationView {
                         bt.summary.wins,
                         bt.summary.losses,
                         bt.metrics.sharpe_ratio,
-                    );
-                    box_el = box_el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .min_w(px(0.0))
-                                    .child(sub_tabs)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(10.5))
-                                            .text_color(to_gpui_rgba(pal.fg_soft))
-                                            .child(summary),
-                                    ),
-                            )
-                            .child(motion::interactive_primary_btn(
-                                div()
-                                    .id("bt-rerun")
-                                    .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(to_gpui_rgba(pal.fg_bright))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui_rgba(pal.bg))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.dispatch_command(
-                                                "quant:backtest",
-                                                json!({ "usePine": true }),
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child("Re-run"),
-                                pal.fg_bright,
-                            )),
-                    );
+                    )
+                } else {
+                    "No backtest run yet — click Re-run or inspect Live Scorecard".to_owned()
+                };
 
-                    let sub_body: AnyElement = match active_bt_tab {
-                        StrategyTesterTab::Overview => {
-                            let eq_data = EquityPaintData {
-                                equity: bt.equity.clone(),
-                                initial_capital: bt.summary.initial_capital,
-                                palette: pal,
-                            };
-                            let bh_curve = bt.buy_and_hold_equity.clone();
-                            let eq_canvas = canvas(
-                                move |bounds, _window, _cx| bounds,
-                                move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
-                                    let bh_opt = (!bh_curve.is_empty()).then_some(bh_curve.as_slice());
-                                    paint_equity_curve_with_benchmark(bounds, &eq_data, bh_opt, window);
-                                },
+                let right_cta: AnyElement = if active_bt_tab == StrategyTesterTab::LiveScorecard {
+                    motion::interactive_outlined(
+                        div()
+                            .id("bt-shadow-reset")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(to_gpui_rgba(pal.bg))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.border))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(to_gpui_rgba(t3_soft_rose(pal)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dispatch_command("shadow:reset", json!({}), cx);
+                                }),
                             )
-                            .size_full();
-                            let mut trades_col = div()
-                                .id("bt-overview-trades")
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .h_full()
-                                .overflow_y_scroll()
-                                .gap(px(2.0));
-                            for t in bt.trades.iter().rev().take(12) {
-                                trades_col = trades_col.child(
-                                    div()
-                                        .flex()
-                                        .justify_between()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(to_gpui_rgba(pal.surface_elev))
-                                        .font_family(crate::MONO_FONT)
-                                        .text_size(px(10.0))
-                                        .text_color(to_gpui_rgba(if t.delta >= 0.0 {
-                                            pal.up
-                                        } else {
-                                            pal.down
-                                        }))
-                                        .child(format!(
-                                            "{:?} · {:.2} -> {:.2} ({} bars)",
-                                            t.direction,
-                                            t.entry_price,
-                                            t.exit_price.unwrap_or(t.entry_price),
-                                            t.duration_bars
-                                        ))
-                                        .child(format!("{:+.2}", t.delta)),
-                                );
-                            }
+                            .child("Reset Shadow"),
+                        pal.bg,
+                        pal.border,
+                        pal,
+                    )
+                    .into_any_element()
+                } else {
+                    motion::interactive_primary_btn(
+                        div()
+                            .id("bt-rerun")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(to_gpui_rgba(pal.fg_bright))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(pal.bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dispatch_command(
+                                        "quant:backtest",
+                                        json!({ "usePine": true }),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("Re-run"),
+                        pal.fg_bright,
+                    )
+                    .into_any_element()
+                };
+
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
                             div()
                                 .flex()
+                                .items_center()
                                 .gap(px(8.0))
+                                .min_w(px(0.0))
                                 .flex_1()
-                                .min_h(px(0.0))
+                                .child(sub_tabs)
                                 .child(
                                     div()
-                                        .w(px(340.0))
-                                        .h_full()
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(to_gpui_rgba(pal.border_faint))
-                                        .child(eq_canvas),
-                                )
-                                .child(trades_col)
-                                .into_any_element()
-                        }
-                        StrategyTesterTab::Performance => {
-                            let pf_val = bt
-                                .metrics
-                                .profit_factor
-                                .or(bt.summary.profit_factor)
-                                .unwrap_or(0.0);
-                            let total_tr = if bt.metrics.total_trades > 0 {
-                                bt.metrics.total_trades as usize
-                            } else {
-                                bt.trade_records.len().max(bt.trades.len())
-                            };
-                            let kpis: [(&str, String, Option<Rgba8>); 12] = [
-                                (
-                                    "Net Profit",
-                                    format!(
-                                        "${:+.2} ({:+.2}%)",
-                                        bt.summary.net_profit, bt.metrics.net_profit_pct
-                                    ),
-                                    Some(if bt.summary.net_profit >= 0.0 {
-                                        pal.up
-                                    } else {
-                                        pal.down
-                                    }),
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(10.5))
+                                        .text_color(to_gpui_rgba(pal.fg_soft))
+                                        .child(summary),
                                 ),
-                                (
-                                    "Buy & Hold",
-                                    format!("{:+.2}%", bt.metrics.buy_and_hold_pct),
-                                    Some(pal.quant_text),
-                                ),
-                                (
-                                    "Gross Profit / Loss",
-                                    format!(
-                                        "+${:.0} / -${:.0}",
-                                        bt.metrics.gross_profit,
-                                        bt.metrics.gross_loss.abs()
-                                    ),
-                                    None,
-                                ),
-                                (
-                                    "Win Rate",
-                                    format!(
-                                        "{:.1}% ({}W / {}L)",
-                                        bt.metrics.win_rate_pct, bt.summary.wins, bt.summary.losses
-                                    ),
-                                    None,
-                                ),
-                                ("Profit Factor", format!("{pf_val:.2}"), None),
-                                ("Sharpe Ratio", format!("{:.2}", bt.metrics.sharpe_ratio), None),
-                                ("Sortino Ratio", format!("{:.2}", bt.metrics.sortino_ratio), None),
-                                (
-                                    "Max Drawdown",
-                                    format!("{:.2}%", bt.summary.max_drawdown * 100.0),
-                                    Some(pal.down),
-                                ),
-                                (
-                                    "Avg Win / Avg Loss",
-                                    format!(
-                                        "${:+.2} / ${:+.2}",
-                                        bt.metrics.avg_win, bt.metrics.avg_loss
-                                    ),
-                                    None,
-                                ),
-                                (
-                                    "Largest Win",
-                                    format!("${:+.2}", bt.metrics.largest_win),
-                                    Some(pal.up),
-                                ),
-                                (
-                                    "Largest Loss",
-                                    format!("${:+.2}", bt.metrics.largest_loss),
-                                    Some(pal.down),
-                                ),
-                                ("Total Trades", format!("{total_tr}"), None),
-                            ];
-                            let mut grid = div()
-                                .id("bt-perf-scroll")
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .flex_1()
-                                .overflow_y_scroll();
-                            for (k, v, col_opt) in kpis {
-                                grid = grid.child(
-                                    div()
-                                        .w(px(164.0))
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(to_gpui_rgba(pal.surface_elev))
-                                        .border_1()
-                                        .border_color(to_gpui_rgba(pal.border_faint))
+                        )
+                        .child(right_cta),
+                );
+
+                let sub_body: AnyElement = match active_bt_tab {
+                    StrategyTesterTab::LiveScorecard => {
+                        let sc = scorecard.unwrap_or_else(|| self.engine.shadow_scorecard());
+                        let cal = cal_summary.unwrap_or_else(|| self.orchestrator.calibration_summary());
+                        render_live_scorecard_panel(&sc, &cal, pal)
+                    }
+                    other_tab => {
+                        if let Some(bt) = &self.engine.last_backtest {
+                            match other_tab {
+                                StrategyTesterTab::Overview => {
+                                    let eq_data = EquityPaintData {
+                                        equity: bt.equity.clone(),
+                                        initial_capital: bt.summary.initial_capital,
+                                        palette: pal,
+                                    };
+                                    let bh_curve = bt.buy_and_hold_equity.clone();
+                                    let eq_canvas = canvas(
+                                        move |bounds, _window, _cx| bounds,
+                                        move |bounds: Bounds<Pixels>, _prepaint, window: &mut Window, _cx| {
+                                            let bh_opt = (!bh_curve.is_empty()).then_some(bh_curve.as_slice());
+                                            paint_equity_curve_with_benchmark(bounds, &eq_data, bh_opt, window);
+                                        },
+                                    )
+                                    .size_full();
+                                    let mut trades_col = div()
+                                        .id("bt-overview-trades")
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
+                                        .flex_1()
+                                        .h_full()
+                                        .overflow_y_scroll()
+                                        .gap(px(2.0));
+                                    for t in bt.trades.iter().rev().take(12) {
+                                        trades_col = trades_col.child(
                                             div()
-                                                .text_size(px(9.5))
-                                                .text_color(to_gpui_rgba(pal.fg_muted))
-                                                .child(k),
-                                        )
-                                        .child(
-                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(to_gpui_rgba(pal.surface_elev))
                                                 .font_family(crate::MONO_FONT)
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui_rgba(
-                                                    col_opt.unwrap_or(pal.fg_bright),
+                                                .text_size(px(10.0))
+                                                .text_color(to_gpui_rgba(if t.delta >= 0.0 {
+                                                    pal.up
+                                                } else {
+                                                    pal.down
+                                                }))
+                                                .child(format!(
+                                                    "{:?} · {:.2} -> {:.2} ({} bars)",
+                                                    t.direction,
+                                                    t.entry_price,
+                                                    t.exit_price.unwrap_or(t.entry_price),
+                                                    t.duration_bars
                                                 ))
-                                                .child(v),
-                                        ),
-                                );
-                            }
-                            grid.into_any_element()
-                        }
-                        StrategyTesterTab::Trades => {
-                            let mut all_trades = div()
-                                .id("bt-all-trades-scroll")
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .overflow_y_scroll()
-                                .gap(px(2.5))
-                                .font_family(crate::MONO_FONT)
-                                .text_size(px(10.0));
-                            if !bt.trade_records.is_empty() {
-                                for rec in bt.trade_records.iter().rev() {
-                                    all_trades = all_trades.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .px(px(7.0))
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .bg(to_gpui_rgba(pal.surface_elev))
-                                            .text_color(to_gpui_rgba(if rec.pnl >= 0.0 {
-                                                pal.up
-                                            } else {
-                                                pal.down
-                                            }))
-                                            .child(format!(
-                                                "#{} {:?} · {:.2} -> {:.2} ({} bars · MAE {:.1} / MFE {:.1})",
-                                                rec.trade_no,
-                                                rec.direction,
-                                                rec.entry_price,
-                                                rec.exit_price.unwrap_or(rec.entry_price),
-                                                rec.duration_bars,
-                                                rec.mae.unwrap_or(0.0),
-                                                rec.mfe.unwrap_or(0.0)
-                                            ))
-                                            .child(format!(
+                                                .child(format!("{:+.2}", t.delta)),
+                                        );
+                                    }
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .child(
+                                            div()
+                                                .w(px(340.0))
+                                                .h_full()
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(to_gpui_rgba(pal.border_faint))
+                                                .child(eq_canvas),
+                                        )
+                                        .child(trades_col)
+                                        .into_any_element()
+                                }
+                                StrategyTesterTab::Performance => {
+                                    let pf_val = bt
+                                        .metrics
+                                        .profit_factor
+                                        .or(bt.summary.profit_factor)
+                                        .unwrap_or(0.0);
+                                    let total_tr = if bt.metrics.total_trades > 0 {
+                                        bt.metrics.total_trades as usize
+                                    } else {
+                                        bt.trade_records.len().max(bt.trades.len())
+                                    };
+                                    let kpis: [(&str, String, Option<Rgba8>); 12] = [
+                                        (
+                                            "Net Profit",
+                                            format!(
                                                 "${:+.2} ({:+.2}%)",
-                                                rec.pnl, rec.pnl_pct
-                                            )),
-                                    );
-                                }
-                            } else {
-                                for (t_idx, t) in bt.trades.iter().enumerate().rev() {
-                                    all_trades = all_trades.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .px(px(7.0))
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .bg(to_gpui_rgba(pal.surface_elev))
-                                            .text_color(to_gpui_rgba(if t.delta >= 0.0 {
+                                                bt.summary.net_profit, bt.metrics.net_profit_pct
+                                            ),
+                                            Some(if bt.summary.net_profit >= 0.0 {
                                                 pal.up
                                             } else {
                                                 pal.down
-                                            }))
-                                            .child(format!(
-                                                "#{} {:?} · Entry {:.2} -> Exit {:.2} ({} bars)",
-                                                t_idx.saturating_add(1),
-                                                t.direction,
-                                                t.entry_price,
-                                                t.exit_price.unwrap_or(t.entry_price),
-                                                t.duration_bars
-                                            ))
-                                            .child(format!("${:+.2}", t.delta)),
-                                    );
+                                            }),
+                                        ),
+                                        (
+                                            "Buy & Hold",
+                                            format!("{:+.2}%", bt.metrics.buy_and_hold_pct),
+                                            Some(pal.quant_text),
+                                        ),
+                                        (
+                                            "Gross Profit / Loss",
+                                            format!(
+                                                "+${:.0} / -${:.0}",
+                                                bt.metrics.gross_profit,
+                                                bt.metrics.gross_loss.abs()
+                                            ),
+                                            None,
+                                        ),
+                                        (
+                                            "Win Rate",
+                                            format!(
+                                                "{:.1}% ({}W / {}L)",
+                                                bt.metrics.win_rate_pct, bt.summary.wins, bt.summary.losses
+                                            ),
+                                            None,
+                                        ),
+                                        ("Profit Factor", format!("{pf_val:.2}"), None),
+                                        ("Sharpe Ratio", format!("{:.2}", bt.metrics.sharpe_ratio), None),
+                                        ("Sortino Ratio", format!("{:.2}", bt.metrics.sortino_ratio), None),
+                                        (
+                                            "Max Drawdown",
+                                            format!("{:.2}%", bt.summary.max_drawdown * 100.0),
+                                            Some(pal.down),
+                                        ),
+                                        (
+                                            "Avg Win / Avg Loss",
+                                            format!(
+                                                "${:+.2} / ${:+.2}",
+                                                bt.metrics.avg_win, bt.metrics.avg_loss
+                                            ),
+                                            None,
+                                        ),
+                                        (
+                                            "Largest Win",
+                                            format!("${:+.2}", bt.metrics.largest_win),
+                                            Some(pal.up),
+                                        ),
+                                        (
+                                            "Largest Loss",
+                                            format!("${:+.2}", bt.metrics.largest_loss),
+                                            Some(pal.down),
+                                        ),
+                                        ("Total Trades", format!("{total_tr}"), None),
+                                    ];
+                                    let mut grid = div()
+                                        .id("bt-perf-scroll")
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .flex_1()
+                                        .overflow_y_scroll();
+                                    for (k, v, col_opt) in kpis {
+                                        grid = grid.child(
+                                            div()
+                                                .w(px(164.0))
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(to_gpui_rgba(pal.surface_elev))
+                                                .border_1()
+                                                .border_color(to_gpui_rgba(pal.border_faint))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(to_gpui_rgba(pal.fg_muted))
+                                                        .child(k),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(crate::MONO_FONT)
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(to_gpui_rgba(
+                                                            col_opt.unwrap_or(pal.fg_bright),
+                                                        ))
+                                                        .child(v),
+                                                ),
+                                        );
+                                    }
+                                    grid.into_any_element()
+                                }
+                                StrategyTesterTab::Trades | StrategyTesterTab::LiveScorecard => {
+                                    let mut all_trades = div()
+                                        .id("bt-all-trades-scroll")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .overflow_y_scroll()
+                                        .gap(px(2.5))
+                                        .font_family(crate::MONO_FONT)
+                                        .text_size(px(10.0));
+                                    if !bt.trade_records.is_empty() {
+                                        for rec in bt.trade_records.iter().rev() {
+                                            all_trades = all_trades.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(to_gpui_rgba(pal.surface_elev))
+                                                    .text_color(to_gpui_rgba(if rec.pnl >= 0.0 {
+                                                        pal.up
+                                                    } else {
+                                                        pal.down
+                                                    }))
+                                                    .child(format!(
+                                                        "#{} {:?} · {:.2} -> {:.2} ({} bars · MAE {:.1} / MFE {:.1})",
+                                                        rec.trade_no,
+                                                        rec.direction,
+                                                        rec.entry_price,
+                                                        rec.exit_price.unwrap_or(rec.entry_price),
+                                                        rec.duration_bars,
+                                                        rec.mae.unwrap_or(0.0),
+                                                        rec.mfe.unwrap_or(0.0)
+                                                    ))
+                                                    .child(format!(
+                                                        "${:+.2} ({:+.2}%)",
+                                                        rec.pnl, rec.pnl_pct
+                                                    )),
+                                            );
+                                        }
+                                    } else {
+                                        for (t_idx, t) in bt.trades.iter().enumerate().rev() {
+                                            all_trades = all_trades.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(to_gpui_rgba(pal.surface_elev))
+                                                    .text_color(to_gpui_rgba(if t.delta >= 0.0 {
+                                                        pal.up
+                                                    } else {
+                                                        pal.down
+                                                    }))
+                                                    .child(format!(
+                                                        "#{} {:?} · Entry {:.2} -> Exit {:.2} ({} bars)",
+                                                        t_idx.saturating_add(1),
+                                                        t.direction,
+                                                        t.entry_price,
+                                                        t.exit_price.unwrap_or(t.entry_price),
+                                                        t.duration_bars
+                                                    ))
+                                                    .child(format!("${:+.2}", t.delta)),
+                                            );
+                                        }
+                                    }
+                                    all_trades.into_any_element()
                                 }
                             }
-                            all_trades.into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .child("Click Re-run to execute Pine/Strategy backtest, or switch to Live Scorecard.")
+                                .into_any_element()
                         }
-                    };
-                    box_el = box_el.child(motion::animate_fade(
-                        ("bt-subtab-fade", bt_sub_key),
-                        motion::DUR_FAST,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_hidden()
-                            .child(sub_body),
-                    ));
-                }
+                    }
+                };
+                box_el = box_el.child(motion::animate_fade(
+                    ("bt-subtab-fade", bt_sub_key),
+                    motion::DUR_FAST,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(sub_body),
+                ));
                 box_el.into_any_element()
             }
             BottomTab::Orders => {
@@ -12527,5 +13328,60 @@ mod tests {
         assert!(spans.contains(&InlineSpan::Bold("BTC".to_owned())));
         assert!(spans.contains(&InlineSpan::Code("router:plan".to_owned())));
         assert!(spans.contains(&InlineSpan::Italic("now".to_owned())));
+    }
+
+    #[test]
+    fn calibrated_quant_decision_formatters_render_probability_ev_wfe_and_scaled_plan() {
+        let meta = galer_acp::QuantDecisionMeta {
+            p_tp_pct: Some(46.2),
+            p_tp_lower_90_pct: Some(37.4),
+            effective_n: Some(34.0),
+            ev_r: Some(0.31),
+            ev_r_lower_90: Some(0.12),
+            wfe_pct: Some(68.1),
+            dsr: Some(0.91),
+            regime: "TREND_UP".to_owned(),
+            htf_alignment: "ALIGNED_BULL".to_owned(),
+            entry_kind: "PULLBACK_LIMIT".to_owned(),
+            entry_price: Some(95_120.0),
+            stop_loss: Some(94_400.0),
+            tp1_price: Some(95_900.0),
+            be_ratchet_price: Some(95_180.0),
+            tp2_price: Some(96_850.0),
+            r_multiple: Some(2.4),
+            max_hold_bars: Some(24),
+            calendar_blackout: None,
+            abstention_reasons: Vec::new(),
+            gate_passed: true,
+            is_synthetic: false,
+        };
+        let edge = super::format_calibrated_edge_line(&meta).unwrap_or_default();
+        assert!(edge.contains("P(TP) 46% [LB 37%, n=34]"), "edge={edge}");
+        assert!(edge.contains("EV +0.31R"), "edge={edge}");
+        assert!(edge.contains("WFE 68%"), "edge={edge}");
+
+        let plan = super::format_scaled_plan_line(&meta).unwrap_or_default();
+        assert!(plan.contains("TP1 "), "plan={plan}");
+        assert!(plan.contains("BE "), "plan={plan}");
+        assert!(plan.contains("TP2 "), "plan={plan}");
+        assert!(plan.contains("Max 24b"), "plan={plan}");
+
+        let pal = palette_for(ColorScheme::Dark);
+        assert_eq!(super::entry_kind_badge("PULLBACK_LIMIT", pal).0, "Pullback Limit");
+        assert_eq!(super::entry_kind_badge("STOP_LIMIT", pal).0, "Stop-Limit");
+        assert_eq!(super::entry_kind_badge("WAIT", pal).0, "WAIT");
+
+        assert_eq!(
+            super::format_htf_alignment_pill("HTF 4h NEUTRAL (+0.00)").as_deref(),
+            Some("HTF: 4h NEUTRAL (+0.00)")
+        );
+        assert_eq!(
+            super::format_htf_alignment_pill("HTF: 4h BULL").as_deref(),
+            Some("HTF: 4h BULL")
+        );
+        assert_eq!(
+            super::format_htf_alignment_pill("ALIGNED_BULL").as_deref(),
+            Some("HTF: ALIGNED_BULL")
+        );
     }
 }

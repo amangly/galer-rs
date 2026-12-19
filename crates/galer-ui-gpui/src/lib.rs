@@ -193,6 +193,81 @@ pub(crate) fn advance_exponential_smooth(
     }
 }
 
+/// Minimum live bar count before automatic off-thread deep history pre-warm kicks in
+/// so the Triple-Barrier Walk-Forward Engine (`[e8]`) has rich out-of-sample history.
+pub(crate) const DEEP_HISTORY_PREWARM_MIN_BARS: usize = 750;
+/// Target bar count for chained deep history pre-warm (`~1,000` bars without blocking UI).
+pub(crate) const DEEP_HISTORY_PREWARM_TARGET_BARS: usize = 1_000;
+/// Historical candles requested per pre-warm batch via `fetch_older_candles`.
+pub(crate) const DEEP_HISTORY_PREWARM_BATCH_SIZE: usize = 400;
+/// Maximum chained `fetch_older_candles` requests per active symbol live sync.
+pub(crate) const DEEP_HISTORY_PREWARM_MAX_BATCHES: u8 = 2;
+
+/// Fresh pre-decision CPU chart snapshot tagged with exact `(symbol, timeframe, last_bar_ms)`
+/// so multimodal BYOS CLIs and `/swarm` specialists never inspect a stale prior-turn PNG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreDecisionSnapshot {
+    pub path: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub last_bar_ms: i64,
+}
+
+/// Builds a deterministic, filesystem-safe pre-decision snapshot PNG path tagged with
+/// `(symbol, timeframe, last_bar_ms)` under the temp `galer-rs/pre-decision/` directory.
+pub(crate) fn pre_decision_snapshot_path(
+    symbol: &str,
+    tf_label: &str,
+    last_bar_ms: i64,
+) -> PathBuf {
+    let sanitize = |raw: &str| -> String {
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            "unknown".to_owned()
+        } else {
+            cleaned
+        }
+    };
+    let sym_tag = sanitize(symbol);
+    let tf_tag = sanitize(tf_label);
+    std::env::temp_dir()
+        .join("galer-rs")
+        .join("pre-decision")
+        .join(format!("snap-{sym_tag}-{tf_tag}-{last_bar_ms}.png"))
+}
+
+/// Returns `true` when automatic off-thread deep history pre-warm should fetch another batch
+/// of older live candles for the active `(symbol, timeframe)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn should_prewarm_deep_history(
+    offline_mode: bool,
+    replay_active: bool,
+    is_live_series: bool,
+    current_bars: usize,
+    target_bars: usize,
+    remaining_batches: u8,
+    inflight: bool,
+    exhausted: bool,
+) -> bool {
+    !offline_mode
+        && !replay_active
+        && is_live_series
+        && remaining_batches > 0
+        && current_bars >= 10
+        && current_bars < target_bars
+        && !inflight
+        && !exhausted
+}
+
 /// Visual status tone for the topbar market feed badge (never displays green `"LIVE"`
 /// when offline or synthetic sine-wave drift is active).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,7 +637,7 @@ impl GalerWorkstationView {
             tool_calls: Vec::new(),
         }];
 
-        let orchestrator = db_path
+        let mut orchestrator = db_path
             .as_ref()
             .and_then(|p| GalerStorage::open(p).ok())
             .and_then(|s| s.load_orchestrator_json().ok().flatten())
@@ -578,6 +653,27 @@ impl GalerWorkstationView {
                 hydrated
             })
             .unwrap_or_else(|| AgentOrchestrator::new_clean(&mut engine));
+        if let Some(ref p) = db_path
+            && let Ok(storage) = GalerStorage::open(p)
+        {
+            if let Ok(Some(ledger_val)) = storage.load_decision_ledger_json()
+                && let Ok(raw) = serde_json::to_string(&ledger_val)
+            {
+                let _ = orchestrator.import_decision_memory_json(&raw);
+            }
+            if let Ok(Some(cal_val)) = storage.load_calibration_model_json() {
+                if let Ok(raw) = serde_json::to_string(&cal_val) {
+                    let _ = orchestrator.import_calibration_model_json(&raw);
+                }
+                engine.calibration_model_json = Some(cal_val);
+            }
+            if let Ok(Some(shadow_val)) = storage.load_shadow_ledger_json()
+                && let Ok(parsed) =
+                    serde_json::from_value::<galer_router::shadow::ShadowLedger>(shadow_val)
+            {
+                engine.shadow_ledger = parsed;
+            }
+        }
         let first_run_id = orchestrator
             .runs
             .first()
@@ -1859,6 +1955,16 @@ impl GalerWorkstationView {
             if let Ok(val) = serde_json::to_value(&self.orchestrator) {
                 let _ = storage.save_orchestrator_json(&val);
             }
+            if let Ok(raw_ledger) = self.orchestrator.export_decision_memory_json()
+                && let Ok(ledger_val) = serde_json::from_str::<Value>(&raw_ledger)
+            {
+                let _ = storage.save_decision_ledger_json(&ledger_val);
+            }
+            if let Ok(raw_cal) = self.orchestrator.export_calibration_model_json()
+                && let Ok(cal_val) = serde_json::from_str::<Value>(&raw_cal)
+            {
+                let _ = storage.save_calibration_model_json(&cal_val);
+            }
         }
         match launch_update_installer(&installer_path) {
             Ok(()) => {
@@ -1933,6 +2039,107 @@ impl GalerWorkstationView {
                                     sym.symbol_part(),
                                     tf.label()
                                 );
+                                cx.notify();
+                            }
+                            _ => {
+                                this.historical_exhausted.insert(key);
+                            }
+                        }
+                    }
+                    _ => {
+                        this.historical_exhausted.insert(key);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Automatically chains 1–2 off-thread [`fetch_older_candles`] batches into
+    /// [`GalerEngine::prepend_historical_bars`] whenever the active live series has fewer than
+    /// 750 bars so the Triple-Barrier Walk-Forward Engine (`[e8]`) gets `~1,000` live bars
+    /// with 0.0ms UI-thread blocking.
+    fn maybe_prewarm_deep_history(
+        &mut self,
+        sym: galer_types::InstrumentId,
+        tf: Timeframe,
+        target_bars: usize,
+        remaining_batches: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (sym.as_str().to_owned(), tf.seconds);
+        let is_live = self.engine.has_live_series(&sym, tf);
+        let current_bars = self
+            .engine
+            .series_cache
+            .get(&key)
+            .map_or(0, galer_series::BarSeries::len);
+        if !should_prewarm_deep_history(
+            self.offline_mode,
+            self.engine.workspace.replay.active,
+            is_live,
+            current_bars,
+            target_bars,
+            remaining_batches,
+            self.historical_fetch_inflight.contains(&key),
+            self.historical_exhausted.contains(&key),
+        ) {
+            return;
+        }
+        let Some(before_ms) = self
+            .engine
+            .series_cache
+            .get(&key)
+            .and_then(|s| s.iter().next())
+            .map(|b| b.time_ms)
+        else {
+            return;
+        };
+        if before_ms <= 0 {
+            return;
+        }
+        self.historical_fetch_inflight.insert(key.clone());
+        let next_remaining = remaining_batches.saturating_sub(1);
+        cx.spawn(async move |weak, cx| {
+            let sym_bg = sym.clone();
+            let older_res = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_older_candles(
+                        &sym_bg,
+                        tf,
+                        before_ms,
+                        DEEP_HISTORY_PREWARM_BATCH_SIZE,
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.historical_fetch_inflight.remove(&key);
+                match older_res {
+                    Ok(older) if !older.is_empty() => {
+                        match this.engine.prepend_historical_bars(&sym, tf, older) {
+                            Ok(added) if added > 0 => {
+                                this.indicator_cache.borrow_mut().clear();
+                                let new_len = this
+                                    .engine
+                                    .series_cache
+                                    .get(&key)
+                                    .map_or(0, galer_series::BarSeries::len);
+                                let still_active = this.engine.active_symbol().as_ref()
+                                    == Some(&sym)
+                                    && this.engine.active_timeframe() == tf;
+                                if still_active
+                                    && next_remaining > 0
+                                    && new_len < DEEP_HISTORY_PREWARM_TARGET_BARS
+                                {
+                                    this.maybe_prewarm_deep_history(
+                                        sym.clone(),
+                                        tf,
+                                        DEEP_HISTORY_PREWARM_TARGET_BARS,
+                                        next_remaining,
+                                        cx,
+                                    );
+                                }
                                 cx.notify();
                             }
                             _ => {
@@ -2704,8 +2911,21 @@ impl GalerWorkstationView {
                     let prev_fills = this.engine.recent_fills.len();
                     let fired = this.engine.ingest_live_snapshot(snap);
                     this.live_synced_series.insert((sym_key, tf.seconds));
-                    if this.engine.active_symbol().as_ref() == Some(&sym) {
+                    let is_active_pair = this.engine.active_symbol().as_ref() == Some(&sym)
+                        && this.engine.active_timeframe() == tf;
+                    if is_active_pair {
                         this.orchestrator.refresh_initial_greeting(&mut this.engine);
+                        this.maybe_prewarm_deep_history(
+                            sym.clone(),
+                            tf,
+                            DEEP_HISTORY_PREWARM_MIN_BARS,
+                            DEEP_HISTORY_PREWARM_MAX_BATCHES,
+                            cx,
+                        );
+                    }
+                    let settled_decisions = this.settle_decision_memory_for_live_bars(&sym, tf);
+                    if settled_decisions > 0 {
+                        this.persist_orchestrator();
                     }
                     let new_fills = this.engine.recent_fills.len().saturating_sub(prev_fills);
                     let engine_dirty = this.engine.take_storage_dirty();
@@ -2888,12 +3108,87 @@ impl GalerWorkstationView {
         .detach();
     }
 
-    /// Persists the local T3-style AgentOrchestrator threads, workflow runs, and custom ACP providers
-    /// to `redb` off-thread so UI frames never stall on disk fsync.
+    /// Settles open non-synthetic decisions in `orchestrator.decision_memory` strictly against
+    /// closed live OHLCV bars (`settle_decision_memory_bars`, never premature scalar ticks),
+    /// refreshing `engine.calibration_model_json` when any decision closes.
+    pub(crate) fn settle_decision_memory_for_live_bars(
+        &mut self,
+        sym: &galer_types::InstrumentId,
+        tf: Timeframe,
+    ) -> usize {
+        if self.offline_mode
+            || self.engine.workspace.replay.active
+            || !self.engine.has_live_series(sym, tf)
+        {
+            return 0;
+        }
+        let key = (sym.as_str().to_owned(), tf.seconds);
+        let Some(series) = self.engine.series_cache.get(&key) else {
+            return 0;
+        };
+        let total_bars = series.len();
+        if total_bars <= 1 {
+            return 0;
+        }
+        // Exclude the rightmost still-forming candle so settlement only evaluates closed live bars.
+        let closed_bars: Vec<Bar> = series.iter().take(total_bars.saturating_sub(1)).collect();
+        if closed_bars.is_empty() {
+            return 0;
+        }
+        let spread_bps = self
+            .engine
+            .liquidity
+            .nbbo(sym)
+            .ok()
+            .map(|n| n.spread_bps.clamp(0.5, 50.0))
+            .unwrap_or_else(|| {
+                if is_crypto_instrument(sym) {
+                    2.0
+                } else {
+                    4.0
+                }
+            });
+        let fee_bps = if is_crypto_instrument(sym) {
+            let venue = sym.exchange_part().unwrap_or("BINANCE");
+            galer_liquidity::default_venue_maker_taker_fees(venue).1
+        } else {
+            1.0
+        };
+        let tf_label = tf.label();
+        let settled = self.orchestrator.settle_decision_memory_bars(
+            sym.as_str(),
+            &tf_label,
+            &closed_bars,
+            fee_bps,
+            spread_bps,
+        );
+        if settled > 0
+            && let Ok(raw_cal) = self.orchestrator.export_calibration_model_json()
+            && let Ok(cal_val) = serde_json::from_str::<Value>(&raw_cal)
+        {
+            self.engine.calibration_model_json = Some(cal_val);
+            self.engine.mark_storage_dirty();
+        }
+        settled
+    }
+
+    /// Persists the local T3-style AgentOrchestrator threads, workflow runs, custom ACP providers,
+    /// AND dedicated `decision_ledger:v2` + `calibration_model:v1` keys to `redb` off-thread so
+    /// UI frames never stall on disk fsync.
     pub fn persist_orchestrator(&self) {
         if let Some(ref db_path) = self.db_path
             && let Ok(val) = serde_json::to_value(&self.orchestrator)
         {
+            let ledger_val = self
+                .orchestrator
+                .export_decision_memory_json()
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let cal_val = self
+                .orchestrator
+                .export_calibration_model_json()
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
             let path = db_path.clone();
             let lock = Arc::clone(&self.storage_lock);
             let _ = std::thread::Builder::new()
@@ -2902,6 +3197,12 @@ impl GalerWorkstationView {
                     let _guard = lock.lock();
                     if let Ok(storage) = GalerStorage::open(&path) {
                         let _ = storage.save_orchestrator_json(&val);
+                        if let Some(ref lv) = ledger_val {
+                            let _ = storage.save_decision_ledger_json(lv);
+                        }
+                        if let Some(ref cv) = cal_val {
+                            let _ = storage.save_calibration_model_json(cv);
+                        }
                     }
                 });
         }
@@ -3437,11 +3738,15 @@ impl GalerWorkstationView {
                                 this.engine.ingest_ws_depth(book);
                             }
                             let mut ws_mutated_durable = false;
+                            let mut settled_any_decisions = false;
                             for (inst, tf, bar) in batch.closed_klines {
                                 let (alerts, fills) =
                                     this.engine.ingest_ws_bar_closed(&inst, tf, bar, true);
                                 this.live_synced_series
                                     .insert((inst.as_str().to_owned(), tf.seconds));
+                                if this.settle_decision_memory_for_live_bars(&inst, tf) > 0 {
+                                    settled_any_decisions = true;
+                                }
                                 if !fills.is_empty() {
                                     ws_mutated_durable = true;
                                     this.status_banner = format!(
@@ -3454,6 +3759,9 @@ impl GalerWorkstationView {
                                     this.status_banner =
                                         format!("Alert triggered ({})", alerts.len());
                                 }
+                            }
+                            if settled_any_decisions {
+                                this.persist_orchestrator();
                             }
                             if let Some((inst, tf, bar)) = batch.latest_kline {
                                 let (alerts, fills) = this.engine.ingest_ws_bar(&inst, tf, bar);
@@ -3796,6 +4104,16 @@ impl GalerWorkstationView {
                                 }
                                 if sec.is_multiple_of(20) {
                                     this.trigger_multi_market_quotes_sync(cx);
+                                }
+                                if sec.is_multiple_of(30)
+                                    && let Some(active_sym) = this.engine.active_symbol()
+                                {
+                                    let active_tf = this.engine.active_timeframe();
+                                    if this.settle_decision_memory_for_live_bars(&active_sym, active_tf) > 0 {
+                                        this.persist_orchestrator();
+                                        this.flush_storage_async(cx);
+                                        dirty = true;
+                                    }
                                 }
                                 if sec.is_multiple_of(120) {
                                     this.trigger_news_sync(cx);
@@ -4303,6 +4621,87 @@ impl GalerWorkstationView {
         cx.notify();
     }
 
+    /// Renders a fresh pure-CPU pre-decision chart snapshot PNG (<15ms) tagged with exact
+    /// `(symbol, timeframe, last_bar_ms)` for immediate vision grounding on `BgPromptJob` and
+    /// `AsyncSwarmJob` launches (eliminating stale prior-turn PNGs).
+    pub(crate) fn render_pre_decision_snapshot(&mut self) -> Option<PreDecisionSnapshot> {
+        let series = self.engine.active_series().ok()?;
+        let last_bar_ms = series.last()?.time_ms;
+        let sym = series.instrument.clone();
+        let tf_label = series.timeframe.label();
+        let plots = self.engine.active_indicator_plots().unwrap_or_default();
+        let drawings = self.engine.drawings.for_instrument(&sym);
+        let depth = self.engine.liquidity.consolidated_depth(&sym, 12).ok();
+        let style = self
+            .engine
+            .workspace
+            .active_cell()
+            .map_or(PriceStyle::Candles, |c| c.price_style);
+        let scheme = self.engine.workspace.settings.color_scheme;
+        let scene = ChartScene {
+            width: 1024,
+            height: 576,
+            scheme,
+            style,
+            visible_bars: 120,
+            series: &series,
+            indicators: &plots,
+            drawings: &drawings,
+            depth: depth.as_ref(),
+            show_depth_overlay: self.engine.workspace.settings.show_depth_overlay,
+        };
+        let out_path = pre_decision_snapshot_path(sym.as_str(), &tf_label, last_bar_ms);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let frame = render_chart_cpu(&scene).ok()?;
+        frame.write_png(&out_path).ok()?;
+        Some(PreDecisionSnapshot {
+            path: out_path.to_string_lossy().into_owned(),
+            symbol: sym.as_str().to_owned(),
+            timeframe: tf_label,
+            last_bar_ms,
+        })
+    }
+
+    fn refresh_pre_decision_snapshot_on_orchestrator(&mut self) -> Option<PreDecisionSnapshot> {
+        let snap = self.render_pre_decision_snapshot();
+        match snap.as_ref() {
+            Some(s) => self.orchestrator.set_pre_decision_snapshot(
+                s.path.clone(),
+                &s.symbol,
+                &s.timeframe,
+                s.last_bar_ms,
+            ),
+            None => self.orchestrator.set_latest_snapshot_path(None),
+        }
+        snap
+    }
+
+    fn attach_pre_decision_snapshot_to_prompt(&mut self, job: &mut BgPromptJob) {
+        if let Some(snap) = self.refresh_pre_decision_snapshot_on_orchestrator() {
+            let _ = job.set_pre_decision_snapshot(
+                snap.path,
+                &snap.symbol,
+                &snap.timeframe,
+                snap.last_bar_ms,
+            );
+        }
+    }
+
+    fn attach_pre_decision_snapshot_to_swarm(&mut self, job: &mut AsyncSwarmJob) {
+        if let Some(snap) = self.refresh_pre_decision_snapshot_on_orchestrator() {
+            let _ = job.set_pre_decision_snapshot(
+                snap.path,
+                &snap.symbol,
+                &snap.timeframe,
+                snap.last_bar_ms,
+            );
+        }
+    }
+
     pub(crate) fn export_snapshot_png(&mut self, cx: &mut Context<Self>) {
         self.dispatch_command("chart:snapshot", json!({}), cx);
         let Ok(series) = self.engine.active_series() else {
@@ -4546,6 +4945,7 @@ impl GalerWorkstationView {
             .active_cell()
             .map(|c| c.timeframe.seconds);
 
+        let _ = self.refresh_pre_decision_snapshot_on_orchestrator();
         let prep = self.orchestrator.begin_async_prompt(
             &mut self.acp,
             &mut self.engine,
@@ -4678,10 +5078,11 @@ impl GalerWorkstationView {
 
     fn spawn_bg_prompt_job(
         &mut self,
-        job: BgPromptJob,
+        mut job: BgPromptJob,
         ui_turn_id: u64,
         cx: &mut Context<Self>,
     ) {
+        self.attach_pre_decision_snapshot_to_prompt(&mut job);
         let turn_thread_id = job.thread_id.clone();
         let orch_turn_id = job.turn_id;
         let cancel_handle = job.cancel_handle.clone();
@@ -4778,6 +5179,7 @@ impl GalerWorkstationView {
     /// thread with immediate working shimmer, live streamed specialist progress, and working Stop
     /// (`■`) cancellation. Used by `+ Swarm`, `InputTarget::SwarmGoal`, and Workflows `Run swarm`.
     pub(crate) fn launch_async_swarm(&mut self, goal: &str, cx: &mut Context<Self>) {
+        let _ = self.refresh_pre_decision_snapshot_on_orchestrator();
         let job = self.orchestrator.begin_async_swarm(
             &mut self.acp,
             &mut self.engine,
@@ -4795,10 +5197,11 @@ impl GalerWorkstationView {
 
     fn spawn_bg_swarm_job(
         &mut self,
-        job: AsyncSwarmJob,
+        mut job: AsyncSwarmJob,
         preallocated_turn: Option<(String, u64)>,
         cx: &mut Context<Self>,
     ) {
+        self.attach_pre_decision_snapshot_to_swarm(&mut job);
         let turn_thread_id = job.thread_id.clone();
         let orch_turn_id = job.turn_id;
         let cancel_handle = job.cancel_handle.clone();
@@ -9658,5 +10061,236 @@ mod tests {
             store.get(crate::state::InputTarget::QuantPrompt),
             "hello macos"
         );
+    }
+
+    #[test]
+    fn pre_decision_snapshot_path_and_render_tag_symbol_timeframe_and_bar_ms() {
+        let p = super::pre_decision_snapshot_path("BINANCE:BTCUSDT", "15m", 1_734_567_890_000);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        assert_eq!(name, "snap-BINANCE_BTCUSDT-15m-1734567890000.png");
+
+        let engine = galer_engine::GalerEngine::new_seeded().unwrap();
+        let mut view = super::GalerWorkstationView::new(engine);
+        let snap = view
+            .render_pre_decision_snapshot()
+            .expect("pre-decision CPU snapshot must render cleanly");
+        assert!(snap.last_bar_ms > 0);
+        assert!(snap.path.contains(&snap.last_bar_ms.to_string()));
+        assert!(std::path::Path::new(&snap.path).is_file());
+        let _ = std::fs::remove_file(&snap.path);
+    }
+
+    #[test]
+    fn deep_history_prewarm_gate_respects_offline_live_bar_count_and_limits() {
+        assert!(super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            true,
+            false,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            true,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            false,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            750,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            false
+        ));
+        assert!(super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            750,
+            super::DEEP_HISTORY_PREWARM_TARGET_BARS,
+            1,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            1_000,
+            super::DEEP_HISTORY_PREWARM_TARGET_BARS,
+            1,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            0,
+            false,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            true,
+            false
+        ));
+        assert!(!super::should_prewarm_deep_history(
+            false,
+            false,
+            true,
+            240,
+            super::DEEP_HISTORY_PREWARM_MIN_BARS,
+            2,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn dedicated_redb_persistence_hydrates_decision_ledger_calibration_and_shadow_ledger() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "galer-ui-edge-persist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_path = tmp_dir.join("galer.redb");
+
+        let storage = galer_storage::GalerStorage::open(&db_path).expect("open redb");
+        let ledger_json = serde_json::json!({
+            "decisions": [{
+                "id": "dec-1",
+                "symbol": "BINANCE:BTCUSDT",
+                "timeframe": "15m",
+                "rating": "BUY",
+                "horizon": "15m · 12 bars",
+                "entry_price": 95_000.0,
+                "stop_price": 94_000.0,
+                "target_price": 97_000.0,
+                "confidence_score": 64.0,
+                "thesis_summary": "Pullback limit test",
+                "evidence_ids": ["e8"],
+                "recorded_at_ms": 1_700_000_000_000_i64,
+                "settled_return_pct": null,
+                "lesson": null,
+                "asset_class": "Crypto",
+                "regime": "TREND_UP",
+                "setup_family": "pullback",
+                "predicted_p_tp": 0.48,
+                "expected_r": 0.25,
+                "horizon_bars": 12,
+                "cost_bps": 6.0,
+                "is_synthetic": false
+            }],
+            "next_id": 2
+        });
+        storage
+            .save_decision_ledger_json(&ledger_json)
+            .expect("save decision_ledger:v2");
+
+        let cal_json = serde_json::json!({
+            "settled_count": 32,
+            "brier_score": 0.21,
+            "baseline_brier": 0.25,
+            "brier_skill_score": 0.16,
+            "ece": 0.04,
+            "reliability_bins": [
+                { "bin_center": 0.5, "predicted_mean": 0.49, "observed_rate": 0.51, "count": 16 }
+            ],
+            "platt_a": 1.05,
+            "platt_b": -0.02,
+            "platt_active": true
+        });
+        storage
+            .save_calibration_model_json(&cal_json)
+            .expect("save calibration_model:v1");
+
+        let mut shadow = galer_router::shadow::ShadowLedger::new();
+        let _ = shadow.record_signal(
+            galer_router::shadow::ShadowSignalInput {
+                symbol: "BINANCE:BTCUSDT".to_owned(),
+                asset_class: "Crypto".to_owned(),
+                timeframe: "15m".to_owned(),
+                source: "swarm".to_owned(),
+                regime: "TREND_UP".to_owned(),
+                setup_family: "pullback".to_owned(),
+                direction: 1,
+                entry_limit_px: 95_000.0,
+                entry_market_px: 95_200.0,
+                sl_px: 94_000.0,
+                tp1_px: 96_200.0,
+                tp2_px: 97_400.0,
+                trail_atr: 350.0,
+                horizon_ms: 10_800_000,
+                ttl_ms: 3_600_000,
+                predicted_p_tp: 0.48,
+                maker_fee_bps: 2.0,
+                taker_fee_bps: 10.0,
+                funding_bps_per_8h: 1.0,
+                is_synthetic: false,
+            },
+            1_700_000_000_000,
+        );
+        let shadow_val = serde_json::to_value(&shadow).expect("serialize shadow");
+        storage
+            .save_shadow_ledger_json(&shadow_val)
+            .expect("save shadow_ledger:v1");
+        drop(storage);
+
+        let engine = galer_engine::GalerEngine::new_seeded().expect("seeded engine");
+        let view = super::GalerWorkstationView::with_storage_path(engine, Some(db_path.clone()));
+        assert_eq!(view.engine.shadow_ledger.records.len(), 2);
+        let cal = view.orchestrator.calibration_summary();
+        assert_eq!(cal.settled_count, 32);
+        assert!(cal.platt_active);
+        let exported_ledger = view
+            .orchestrator
+            .export_decision_memory_json()
+            .expect("export ledger");
+        assert!(exported_ledger.contains("dec-1"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
