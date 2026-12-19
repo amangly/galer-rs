@@ -741,6 +741,38 @@ pub const ALL_COMMANDS: &[CommandSpec] = &[
         undoable: false,
         description: "Save edited Pine Script source in workspace.pine_script_source.",
     },
+    CommandSpec {
+        id: "markets:refreshQuotes",
+        category: "market",
+        label: "Refresh live multi-market quotes across watchlist and screener",
+        shortcut: None,
+        undoable: false,
+        description: "Return cached or freshly fetched real-time multi-market quotes across all 6 asset classes.",
+    },
+    CommandSpec {
+        id: "markets:news",
+        category: "market",
+        label: "Fetch or inspect live breaking multi-market news headlines",
+        shortcut: None,
+        undoable: false,
+        description: "Return cached or freshly fetched live breaking market headlines across Crypto and TradFi.",
+    },
+    CommandSpec {
+        id: "markets:calendar",
+        category: "market",
+        label: "Fetch or inspect live macroeconomic calendar events",
+        shortcut: None,
+        undoable: false,
+        description: "Return cached or freshly fetched current-week macroeconomic calendar events (FOMC, CPI, NFP).",
+    },
+    CommandSpec {
+        id: "markets:fundamentals",
+        category: "market",
+        label: "Fetch or inspect live instrument fundamentals and macro snapshot",
+        shortcut: None,
+        undoable: false,
+        description: "Return cached or freshly fetched live fundamentals, macro regime, and crypto derivatives telemetry.",
+    },
 ];
 
 pub fn all_commands() -> &'static [CommandSpec] {

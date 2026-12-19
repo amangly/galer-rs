@@ -37,6 +37,7 @@ struct DirectoryRow {
     class_label: &'static str,
     venue: String,
     base_price: f64,
+    is_live_match: bool,
 }
 
 fn extended_symbol_entries() -> Vec<DirectoryRow> {
@@ -59,22 +60,37 @@ fn extended_symbol_entries() -> Vec<DirectoryRow> {
                 class_label: s.asset_class.label(),
                 venue: s.venue.as_str().to_uppercase(),
                 base_price: s.base_price,
+                is_live_match: false,
             }
         })
         .collect();
 
     let extras = [
-        ("BINANCE:DOGEUSDT", "DOGEUSDT", "Dogecoin / Tether", SymbolClassTab::Memecoins, "Memecoins", "BINANCE", 0.342),
-        ("BINANCE:PEPEUSDT", "PEPEUSDT", "Pepe / Tether", SymbolClassTab::Memecoins, "Memecoins", "BINANCE", 0.000019),
+        ("BINANCE:BNBUSDT", "BNBUSDT", "BNB / Tether", SymbolClassTab::Crypto, "Crypto", "BINANCE", 620.0),
+        ("BYBIT:BTCUSDT", "BTCUSDT", "Bitcoin / Tether (Bybit)", SymbolClassTab::Crypto, "Crypto", "BYBIT", 94_858.0),
         ("COINBASE:BTCUSDT", "BTCUSDT", "Bitcoin / Tether (Coinbase)", SymbolClassTab::Crypto, "Crypto", "COINBASE", 94_858.0),
         ("OKX:ETHUSDT", "ETHUSDT", "Ethereum / Tether (OKX)", SymbolClassTab::Crypto, "Crypto", "OKX", 3_421.5),
         ("KRAKEN:SOLUSDT", "SOLUSDT", "Solana / Tether (Kraken)", SymbolClassTab::Crypto, "Crypto", "KRAKEN", 218.7),
-        ("INDEX:SPX", "SPX", "S&P 500 Composite Index", SymbolClassTab::Indices, "Indices", "NYSE", 6_048.0),
-        ("INDEX:NDX", "NDX", "Nasdaq 100 Index", SymbolClassTab::Indices, "Indices", "NASDAQ", 21_480.0),
+        ("BINANCE:DOGEUSDT", "DOGEUSDT", "Dogecoin / Tether", SymbolClassTab::Memecoins, "Memecoins", "BINANCE", 0.342),
+        ("BINANCE:PEPEUSDT", "PEPEUSDT", "Pepe / Tether", SymbolClassTab::Memecoins, "Memecoins", "BINANCE", 0.000019),
+        ("NASDAQ:AMD", "AMD", "Advanced Micro Devices", SymbolClassTab::Stocks, "Stocks", "NASDAQ", 135.0),
+        ("NASDAQ:PLTR", "PLTR", "Palantir Technologies", SymbolClassTab::Stocks, "Stocks", "NASDAQ", 75.0),
+        ("NASDAQ:QQQ", "QQQ", "Invesco QQQ Trust ETF", SymbolClassTab::Etfs, "ETFs", "NASDAQ", 518.0),
+        ("INDEX:SPX", "SPX", "S&P 500 Composite Index", SymbolClassTab::Indices, "Indices", "INDEX", 6_048.0),
+        ("INDEX:NDX", "NDX", "Nasdaq 100 Index", SymbolClassTab::Indices, "Indices", "INDEX", 21_480.0),
+        ("INDEX:DJI", "DJI", "Dow Jones Industrial Average", SymbolClassTab::Indices, "Indices", "INDEX", 43_800.0),
+        ("INDEX:VIX", "VIX", "CBOE Volatility Index", SymbolClassTab::Indices, "Indices", "INDEX", 15.8),
+        ("INDEX:DXY", "DXY", "US Dollar Currency Index", SymbolClassTab::Indices, "Indices", "INDEX", 106.85),
+        ("FX:GBPUSD", "GBPUSD", "British Pound / US Dollar", SymbolClassTab::Forex, "Forex", "FX", 1.268),
+        ("FX:USDJPY", "USDJPY", "US Dollar / Japanese Yen", SymbolClassTab::Forex, "Forex", "FX", 153.5),
+        ("FX:EURJPY", "EURJPY", "Euro / Japanese Yen", SymbolClassTab::Forex, "Forex", "FX", 162.4),
+        ("COMMODITY:XAGUSD", "XAGUSD", "Silver Spot / US Dollar", SymbolClassTab::Commodities, "Commodities", "COMMODITY", 31.2),
+        ("COMMODITY:WTI", "WTI", "WTI Crude Oil Futures", SymbolClassTab::Commodities, "Commodities", "COMMODITY", 69.5),
+        ("BOND:US10Y", "US10Y", "US 10-Year Treasury Yield", SymbolClassTab::Bonds, "Bonds", "BOND", 4.38),
+        ("BOND:US30Y", "US30Y", "US 30-Year Treasury Yield", SymbolClassTab::Bonds, "Bonds", "BOND", 4.58),
+        ("BOND:US02Y", "US02Y", "US 2-Year Treasury Yield", SymbolClassTab::Bonds, "Bonds", "BOND", 4.21),
         ("CME:ES1", "ES1!", "E-Mini S&P 500 Futures", SymbolClassTab::Futures, "Futures", "CME", 6_062.5),
         ("CME:NQ1", "NQ1!", "E-Mini Nasdaq-100 Futures", SymbolClassTab::Futures, "Futures", "CME", 21_540.0),
-        ("ECONOMY:US10Y", "US10Y", "US 10-Year Treasury Yield", SymbolClassTab::Economy, "Economy", "LMAX", 4.38),
-        ("ECONOMY:DXY", "DXY", "US Dollar Currency Index", SymbolClassTab::Economy, "Economy", "LMAX", 106.85),
     ];
 
     for (id, ticker, name, tab, cls, venue, px_val) in extras {
@@ -87,9 +103,45 @@ fn extended_symbol_entries() -> Vec<DirectoryRow> {
                 class_label: cls,
                 venue: venue.to_owned(),
                 base_price: px_val,
+                is_live_match: false,
             });
         }
     }
+    rows
+}
+
+fn merged_symbol_directory_rows(view: &GalerWorkstationView) -> Vec<DirectoryRow> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    for live_sym in &view.live_search_results {
+        let sid = live_sym.instrument.as_str().to_owned();
+        if seen.insert(sid.clone()) {
+            let class_tab = SymbolClassTab::from_asset_class_str(&live_sym.asset_class);
+            let venue = if live_sym.venue.is_empty() {
+                live_sym.exchange.to_uppercase()
+            } else {
+                live_sym.venue.to_uppercase()
+            };
+            rows.push(DirectoryRow {
+                id: sid,
+                ticker: live_sym.ticker.clone(),
+                name: live_sym.name.clone(),
+                class_tab,
+                class_label: class_tab.label(),
+                venue,
+                base_price: live_sym.price.unwrap_or(0.0),
+                is_live_match: true,
+            });
+        }
+    }
+
+    for entry in extended_symbol_entries() {
+        if seen.insert(entry.id.clone()) {
+            rows.push(entry);
+        }
+    }
+
     rows
 }
 
@@ -100,15 +152,18 @@ fn alt_venues_for(symbol_id: &str) -> Vec<(&'static str, String)> {
     if ticker.ends_with("USDT") || ticker.ends_with("USDC") {
         vec![
             ("Binance · Spot", format!("BINANCE:{ticker}")),
-            ("Coinbase · Spot", format!("COINBASE:{ticker}")),
+            ("Bybit · Spot", format!("BYBIT:{ticker}")),
             ("OKX · Spot", format!("OKX:{ticker}")),
             ("Kraken · Spot", format!("KRAKEN:{ticker}")),
+            ("Coinbase · Spot", format!("COINBASE:{ticker}")),
         ]
-    } else if symbol_id.starts_with("FX:") || ticker.len() == 6 {
+    } else if symbol_id.starts_with("FX:") || (ticker.len() == 6 && ticker.bytes().all(|b| b.is_ascii_alphabetic())) {
         vec![
-            ("LMAX Global", format!("FX:{ticker}")),
+            ("FX Global Spot", format!("FX:{ticker}")),
             ("CME FX Spot+", format!("CME:{ticker}")),
         ]
+    } else if symbol_id.starts_with("INDEX:") || symbol_id.starts_with("BOND:") || symbol_id.starts_with("COMMODITY:") {
+        vec![("Global Live Feed", symbol_id.to_owned())]
     } else {
         vec![
             ("NASDAQ Primary", format!("NASDAQ:{ticker}")),
@@ -189,37 +244,13 @@ pub(crate) fn filtered_symbol_search_ids(view: &GalerWorkstationView) -> Vec<Str
     let query = view.inputs.get(InputTarget::SymbolSearch).trim().to_lowercase();
     let active_tab = view.symbol_tab;
     let venue_filter = view.symbol_venue_filter.as_str();
-    let mut all_rows = extended_symbol_entries();
-    for live_sym in &view.live_search_results {
-        let sid = live_sym.id.as_str().to_owned();
-        if !all_rows.iter().any(|r| r.id == sid) {
-            let class_tab = match live_sym.asset_class {
-                AssetClass::Crypto => SymbolClassTab::Crypto,
-                AssetClass::Stocks => SymbolClassTab::Stocks,
-                AssetClass::Etfs => SymbolClassTab::Etfs,
-                AssetClass::Forex => SymbolClassTab::Forex,
-                AssetClass::Commodities => SymbolClassTab::Commodities,
-            };
-            all_rows.insert(
-                0,
-                DirectoryRow {
-                    id: sid,
-                    ticker: live_sym.ticker.clone(),
-                    name: live_sym.name.clone(),
-                    class_tab,
-                    class_label: live_sym.asset_class.label(),
-                    venue: live_sym.venue.as_str().to_uppercase(),
-                    base_price: live_sym.base_price,
-                },
-            );
-        }
-    }
-    all_rows
+    merged_symbol_directory_rows(view)
         .into_iter()
         .filter(|r| active_tab == SymbolClassTab::All || r.class_tab == active_tab)
         .filter(|r| venue_filter == "All venues" || r.venue.eq_ignore_ascii_case(venue_filter))
         .filter(|r| {
             query.is_empty()
+                || r.is_live_match
                 || r.id.to_lowercase().contains(&query)
                 || r.ticker.to_lowercase().contains(&query)
                 || r.name.to_lowercase().contains(&query)
@@ -1147,31 +1178,7 @@ impl GalerWorkstationView {
             .map(|w| w.symbols.iter().map(|s| s.as_str().to_owned()).collect())
             .unwrap_or_default();
 
-        let mut all_rows = extended_symbol_entries();
-        for live_sym in &self.live_search_results {
-            let sid = live_sym.id.as_str().to_owned();
-            if !all_rows.iter().any(|r| r.id == sid) {
-                let class_tab = match live_sym.asset_class {
-                    AssetClass::Crypto => SymbolClassTab::Crypto,
-                    AssetClass::Stocks => SymbolClassTab::Stocks,
-                    AssetClass::Etfs => SymbolClassTab::Etfs,
-                    AssetClass::Forex => SymbolClassTab::Forex,
-                    AssetClass::Commodities => SymbolClassTab::Commodities,
-                };
-                all_rows.insert(
-                    0,
-                    DirectoryRow {
-                        id: sid,
-                        ticker: live_sym.ticker.clone(),
-                        name: live_sym.name.clone(),
-                        class_tab,
-                        class_label: live_sym.asset_class.label(),
-                        venue: live_sym.venue.as_str().to_uppercase(),
-                        base_price: live_sym.base_price,
-                    },
-                );
-            }
-        }
+        let all_rows = merged_symbol_directory_rows(self);
         let filtered: Vec<DirectoryRow> = all_rows
             .iter()
             .filter(|r| active_tab == SymbolClassTab::All || r.class_tab == active_tab)
@@ -1180,6 +1187,7 @@ impl GalerWorkstationView {
             })
             .filter(|r| {
                 query.is_empty()
+                    || r.is_live_match
                     || r.id.to_lowercase().contains(&query)
                     || r.ticker.to_lowercase().contains(&query)
                     || r.name.to_lowercase().contains(&query)
@@ -1187,15 +1195,24 @@ impl GalerWorkstationView {
             .cloned()
             .collect();
 
-        let preview_id = if all_rows.iter().any(|r| r.id == self.selected_symbol_preview) {
+        let cursor_idx = if filtered.is_empty() {
+            0
+        } else {
+            self.symbol_search_cursor.min(filtered.len().saturating_sub(1))
+        };
+        let preview_id = if filtered.iter().any(|r| r.id == self.selected_symbol_preview) {
             self.selected_symbol_preview.clone()
         } else {
             filtered
-                .first()
+                .get(cursor_idx)
+                .or_else(|| filtered.first())
                 .map(|r| r.id.clone())
                 .unwrap_or_else(|| "BINANCE:BTCUSDT".to_owned())
         };
-        let preview_row = all_rows.iter().find(|r| r.id == preview_id);
+        let preview_row = filtered
+            .iter()
+            .find(|r| r.id == preview_id)
+            .or_else(|| all_rows.iter().find(|r| r.id == preview_id));
 
         // Class filter pills
         let mut tab_strip = div().flex().flex_wrap().gap(px(4.0));
@@ -1231,16 +1248,18 @@ impl GalerWorkstationView {
             );
         }
 
-        // Venue filter chips
+        // Venue filter chips (includes all 5 live crypto venues + global TradFi exchanges)
         let venues = [
             "All venues",
             "BINANCE",
-            "COINBASE",
+            "BYBIT",
             "OKX",
             "KRAKEN",
+            "COINBASE",
             "NASDAQ",
             "NYSE",
-            "LMAX",
+            "FX",
+            "INDEX",
             "CME",
         ];
         let mut venue_strip = div().flex().flex_wrap().gap(px(4.0));
@@ -1274,11 +1293,6 @@ impl GalerWorkstationView {
         }
 
         // Left symbol list — full scrollable GPUI container (no artificial 11-row truncation!)
-        let cursor_idx = if filtered.is_empty() {
-            0
-        } else {
-            self.symbol_search_cursor.min(filtered.len().saturating_sub(1))
-        };
         let mut list = div()
             .id("sym-search-list")
             .flex()
@@ -1296,9 +1310,21 @@ impl GalerWorkstationView {
             let sid_prev = row.id.clone();
             let in_wl = watchlist_syms.iter().any(|s| s == &row.id);
             let is_prev = idx == cursor_idx || row.id == preview_id;
+            let live_q = self.engine.live_quote(&row.id);
             let quote = self.engine.quotes.get(&row.id);
-            let last_px = quote.map_or(row.base_price, |q| q.last);
-            let pct = quote.map_or(0.0, |q| q.change_pct);
+            let last_px = live_q
+                .map(|q| q.price)
+                .or_else(|| quote.map(|q| q.last))
+                .unwrap_or(row.base_price);
+            let pct = live_q
+                .map(|q| q.change_pct)
+                .or_else(|| quote.map(|q| q.change_pct))
+                .unwrap_or(0.0);
+            let px_text = if last_px > 0.0 && last_px.is_finite() {
+                format_price(last_px)
+            } else {
+                "—".to_owned()
+            };
 
             let row_bg = if is_prev { pal.selected_bg } else { pal.bg };
             let row_border = if is_prev {
@@ -1405,7 +1431,7 @@ impl GalerWorkstationView {
                                     .font_family(crate::MONO_FONT)
                                     .text_size(px(11.0))
                                     .text_color(to_gpui_rgba(pal.fg_soft))
-                                    .child(format_price(last_px)),
+                                    .child(px_text),
                             )
                             .child(
                                 div()
@@ -1563,6 +1589,36 @@ impl GalerWorkstationView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_gpui_rgba(pal.fg_bright))
                                     .child("Symbol Search"),
+                            )
+                            .when(self.live_search_loading, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(99.0))
+                                        .bg(to_gpui_rgba(pal.selected_bg))
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.accent_bright))
+                                        .child("Searching global markets…"),
+                                )
+                            })
+                            .when(
+                                !self.live_search_loading && !self.live_search_results.is_empty(),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(99.0))
+                                            .bg(to_gpui_rgba(pal.selected_bg))
+                                            .text_size(px(9.5))
+                                            .text_color(to_gpui_rgba(pal.up_text))
+                                            .child(format!(
+                                                "LIVE · {} matches",
+                                                self.live_search_results.len()
+                                            )),
+                                    )
+                                },
                             ),
                     )
                     .child(
@@ -1590,7 +1646,7 @@ impl GalerWorkstationView {
                 self,
                 "in-symbol-search",
                 InputTarget::SymbolSearch,
-                "Search symbol, exchange, or description (e.g. BTCUSDT, NVDA, EURUSD)...",
+                "Search ANY global ticker (e.g. AMD, PLTR, SOLUSDT, XAUUSD, EURJPY, BBRI.JK)...",
                 pal,
                 false,
                 cx,
@@ -1698,35 +1754,57 @@ impl GalerWorkstationView {
             }
         }
 
-        let mut cmp_pool = extended_symbol_entries();
-        for live_sym in &self.live_search_results {
-            let sid = live_sym.id.as_str().to_owned();
-            if !cmp_pool.iter().any(|r| r.id == sid) {
-                let class_tab = match live_sym.asset_class {
-                    AssetClass::Crypto => SymbolClassTab::Crypto,
-                    AssetClass::Stocks => SymbolClassTab::Stocks,
-                    AssetClass::Etfs => SymbolClassTab::Etfs,
-                    AssetClass::Forex => SymbolClassTab::Forex,
-                    AssetClass::Commodities => SymbolClassTab::Commodities,
-                };
-                cmp_pool.insert(
-                    0,
-                    DirectoryRow {
-                        id: sid,
-                        ticker: live_sym.ticker.clone(),
-                        name: live_sym.name.clone(),
-                        class_tab,
-                        class_label: live_sym.asset_class.label(),
-                        venue: live_sym.venue.as_str().to_uppercase(),
-                        base_price: live_sym.base_price,
-                    },
-                );
-            }
+        let cmp_pool = merged_symbol_directory_rows(self);
+        let cmp_tab = self.symbol_tab;
+        let mut cmp_tab_strip = div().flex().flex_wrap().gap(px(4.0));
+        for (idx, tab) in [
+            SymbolClassTab::All,
+            SymbolClassTab::Crypto,
+            SymbolClassTab::Stocks,
+            SymbolClassTab::Forex,
+            SymbolClassTab::Indices,
+            SymbolClassTab::Commodities,
+            SymbolClassTab::Bonds,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sel = tab == cmp_tab;
+            let pill_base = div()
+                .id(SharedString::from(format!("cmp-tab-{idx}")))
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded(px(99.0))
+                .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.bg }))
+                .border_1()
+                .border_color(to_gpui_rgba(if sel { pal.fg_bright } else { pal.border }))
+                .text_size(px(10.0))
+                .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_soft }))
+                .cursor_pointer();
+            let pill = if sel {
+                motion::interactive_primary_btn(pill_base, pal.fg_bright)
+            } else {
+                motion::interactive_outlined(pill_base, pal.bg, pal.border, pal)
+            };
+            cmp_tab_strip = cmp_tab_strip.child(
+                pill.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.symbol_tab = tab;
+                        cx.notify();
+                    }),
+                )
+                .child(tab.label()),
+            );
         }
         let rows: Vec<DirectoryRow> = cmp_pool
             .into_iter()
+            .filter(|r| cmp_tab == SymbolClassTab::All || r.class_tab == cmp_tab)
             .filter(|r| {
                 query.is_empty()
+                    || r.is_live_match
                     || r.id.to_lowercase().contains(&query)
                     || r.ticker.to_lowercase().contains(&query)
                     || r.name.to_lowercase().contains(&query)
@@ -1896,10 +1974,28 @@ impl GalerWorkstationView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_gpui_rgba(pal.fg_bright))
-                            .child("Compare or Add Symbol"),
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui_rgba(pal.fg_bright))
+                                    .child("Compare or Add Symbol"),
+                            )
+                            .when(self.live_search_loading, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(99.0))
+                                        .bg(to_gpui_rgba(pal.selected_bg))
+                                        .text_size(px(9.5))
+                                        .text_color(to_gpui_rgba(pal.accent_bright))
+                                        .child("Searching…"),
+                                )
+                            }),
                     )
                     .child(
                         motion::interactive_pill(
@@ -1926,11 +2022,12 @@ impl GalerWorkstationView {
                 self,
                 "in-compare-search",
                 InputTarget::CompareSearch,
-                "Search symbol to overlay...",
+                "Search ANY global ticker to overlay (AMD, PLTR, SOLUSDT, XAUUSD, EURJPY)...",
                 pal,
                 false,
                 cx,
             ))
+            .child(cmp_tab_strip)
             .child(active_strip)
             .child(list)
     }
@@ -3509,11 +3606,12 @@ impl GalerWorkstationView {
             .unwrap_or("combined");
 
         let venues = [
-            ("combined", "Combined (Global NBBO)"),
-            ("binance", "Binance · Spot"),
-            ("coinbase", "Coinbase"),
-            ("okx", "OKX · Spot"),
-            ("kraken", "Kraken · Spot"),
+            ("combined", "Combined (Global NBBO · 5 Venues)"),
+            ("binance", "Binance · Live WS"),
+            ("bybit", "Bybit · Live WS"),
+            ("okx", "OKX · Live WS"),
+            ("kraken", "Kraken · Live WS"),
+            ("coinbase", "Coinbase · Live WS"),
         ];
 
         let mut panel = isolate_overlay_surface(

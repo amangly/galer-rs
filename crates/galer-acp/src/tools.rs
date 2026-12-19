@@ -173,8 +173,9 @@ pub struct MarketStructureSnapshot {
     pub bear_ob: Option<(usize, f64, f64)>,
 }
 
-/// Complete JSON schema catalog of all 32 GALER institutional market analysis, quantitative
-/// compute, charting, indicator, Pine v6, alert, snapshot, control & execution tools.
+/// Complete JSON schema catalog of all 38 GALER institutional market analysis, live news/calendar/
+/// fundamentals/derivatives, safe WebFetch/WebSearch, quantitative compute, charting, indicator,
+/// Pine v6, alert, snapshot, control & execution tools.
 pub fn tool_definitions_json() -> Value {
     let mut tools = match core_tool_definitions_json() {
         Value::Array(items) => items,
@@ -183,7 +184,85 @@ pub fn tool_definitions_json() -> Value {
     if let Value::Array(compute_tools) = compute_tool_definitions_json() {
         tools.extend(compute_tools);
     }
+    if let Value::Array(research_tools) = research_tool_definitions_json() {
+        tools.extend(research_tools);
+    }
     Value::Array(tools)
+}
+
+fn research_tool_definitions_json() -> Value {
+    json!([
+        {
+            "name": "get_news",
+            "description": "Retrieve real live breaking market news headlines cached on GALER (or fetch live across Crypto & TradFi sources when fetch=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Optional instrument ID or ticker filter (e.g. BINANCE:BTCUSDT, NASDAQ:NVDA)" },
+                    "limit": { "type": "integer", "description": "Maximum headlines to return (1..=50, default 10)" },
+                    "fetch": { "type": "boolean", "description": "When true, fetches fresh live headlines off-cache unless offline mode is active" }
+                }
+            }
+        },
+        {
+            "name": "get_fundamentals",
+            "description": "Retrieve live instrument fundamentals (Market Cap, P/E, Forward P/E, EPS, Beta, Dividend Yield, 52W High/Low, Sector, or Crypto 24h Vol/Funding/OI/BTC.D/Fear&Greed) plus cross-asset macro snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Optional instrument ID or ticker (defaults to active chart symbol)" },
+                    "fetch": { "type": "boolean", "description": "When true, fetches fresh live fundamentals & macro snapshot unless offline mode is active" }
+                }
+            }
+        },
+        {
+            "name": "get_economic_calendar",
+            "description": "Retrieve current-week global macroeconomic calendar events (FOMC, CPI, NFP, PPI, GDP, ECB) with High/Medium/Low impact, forecast, previous, and actual prints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "impact": { "type": "string", "enum": ["all", "high", "medium", "low"], "description": "Filter by event impact tier" },
+                    "country": { "type": "string", "description": "Optional currency/country filter e.g. USD, EUR, GBP, JPY" },
+                    "fetch": { "type": "boolean", "description": "When true, fetches fresh live calendar events unless offline mode is active" }
+                }
+            }
+        },
+        {
+            "name": "get_crypto_derivatives",
+            "description": "Retrieve live crypto perpetual futures telemetry (Funding Rate, Annualized Funding %, Open Interest USD, Long/Short Account Ratio, Mark/Index price) and Fear & Greed backdrop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "Crypto instrument ID or ticker (defaults to active chart symbol)" },
+                    "fetch": { "type": "boolean", "description": "When true, fetches fresh live derivatives telemetry unless offline mode is active" }
+                }
+            }
+        },
+        {
+            "name": "web_fetch",
+            "description": "Safely fetch and extract clean readable text (title + excerpt) from any public HTTP/HTTPS webpage, filing, earnings release, or news article. Enforces strict SSRF protection, 10s timeout, and 512 KiB limit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// URL to fetch" },
+                    "max_chars": { "type": "integer", "description": "Maximum readable characters to return (default 6000)" }
+                }
+            }
+        },
+        {
+            "name": "web_search",
+            "description": "Run a live keyless web & financial news search returning verified titles, URLs, snippets, and sources so research answers stay grounded in current real-world facts.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search query e.g. 'NVDA earnings guidance', 'FOMC rate decision', 'BTC ETF flows'" },
+                    "limit": { "type": "integer", "description": "Maximum results to return (1..=12, default 6)" }
+                }
+            }
+        }
+    ])
 }
 
 fn core_tool_definitions_json() -> Value {
@@ -948,6 +1027,55 @@ pub fn build_byos_tool_context_for_prompt(
         }
     }
 
+    // Live cached multi-market intelligence (Macro, Fundamentals, Derivatives, Economic Calendar, News)
+    if let Some(macro_snap) = engine.live_macro() {
+        out.push_str(&format!(
+            "Live Macro Regime: {}\n",
+            crate::trading_agents::format_live_macro_line(macro_snap)
+        ));
+    }
+    if let Some(fund) = engine.live_fundamentals_for(&tech.sym) {
+        out.push_str(&format!(
+            "Live Fundamentals ({}): {}\n",
+            tech.sym_short,
+            crate::trading_agents::format_live_fundamentals_line(fund)
+        ));
+    }
+    if let Some(deriv) = engine.live_derivatives_for(&tech.sym) {
+        out.push_str(&format!(
+            "Live Crypto Derivatives ({}): {}\n",
+            tech.sym_short,
+            crate::trading_agents::format_live_derivatives_line(deriv)
+        ));
+    }
+    let hi_cal: Vec<String> = engine
+        .live_calendar()
+        .iter()
+        .filter(|e| e.impact.eq_ignore_ascii_case("high"))
+        .take(4)
+        .map(|e| format!("[{}] {} ({} fcst={} prev={})", e.country, e.title, e.date_display, e.forecast, e.previous))
+        .collect();
+    if !hi_cal.is_empty() {
+        out.push_str(&format!("High-Impact Economic Calendar: {}\n", hi_cal.join(" | ")));
+    }
+    let ctx_news = {
+        let sym_matched = engine.live_news_for_symbol(&tech.sym);
+        if sym_matched.is_empty() {
+            engine.live_news().iter().take(3).collect::<Vec<_>>()
+        } else {
+            sym_matched.into_iter().take(3).collect::<Vec<_>>()
+        }
+    };
+    if !ctx_news.is_empty() {
+        out.push_str("Live Breaking News:\n");
+        for item in ctx_news {
+            out.push_str(&format!(
+                "  - [{}] {} ({}, {}) — {}\n",
+                item.sentiment, item.title, item.source, item.published_ago, item.url
+            ));
+        }
+    }
+
     // Active drawings on chart
     if let Some(sym) = engine.active_symbol() {
         let drws = engine.drawings.for_instrument(&sym);
@@ -994,13 +1122,15 @@ tagged `galer-tools` containing an array of tool calls:\n\
   {\"tool\": \"capture_chart_snapshot\", \"args\": {\"reason\": \"Visual verification\"}}\n\
 ]\n\
 ```\n\
-Available tools (32): analyze_market, draw_horizontal_line, draw_trendline, draw_fib_retracement, \
+Available tools (38): analyze_market, draw_horizontal_line, draw_trendline, draw_fib_retracement, \
 draw_zone, draw_position, draw_annotation, clear_drawings, list_drawings, set_chart, \
 add_indicator, remove_indicator, add_compare, run_pine_script, create_alert, plan_route, \
 place_order, close_position, capture_chart_snapshot, use_skill, update_plan, \
 compute_returns_risk, compute_beta_alpha, compute_correlation, compute_indicators_history, \
 compute_portfolio_risk, optimize_portfolio, compute_dcf_valuation, eval_calc, \
-compute_position_size, compute_regime_detection, compute_scenario_analysis.\n\
+compute_position_size, compute_regime_detection, compute_scenario_analysis, \
+get_news, get_fundamentals, get_economic_calendar, get_crypto_derivatives, web_fetch, web_search.\n\
+LIVE WEB & RESEARCH TOOLS: `web_fetch` and `web_search` (plus `get_news`, `get_fundamentals`, `get_economic_calendar`, `get_crypto_derivatives`) are available read-only in ALL permission modes via `galer-tools` AND MCP (`galer-cli mcp`). Use them to verify live filings, breaking news, macro events, or user-provided URLs and cite exact source URLs.\n\
 PLUG-AND-PLAY RULES:\n\
 1. On ANY trend, next-move, buy/sell, or chart analysis prompt: proactively emit `galer-tools` to mark Resistance/Sell, Support/Buy, Trendline, Order Block zone, a 2.5R directional `draw_position` setup matching YOUR AI decision, and `capture_chart_snapshot` (switch timeframe via `set_chart` if requested; clear clutter with `clear_drawings` if >= 6 existing drawings).\n\
 2. ALWAYS make ONE clear AI decision (`BUY`, `SELL`, or `WAIT`) — never punt the Buy vs Sell choice back to the user! Keep prose ULTRA-CONCISE (4–5 tight lines: AI Decision & Call with Entry/SL/TP/Size, Why, Key Levels, Liquidity). Never dump raw telemetry walls or file paths.\n\
@@ -1178,9 +1308,77 @@ pub fn is_chart_drawing_tool(tool_name: &str) -> bool {
     )
 }
 
-/// Strict allowlist of safe chart-analysis tools that a `/swarm` specialist LLM may emit inside
-/// a ```` ```galer-tools ```` block. Order-execution (`router:*`, `place_order`, `close_position`),
-/// destructive (`clear_drawings`), workspace (`set_chart`), and script tools are strictly rejected.
+/// Extracts up to 3 unique `http://` or `https://` URLs from a user prompt, trimming common
+/// trailing punctuation and enclosing brackets/quotes cleanly.
+pub fn extract_urls_from_prompt(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_tok in prompt.split_whitespace() {
+        let tok = raw_tok.trim_start_matches(|c: char| {
+            matches!(c, '(' | '[' | '{' | '<' | '"' | '\'')
+        });
+        let lower = tok.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        let cleaned = tok.trim_end_matches(|c: char| {
+            matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\'')
+        });
+        if cleaned.len() <= 10 {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == cleaned) {
+            out.push(cleaned.to_owned());
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when a user prompt explicitly asks for breaking news, catalysts, earnings,
+/// macroeconomic prints, filings, or live web research that benefits from off-thread `web_search_live`.
+pub fn prompt_needs_web_research(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let triggers = [
+        "news",
+        "headline",
+        "catalyst",
+        "earnings",
+        "fomc",
+        "cpi",
+        "nfp",
+        "payroll",
+        "fed ",
+        "powell",
+        "macro",
+        "inflation",
+        "sec ",
+        "10-k",
+        "10-q",
+        "filing",
+        "search the web",
+        "web search",
+        "websearch",
+        "webfetch",
+        "look up",
+        "latest on",
+        "why is ",
+        "why did ",
+        "what happened",
+        "fundamental",
+        "valuation",
+        "etf flow",
+        "funding rate",
+        "calendar",
+    ];
+    triggers.iter().any(|kw| lower.contains(kw))
+}
+
+/// Strict allowlist of safe chart-analysis & read-only research tools that a `/swarm` specialist
+/// LLM may emit inside a ```` ```galer-tools ```` block. Order-execution (`router:*`, `place_order`,
+/// `close_position`), destructive (`clear_drawings`), workspace (`set_chart`), and script tools are
+/// strictly rejected.
 pub fn is_safe_swarm_chart_tool(tool_name: &str) -> bool {
     matches!(
         tool_name.trim(),
@@ -1197,6 +1395,12 @@ pub fn is_safe_swarm_chart_tool(tool_name: &str) -> bool {
             | "draw_callout"
             | "draw_price_label"
             | "add_indicator"
+            | "web_fetch"
+            | "web_search"
+            | "get_news"
+            | "get_fundamentals"
+            | "get_economic_calendar"
+            | "get_crypto_derivatives"
     )
 }
 
@@ -1280,6 +1484,16 @@ pub fn sanitize_swarm_specialist_tool_call(call: &AgentToolCall) -> Option<Agent
             .map(normalize_indicator_slug)
             .filter(|s| !s.is_empty())?;
         args.insert("slug".to_owned(), json!(slug));
+    } else if matches!(
+        tool,
+        "web_fetch"
+            | "web_search"
+            | "get_news"
+            | "get_fundamentals"
+            | "get_economic_calendar"
+            | "get_crypto_derivatives"
+    ) {
+        // Read-only research tools pass through cleanly without chart-drawing label prefixes.
     } else {
         let raw_label = args
             .get("label")
@@ -2725,7 +2939,13 @@ fn resolve_bar_time_signed(
 
 fn category_for_tool(name: &str) -> ToolCategory {
     match name {
-        "analyze_market" => ToolCategory::MarketData,
+        "analyze_market"
+        | "get_news"
+        | "get_fundamentals"
+        | "get_economic_calendar"
+        | "get_crypto_derivatives"
+        | "web_fetch"
+        | "web_search" => ToolCategory::MarketData,
         "draw_horizontal_line"
         | "draw_trendline"
         | "draw_ray"
@@ -2781,6 +3001,15 @@ fn sanitize_snapshot_slug(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Alias for [`execute_tool_call`] for agent & MCP dispatch callers.
+pub fn execute_agent_tool_call(
+    engine: &mut GalerEngine,
+    call: &AgentToolCall,
+    perm: RuntimePermissionMode,
+) -> ToolExecResult {
+    execute_tool_call(engine, call, perm)
 }
 
 /// Executes a single structured [`AgentToolCall`] live against [`GalerEngine`], honoring
@@ -4492,12 +4721,18 @@ fn execute_tool_call_inner(
         "compute_position_size" => exec_compute_position_size(engine, args),
         "compute_regime_detection" => exec_compute_regime_detection(engine, args),
         "compute_scenario_analysis" => exec_compute_scenario_analysis(engine, args),
+        "get_news" => exec_get_news(engine, args),
+        "get_fundamentals" => exec_get_fundamentals(engine, args),
+        "get_economic_calendar" => exec_get_economic_calendar(engine, args),
+        "get_crypto_derivatives" => exec_get_crypto_derivatives(engine, args),
+        "web_fetch" => exec_web_fetch(args),
+        "web_search" => exec_web_search(args),
         other => {
             let mut tc = TurnToolCall::simple(
                 format!("Unknown Tool · {other}"),
                 format!("tool:{other}"),
                 "failed",
-                "Tool name not in GALER 32-tool registry",
+                "Tool name not in GALER 38-tool registry",
             );
             tc.error = Some(format!("Unknown tool `{other}`"));
             ToolExecResult {
@@ -6259,6 +6494,540 @@ fn exec_compute_scenario_analysis(engine: &mut GalerEngine, args: &Value) -> Too
     }
 }
 
+fn exec_get_news(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
+    let symbol = get_str_arg(args, &["symbol"]).map(str::to_owned);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 50) as usize;
+    let wants_fetch = args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+
+    if wants_fetch && !offline {
+        let fetched = galer_engine::fetch_live_market_news(symbol.as_deref(), limit);
+        if !fetched.is_empty() {
+            engine.set_live_news(fetched);
+        }
+    }
+
+    let items: Vec<galer_engine::LiveNewsItem> = match symbol.as_deref() {
+        Some(sym) => {
+            let matched = engine.live_news_for_symbol(sym);
+            if matched.is_empty() {
+                engine.live_news().iter().take(limit).cloned().collect()
+            } else {
+                matched.into_iter().take(limit).cloned().collect()
+            }
+        }
+        None => engine.live_news().iter().take(limit).cloned().collect(),
+    };
+
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .take(8)
+        .map(|n| {
+            vec![
+                n.published_ago.clone(),
+                n.source.clone(),
+                n.sentiment.clone(),
+                n.title.clone(),
+            ]
+        })
+        .collect();
+    let label = symbol.as_deref().unwrap_or("All Markets");
+    let mut tc = TurnToolCall::simple(
+        format!("Live News · {label}"),
+        "markets:news",
+        "completed",
+        format!("{} headline(s) for {label}", items.len()),
+    );
+    tc.evidence_id = Some("e4".to_owned());
+    tc.key_metrics = vec![
+        ToolMetricBadge::new("Headlines", format!("{}", items.len()), "accent"),
+        ToolMetricBadge::new("Scope", label.to_owned(), "neutral"),
+    ];
+    if !rows.is_empty() {
+        tc.preview = Some(ToolPreviewTable {
+            columns: vec![
+                "Age".to_owned(),
+                "Source".to_owned(),
+                "Tone".to_owned(),
+                "Headline".to_owned(),
+            ],
+            rows,
+            right_align_cols: Vec::new(),
+            more_rows: items.len().checked_sub(8).filter(|&m| m > 0),
+        });
+    }
+    tc.output_json = json!({
+        "symbol": symbol,
+        "count": items.len(),
+        "items": items,
+    });
+    let summary = if items.is_empty() {
+        format!("No cached live news headlines for {label} yet (call with fetch=true when online).")
+    } else {
+        let top: Vec<String> = items
+            .iter()
+            .take(3)
+            .map(|n| format!("'{}' ({}, {}) [{}]", n.title, n.source, n.published_ago, n.url))
+            .collect();
+        format!("{} live news headlines for {label}: {}", items.len(), top.join(" | "))
+    };
+    ToolExecResult {
+        tool_call: tc,
+        summary,
+        pending_approval: None,
+        symbol_changed: false,
+        drawings_mutated: false,
+    }
+}
+
+fn exec_get_fundamentals(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
+    let inst = match get_str_arg(args, &["symbol"]) {
+        Some(raw) => match resolve_instrument_id(engine, raw) {
+            Ok(id) => id,
+            Err(e) => return compute_failed_result("Get Fundamentals", "markets:fundamentals", e),
+        },
+        None => match engine.active_symbol() {
+            Some(s) => s,
+            None => match InstrumentId::new("BINANCE:BTCUSDT") {
+                Ok(s) => s,
+                Err(e) => {
+                    return compute_failed_result(
+                        "Get Fundamentals",
+                        "markets:fundamentals",
+                        e.to_string(),
+                    );
+                }
+            },
+        },
+    };
+    let wants_fetch = args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    if wants_fetch && !offline {
+        let fund = galer_engine::fetch_live_fundamentals(&inst);
+        engine.set_live_fundamentals(inst.as_str(), fund);
+        let mac = galer_engine::fetch_live_macro_snapshot();
+        engine.set_live_macro(mac);
+    }
+
+    let fund = engine.live_fundamentals_for(inst.as_str()).cloned();
+    let macro_snap = engine.live_macro().cloned();
+    let asset_class = galer_engine::classify_instrument_asset_class(&inst);
+
+    let mut rows = Vec::new();
+    let mut metrics = vec![ToolMetricBadge::new("Class", asset_class, "accent")];
+    if let Some(ref f) = fund {
+        if let Some(mc) = f.market_cap.filter(|v| *v > 0.0) {
+            let txt = format_compact_usd(mc);
+            metrics.push(ToolMetricBadge::new("MCap", txt.clone(), "neutral"));
+            rows.push(vec!["Market Cap".to_owned(), txt]);
+        }
+        if let Some(pe) = f.pe_ratio.filter(|v| *v > 0.0) {
+            let txt = format!("{pe:.2}");
+            metrics.push(ToolMetricBadge::new("P/E", txt.clone(), "neutral"));
+            rows.push(vec!["P/E (TTM)".to_owned(), txt]);
+        }
+        if let Some(eps) = f.eps_ttm {
+            rows.push(vec!["EPS (TTM)".to_owned(), format!("${eps:.2}")]);
+        }
+        if let (Some(lo), Some(hi)) = (f.low_52w, f.high_52w) {
+            rows.push(vec!["52W Range".to_owned(), format!("${lo:.2} – ${hi:.2}")]);
+        }
+        if let Some(fr) = f.funding_rate {
+            rows.push(vec!["Funding Rate".to_owned(), format!("{:+.4}%", fr * 100.0)]);
+        }
+        if let Some(oi) = f.open_interest_usd.filter(|v| *v > 0.0) {
+            rows.push(vec!["Open Interest".to_owned(), format_compact_usd(oi)]);
+        }
+        if let Some(dom) = f.btc_dominance_pct {
+            rows.push(vec!["BTC Dominance".to_owned(), format!("{dom:.2}%")]);
+        }
+        rows.push(vec![
+            "Source".to_owned(),
+            format!("{} ({})", f.source, if f.live { "live" } else { "cached" }),
+        ]);
+    }
+    if let Some(ref m) = macro_snap {
+        rows.push(vec![
+            "Macro Regime".to_owned(),
+            crate::trading_agents::format_live_macro_line(m),
+        ]);
+    }
+
+    let detail = fund
+        .as_ref()
+        .map(crate::trading_agents::format_live_fundamentals_line)
+        .unwrap_or_else(|| format!("Fundamentals pending sync for {}", inst.as_str()));
+    let mut tc = TurnToolCall::simple(
+        format!("Fundamentals · {}", inst.symbol_part()),
+        "markets:fundamentals",
+        "completed",
+        detail.clone(),
+    );
+    tc.evidence_id = Some("e4".to_owned());
+    tc.key_metrics = metrics;
+    if !rows.is_empty() {
+        tc.preview = Some(ToolPreviewTable {
+            columns: vec!["Metric".to_owned(), "Value".to_owned()],
+            rows,
+            right_align_cols: vec![1],
+            more_rows: None,
+        });
+    }
+    tc.output_json = json!({
+        "symbol": inst.as_str(),
+        "assetClass": asset_class,
+        "fundamentals": fund,
+        "macro": macro_snap,
+    });
+    ToolExecResult {
+        tool_call: tc,
+        summary: format!("Fundamentals for {}: {detail}", inst.as_str()),
+        pending_approval: None,
+        symbol_changed: false,
+        drawings_mutated: false,
+    }
+}
+
+fn exec_get_economic_calendar(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
+    let impact_filter = get_str_arg(args, &["impact"])
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s != "all");
+    let country_filter = get_str_arg(args, &["country", "currency"])
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| s != "ALL");
+    let wants_fetch = args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+
+    if wants_fetch && !offline {
+        let fetched = galer_engine::fetch_live_economic_calendar();
+        if !fetched.is_empty() {
+            engine.set_live_calendar(fetched);
+        }
+    }
+
+    let events: Vec<galer_engine::LiveEconomicEvent> = engine
+        .live_calendar()
+        .iter()
+        .filter(|ev| {
+            impact_filter
+                .as_deref()
+                .is_none_or(|imp| ev.impact.eq_ignore_ascii_case(imp))
+                && country_filter
+                    .as_deref()
+                    .is_none_or(|cc| ev.country.eq_ignore_ascii_case(cc))
+        })
+        .cloned()
+        .collect();
+    let high_count = events
+        .iter()
+        .filter(|ev| ev.impact.eq_ignore_ascii_case("high"))
+        .count();
+
+    let rows: Vec<Vec<String>> = events
+        .iter()
+        .take(10)
+        .map(|ev| {
+            vec![
+                ev.date_display.clone(),
+                ev.country.clone(),
+                ev.impact.clone(),
+                ev.title.clone(),
+                format!(
+                    "F:{} P:{}{}",
+                    ev.forecast,
+                    ev.previous,
+                    ev.actual
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(String::new, |a| format!(" A:{a}"))
+                ),
+            ]
+        })
+        .collect();
+
+    let mut tc = TurnToolCall::simple(
+        "Economic Calendar",
+        "markets:calendar",
+        "completed",
+        format!("{} events ({high_count} High-impact)", events.len()),
+    );
+    tc.evidence_id = Some("e4".to_owned());
+    tc.key_metrics = vec![
+        ToolMetricBadge::new("Events", format!("{}", events.len()), "accent"),
+        ToolMetricBadge::new(
+            "High Impact",
+            format!("{high_count}"),
+            if high_count > 0 { "warn" } else { "neutral" },
+        ),
+    ];
+    if !rows.is_empty() {
+        tc.preview = Some(ToolPreviewTable {
+            columns: vec![
+                "Time".to_owned(),
+                "CCY".to_owned(),
+                "Impact".to_owned(),
+                "Event".to_owned(),
+                "Prints".to_owned(),
+            ],
+            rows,
+            right_align_cols: Vec::new(),
+            more_rows: events.len().checked_sub(10).filter(|&m| m > 0),
+        });
+    }
+    tc.output_json = json!({
+        "count": events.len(),
+        "highImpactCount": high_count,
+        "events": events,
+    });
+    let summary = if events.is_empty() {
+        "No cached economic calendar events match filter yet (call with fetch=true when online)."
+            .to_owned()
+    } else {
+        let top: Vec<String> = events
+            .iter()
+            .take(4)
+            .map(|e| format!("[{} {}] {} ({} fcst={} prev={})", e.impact, e.country, e.title, e.date_display, e.forecast, e.previous))
+            .collect();
+        format!(
+            "{} macro calendar events ({high_count} High-impact): {}",
+            events.len(),
+            top.join(" | ")
+        )
+    };
+    ToolExecResult {
+        tool_call: tc,
+        summary,
+        pending_approval: None,
+        symbol_changed: false,
+        drawings_mutated: false,
+    }
+}
+
+fn exec_get_crypto_derivatives(engine: &mut GalerEngine, args: &Value) -> ToolExecResult {
+    let inst = match get_str_arg(args, &["symbol"]) {
+        Some(raw) => match resolve_instrument_id(engine, raw) {
+            Ok(id) => id,
+            Err(e) => {
+                return compute_failed_result("Crypto Derivatives", "tool:get_crypto_derivatives", e);
+            }
+        },
+        None => match engine.active_symbol() {
+            Some(s) => s,
+            None => match InstrumentId::new("BINANCE:BTCUSDT") {
+                Ok(s) => s,
+                Err(e) => {
+                    return compute_failed_result(
+                        "Crypto Derivatives",
+                        "tool:get_crypto_derivatives",
+                        e.to_string(),
+                    );
+                }
+            },
+        },
+    };
+    let wants_fetch = args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
+    let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
+    if wants_fetch && !offline {
+        let snap = galer_engine::fetch_crypto_derivatives(inst.as_str());
+        engine.set_live_derivatives(inst.as_str(), snap);
+    }
+
+    let snap = engine.live_derivatives_for(inst.as_str()).cloned();
+    let fg = engine
+        .live_macro()
+        .and_then(|m| m.fear_greed_value.map(|v| (v, m.fear_greed_label.clone())));
+
+    let detail = snap
+        .as_ref()
+        .map(crate::trading_agents::format_live_derivatives_line)
+        .unwrap_or_else(|| {
+            format!(
+                "No cached perpetual futures telemetry for {} yet (call with fetch=true when online).",
+                inst.as_str()
+            )
+        });
+    let mut tc = TurnToolCall::simple(
+        format!("Crypto Derivatives · {}", inst.symbol_part()),
+        "tool:get_crypto_derivatives",
+        "completed",
+        detail.clone(),
+    );
+    tc.evidence_id = Some("e3".to_owned());
+    if let Some(ref d) = snap {
+        tc.key_metrics = vec![
+            ToolMetricBadge::new("Funding", format!("{:+.4}%", d.funding_rate * 100.0), "accent"),
+            ToolMetricBadge::new("OI", format_compact_usd(d.open_interest_usd), "neutral"),
+            ToolMetricBadge::new("L/S", format!("{:.2}", d.long_short_ratio), "neutral"),
+        ];
+        tc.preview = Some(ToolPreviewTable {
+            columns: vec!["Metric".to_owned(), "Value".to_owned()],
+            rows: vec![
+                vec!["Funding Rate".to_owned(), format!("{:+.4}% ({:+.1}% ann)", d.funding_rate * 100.0, d.annualized_funding_pct)],
+                vec!["Open Interest".to_owned(), format!("{} ({:.1} contracts)", format_compact_usd(d.open_interest_usd), d.open_interest)],
+                vec!["Long / Short Ratio".to_owned(), format!("{:.2} ({:.1}%L / {:.1}%S)", d.long_short_ratio, d.long_account_pct * 100.0, d.short_account_pct * 100.0)],
+                vec!["Mark / Index".to_owned(), format!("${:.2} / ${:.2}", d.mark_price, d.index_price)],
+                vec!["Source".to_owned(), d.source.clone()],
+            ],
+            right_align_cols: vec![1],
+            more_rows: None,
+        });
+    }
+    tc.output_json = json!({
+        "symbol": inst.as_str(),
+        "derivatives": snap,
+        "fearAndGreed": fg,
+    });
+    ToolExecResult {
+        tool_call: tc,
+        summary: format!("Crypto derivatives for {}: {detail}", inst.as_str()),
+        pending_approval: None,
+        symbol_changed: false,
+        drawings_mutated: false,
+    }
+}
+
+fn exec_web_fetch(args: &Value) -> ToolExecResult {
+    let Some(url) = get_str_arg(args, &["url"]) else {
+        return compute_failed_result("WebFetch", "tool:web_fetch", "Missing required 'url' argument.");
+    };
+    let max_chars = args
+        .get("max_chars")
+        .or_else(|| args.get("maxChars"))
+        .and_then(Value::as_u64)
+        .unwrap_or(6_000)
+        .clamp(256, 32_000) as usize;
+
+    match galer_engine::web_fetch_url(url, max_chars) {
+        Ok(res) => {
+            let title_str = res
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(res.final_url.as_str());
+            let chars = res.text_excerpt.chars().count();
+            let mut tc = TurnToolCall::simple(
+                format!("WebFetch · {title_str}"),
+                "tool:web_fetch",
+                "completed",
+                format!("HTTP {} · {chars} chars · {}", res.status, res.final_url),
+            );
+            tc.evidence_id = Some("e4".to_owned());
+            tc.key_metrics = vec![
+                ToolMetricBadge::new("HTTP", format!("{}", res.status), "positive"),
+                ToolMetricBadge::new("Chars", format!("{chars}"), "neutral"),
+            ];
+            tc.output_json = serde_json::to_value(&res).unwrap_or_else(|_| json!({ "url": url }));
+            let summary = format!(
+                "Fetched '{}' ({}) [HTTP {}]:\n{}",
+                title_str, res.final_url, res.status, res.text_excerpt
+            );
+            ToolExecResult {
+                tool_call: tc,
+                summary,
+                pending_approval: None,
+                symbol_changed: false,
+                drawings_mutated: false,
+            }
+        }
+        Err(err) => compute_failed_result("WebFetch", "tool:web_fetch", err),
+    }
+}
+
+fn exec_web_search(args: &Value) -> ToolExecResult {
+    let Some(query) = get_str_arg(args, &["query", "q"]) else {
+        return compute_failed_result("WebSearch", "tool:web_search", "Missing required 'query' argument.");
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(1, 12) as usize;
+
+    if std::env::var("GALER_OFFLINE_ACP").is_ok() {
+        let mut tc = TurnToolCall::simple(
+            format!("WebSearch · {query}"),
+            "tool:web_search",
+            "completed",
+            "Offline ACP mode active (live web search skipped)",
+        );
+        tc.evidence_id = Some("e4".to_owned());
+        tc.key_metrics = vec![
+            ToolMetricBadge::new("Mode", "Offline", "warn"),
+            ToolMetricBadge::new("Hits", "0", "neutral"),
+        ];
+        tc.output_json = json!({ "query": query, "hits": [], "offline": true });
+        return ToolExecResult {
+            tool_call: tc,
+            summary: format!("Offline ACP mode active: skipped live web search for '{query}'."),
+            pending_approval: None,
+            symbol_changed: false,
+            drawings_mutated: false,
+        };
+    }
+
+    match galer_engine::web_search_live(query, limit) {
+        Ok(hits) => {
+            let rows: Vec<Vec<String>> = hits
+                .iter()
+                .take(8)
+                .map(|h| vec![h.source.clone(), h.title.clone(), h.url.clone()])
+                .collect();
+            let mut tc = TurnToolCall::simple(
+                format!("WebSearch · {query}"),
+                "tool:web_search",
+                "completed",
+                format!("{} live hit(s) for '{query}'", hits.len()),
+            );
+            tc.evidence_id = Some("e4".to_owned());
+            tc.key_metrics = vec![
+                ToolMetricBadge::new("Hits", format!("{}", hits.len()), "accent"),
+                ToolMetricBadge::new("Query", query.chars().take(24).collect::<String>(), "neutral"),
+            ];
+            if !rows.is_empty() {
+                tc.preview = Some(ToolPreviewTable {
+                    columns: vec!["Source".to_owned(), "Title".to_owned(), "URL".to_owned()],
+                    rows,
+                    right_align_cols: Vec::new(),
+                    more_rows: hits.len().checked_sub(8).filter(|&m| m > 0),
+                });
+            }
+            tc.output_json = json!({
+                "query": query,
+                "count": hits.len(),
+                "hits": hits,
+            });
+            let summary = if hits.is_empty() {
+                format!("WebSearch returned 0 hits for '{query}'.")
+            } else {
+                let top: Vec<String> = hits
+                    .iter()
+                    .take(4)
+                    .map(|h| {
+                        if h.snippet.trim().is_empty() {
+                            format!("'{}' ({}) — {}", h.title, h.source, h.url)
+                        } else {
+                            format!("'{}' ({}) — {} [{}]", h.title, h.source, h.snippet, h.url)
+                        }
+                    })
+                    .collect();
+                format!("WebSearch ({} hits for '{query}'): {}", hits.len(), top.join(" | "))
+            };
+            ToolExecResult {
+                tool_call: tc,
+                summary,
+                pending_approval: None,
+                symbol_changed: false,
+                drawings_mutated: false,
+            }
+        }
+        Err(err) => compute_failed_result("WebSearch", "tool:web_search", err),
+    }
+}
+
 /// Real algorithmic charting & market-analysis tool planner for local in-process execution or
 /// BYOS fallback: computes REAL swing pivots, trendlines, Fibonacci impulse legs, SMC FVG/OB zones,
 /// ATR risk-reward setups, indicators, and Pine v6 scripts directly from the live `BarSeries`.
@@ -7251,7 +8020,7 @@ Momentum favors continuation above $45,600.
     #[test]
     fn snapshot_skill_and_plan_tools_work_in_plan_only_and_auto_edits_gates_orders() {
         let mut engine = GalerEngine::new_seeded().unwrap();
-        assert_eq!(tool_definitions_json().as_array().unwrap().len(), 32);
+        assert_eq!(tool_definitions_json().as_array().unwrap().len(), 38);
 
         // capture_chart_snapshot must succeed even in PlanOnly mode!
         let snap_res = execute_tool_call(
@@ -7322,11 +8091,11 @@ Momentum favors continuation above $45,600.
     }
 
     #[test]
-    fn all_32_tools_registered_and_listed_in_byos_context() {
+    fn all_38_tools_registered_and_listed_in_byos_context() {
         let mut engine = GalerEngine::new_seeded().unwrap();
         let defs = tool_definitions_json();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 32);
+        assert_eq!(arr.len(), 38);
 
         let names: Vec<&str> = arr
             .iter()
@@ -7335,7 +8104,18 @@ Momentum favors continuation above $45,600.
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 32, "duplicate tool names in registry");
+        assert_eq!(unique.len(), 38, "duplicate tool names in registry");
+
+        for required in [
+            "get_news",
+            "get_fundamentals",
+            "get_economic_calendar",
+            "get_crypto_derivatives",
+            "web_fetch",
+            "web_search",
+        ] {
+            assert!(names.contains(&required), "missing tool `{required}`");
+        }
 
         let ctx = build_byos_tool_context_for_prompt(
             &mut engine,
@@ -7803,5 +8583,201 @@ Momentum favors continuation above $45,600.
         assert!((p4.quantity - 0.5).abs() < 1e-9);
         assert_eq!(p4.stop_loss, None);
         assert_eq!(p4.take_profit, None);
+    }
+
+    #[test]
+    fn extract_urls_from_prompt_deduplicates_trims_and_caps_at_three() {
+        let prompt = "Check (https://example.com/report.html), https://finance.yahoo.com/quote/NVDA. \
+                      Duplicate https://example.com/report.html and http://sec.gov/edgar! \
+                      Fourth https://ignored.example.org/4 and file:///etc/passwd";
+        let urls = extract_urls_from_prompt(prompt);
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/report.html".to_owned(),
+                "https://finance.yahoo.com/quote/NVDA".to_owned(),
+                "http://sec.gov/edgar".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn web_fetch_ssrf_guard_and_read_only_research_tools_work_in_plan_only() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+        engine.set_live_news(vec![galer_engine::LiveNewsItem {
+            id: "news-nvda".to_owned(),
+            title: "NVDA unveils next-gen inference cluster".to_owned(),
+            source: "Yahoo Finance".to_owned(),
+            url: "https://finance.yahoo.com/news/nvda".to_owned(),
+            published_at_ms: 1_766_050_500_000,
+            published_ago: "10m ago".to_owned(),
+            sentiment: "bullish".to_owned(),
+            category: "equities".to_owned(),
+            symbols: vec!["NVDA".to_owned(), "NASDAQ:NVDA".to_owned()],
+            live: true,
+        }]);
+        engine.set_live_calendar(vec![galer_engine::LiveEconomicEvent {
+            id: "cal-cpi".to_owned(),
+            title: "US CPI YoY".to_owned(),
+            country: "USD".to_owned(),
+            impact: "High".to_owned(),
+            date: "2026-12-20T13:30:00Z".to_owned(),
+            date_display: "Sun 13:30".to_owned(),
+            timestamp_ms: 1_766_237_400_000,
+            forecast: "2.6%".to_owned(),
+            previous: "2.7%".to_owned(),
+            actual: None,
+            live: true,
+        }]);
+        engine.set_live_fundamentals(
+            "NASDAQ:NVDA",
+            galer_engine::LiveFundamentals {
+                instrument: nvda,
+                name: "NVIDIA Corporation".to_owned(),
+                asset_class: "Stocks".to_owned(),
+                sector: Some("Technology".to_owned()),
+                industry: Some("Semiconductors".to_owned()),
+                currency: "USD".to_owned(),
+                price: Some(144.5),
+                change_pct: Some(1.9),
+                market_cap: Some(3_500_000_000_000.0),
+                pe_ratio: Some(49.5),
+                forward_pe: Some(34.0),
+                eps_ttm: Some(2.92),
+                dividend_yield_pct: Some(0.03),
+                beta: Some(1.65),
+                high_52w: Some(153.13),
+                low_52w: Some(75.60),
+                day_high: Some(146.0),
+                day_low: Some(142.0),
+                volume: Some(45_000_000.0),
+                avg_volume: Some(40_000_000.0),
+                volume_24h_usd: None,
+                funding_rate: None,
+                open_interest_usd: None,
+                btc_dominance_pct: None,
+                fear_greed_index: None,
+                fear_greed_label: None,
+                circulating_supply: None,
+                source: "Yahoo Finance".to_owned(),
+                live: true,
+                fetched_at_ms: 1_766_050_500_000,
+            },
+        );
+        engine.set_live_derivatives(
+            "BINANCE:BTCUSDT",
+            galer_engine::CryptoDerivativesSnapshot {
+                symbol: "BTCUSDT".to_owned(),
+                funding_rate: 0.00012,
+                annualized_funding_pct: 13.1,
+                next_funding_time_ms: Some(1_766_070_000_000),
+                mark_price: 95_010.0,
+                index_price: 95_000.0,
+                open_interest: 180_000.0,
+                open_interest_usd: 17_100_000_000.0,
+                long_short_ratio: 1.35,
+                long_account_pct: 0.574,
+                short_account_pct: 0.426,
+                source: "Binance Futures".to_owned(),
+                live: true,
+                fetched_at_ms: 1_766_050_500_000,
+            },
+        );
+
+        // 1. All 4 cached market-intelligence tools succeed read-only in PlanOnly mode
+        let news = execute_agent_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_news".to_owned(),
+                args: json!({ "symbol": "NASDAQ:NVDA" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(news.tool_call.status, "completed");
+        assert!(news.summary.contains("NVDA unveils"));
+
+        let cal = execute_agent_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_economic_calendar".to_owned(),
+                args: json!({ "impact": "high" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(cal.tool_call.status, "completed");
+        assert!(cal.summary.contains("US CPI YoY"));
+
+        let fund = execute_agent_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_fundamentals".to_owned(),
+                args: json!({ "symbol": "NASDAQ:NVDA" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(fund.tool_call.status, "completed");
+        assert!(fund.summary.contains("P/E 49.5"));
+
+        let deriv = execute_agent_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "get_crypto_derivatives".to_owned(),
+                args: json!({ "symbol": "BINANCE:BTCUSDT" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(deriv.tool_call.status, "completed");
+        assert!(deriv.summary.contains("Funding +0.0120%"));
+
+        // 2. web_fetch enforces strict SSRF protection in PlanOnly mode
+        for blocked in [
+            "http://127.0.0.1:8080/secret",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost:3000",
+            "file:///etc/passwd",
+        ] {
+            let wf = execute_agent_tool_call(
+                &mut engine,
+                &AgentToolCall {
+                    tool: "web_fetch".to_owned(),
+                    args: json!({ "url": blocked }),
+                },
+                RuntimePermissionMode::PlanOnly,
+            );
+            assert_eq!(
+                wf.tool_call.status, "failed",
+                "SSRF URL must be rejected: {blocked}"
+            );
+            assert!(wf.tool_call.error.is_some());
+        }
+
+        // 3. web_search validates empty query & runs read-only in PlanOnly
+        let empty_ws = execute_agent_tool_call(
+            &mut engine,
+            &AgentToolCall {
+                tool: "web_search".to_owned(),
+                args: json!({ "query": "" }),
+            },
+            RuntimePermissionMode::PlanOnly,
+        );
+        assert_eq!(empty_ws.tool_call.status, "failed");
+
+        // 4. Safe specialist allowlist includes web_fetch & web_search (preserving args) and rejects orders
+        assert!(is_safe_swarm_chart_tool("web_fetch"));
+        assert!(is_safe_swarm_chart_tool("web_search"));
+        assert!(is_safe_swarm_chart_tool("get_news"));
+        assert!(!is_safe_swarm_chart_tool("place_order"));
+        let san_wf = sanitize_swarm_specialist_tool_call(&AgentToolCall {
+            tool: "web_fetch".to_owned(),
+            args: json!({ "url": "https://example.com" }),
+        })
+        .unwrap();
+        assert_eq!(san_wf.tool, "web_fetch");
+        assert!(san_wf.args.get("label").is_none());
+        assert_eq!(
+            san_wf.args.get("url").and_then(Value::as_str),
+            Some("https://example.com")
+        );
     }
 }

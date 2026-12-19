@@ -13,8 +13,11 @@ use galer_acp::{
     WorkflowRun, discover_subscription_agents,
 };
 use galer_data::{
-    default_symbol_directory, generate_deterministic_series, search_symbols, symbol_profile,
-    ticker_headlines, vela_sources,
+    MarketTickerHub, default_symbol_directory, fetch_crypto_derivatives,
+    fetch_live_economic_calendar, fetch_live_fundamentals, fetch_live_instrument_snapshot,
+    fetch_live_macro_snapshot, fetch_live_market_news, fetch_live_multi_market_quotes,
+    generate_deterministic_series, is_crypto_instrument, search_live_symbols_filtered,
+    search_symbols, symbol_profile, ticker_headlines, vela_sources,
 };
 use galer_engine::{GalerEngine, SavedStrategy};
 use galer_indicators::library_catalog;
@@ -222,6 +225,7 @@ struct AppState {
     storage: Mutex<GalerStorage>,
     runtime: Mutex<ServerRuntimeState>,
     market_tx: broadcast::Sender<String>,
+    live_data: bool,
 }
 
 type SharedState = Arc<AppState>;
@@ -608,6 +612,24 @@ async fn source_symbol_candles(
         .is_some_and(|p| matches!(p.trim().to_lowercase().as_str(), "0" | "false" | "no"));
     let session = q.session.unwrap_or_else(|| "regular".to_owned());
 
+    if state.live_data {
+        let needs_live = {
+            let eng = state.engine.lock().await;
+            !eng.has_live_series(&inst, tf)
+        };
+        if needs_live {
+            let inst_c = inst.clone();
+            if let Ok(snap) =
+                tokio::task::spawn_blocking(move || fetch_live_instrument_snapshot(&inst_c, tf, limit.clamp(120, 500)))
+                    .await
+                && snap.live
+            {
+                let mut eng = state.engine.lock().await;
+                let _ = eng.ingest_live_snapshot(snap);
+            }
+        }
+    }
+
     let series = {
         let mut eng = state.engine.lock().await;
         match eng.ensure_series(&inst, tf) {
@@ -692,8 +714,39 @@ struct SearchQuery {
     class: Option<String>,
 }
 
-async fn market_symbol_search(Query(params): Query<SearchQuery>) -> impl IntoResponse {
-    let cls = params.class.as_deref().and_then(|c| match c.to_lowercase().as_str() {
+async fn market_symbol_search(
+    State(state): State<SharedState>,
+    Query(params): Query<SearchQuery>,
+) -> impl IntoResponse {
+    let raw_q = params.q.as_deref().unwrap_or("").trim().to_owned();
+    let class_filter = params
+        .class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_owned);
+
+    if state.live_data && raw_q.len() >= 2 {
+        let q_c = raw_q.clone();
+        let cf_c = class_filter.clone();
+        if let Ok(live_matches) = tokio::task::spawn_blocking(move || {
+            search_live_symbols_filtered(&q_c, cf_c.as_deref(), 32)
+        })
+        .await
+            && !live_matches.is_empty()
+        {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "live": true,
+                    "count": live_matches.len(),
+                    "symbols": live_matches,
+                })),
+            );
+        }
+    }
+
+    let cls = class_filter.as_deref().and_then(|c| match c.to_lowercase().as_str() {
         "crypto" => Some(AssetClass::Crypto),
         "stocks" => Some(AssetClass::Stocks),
         "forex" => Some(AssetClass::Forex),
@@ -701,8 +754,8 @@ async fn market_symbol_search(Query(params): Query<SearchQuery>) -> impl IntoRes
         "commodities" => Some(AssetClass::Commodities),
         _ => None,
     });
-    match search_symbols(params.q.as_deref().unwrap_or(""), cls) {
-        Ok(items) => (StatusCode::OK, Json(json!({ "symbols": items }))),
+    match search_symbols(&raw_q, cls) {
+        Ok(items) => (StatusCode::OK, Json(json!({ "live": false, "symbols": items }))),
         Err(e) => err_response(StatusCode::BAD_REQUEST, "invalid", e.to_string()),
     }
 }
@@ -710,7 +763,13 @@ async fn market_symbol_search(Query(params): Query<SearchQuery>) -> impl IntoRes
 async fn market_list(State(state): State<SharedState>) -> impl IntoResponse {
     let eng = state.engine.lock().await;
     let quotes: Vec<_> = eng.quotes.values().cloned().collect();
-    Json(json!({ "markets": quotes }))
+    let live_quotes = eng.live_quotes.clone();
+    let feed_status = eng.feed_status();
+    Json(json!({
+        "markets": quotes,
+        "liveQuotes": live_quotes,
+        "feedStatus": feed_status,
+    }))
 }
 
 async fn market_status() -> impl IntoResponse {
@@ -751,6 +810,23 @@ async fn market_candles(
         None => Timeframe::M15,
     };
     let limit = q.limit.unwrap_or(200).clamp(1, 2_000);
+    if state.live_data {
+        let needs_live = {
+            let eng = state.engine.lock().await;
+            !eng.has_live_series(&sym, tf)
+        };
+        if needs_live {
+            let sym_c = sym.clone();
+            if let Ok(snap) =
+                tokio::task::spawn_blocking(move || fetch_live_instrument_snapshot(&sym_c, tf, limit.clamp(120, 500)))
+                    .await
+                && snap.live
+            {
+                let mut eng = state.engine.lock().await;
+                let _ = eng.ingest_live_snapshot(snap);
+            }
+        }
+    }
     let mut eng = state.engine.lock().await;
     match eng.ensure_series(&sym, tf) {
         Ok(series) => {
@@ -1750,7 +1826,10 @@ struct TickerNewsQuery {
     symbol: Option<String>,
 }
 
-async fn market_ticker_news(Query(q): Query<TickerNewsQuery>) -> impl IntoResponse {
+async fn market_ticker_news(
+    State(state): State<SharedState>,
+    Query(q): Query<TickerNewsQuery>,
+) -> impl IntoResponse {
     let raw = q
         .symbols
         .or(q.symbol)
@@ -1766,12 +1845,34 @@ async fn market_ticker_news(Query(q): Query<TickerNewsQuery>) -> impl IntoRespon
     } else {
         requested
     };
+
+    if state.live_data {
+        let first_sym = requested.first().cloned();
+        if let Ok(live_items) =
+            tokio::task::spawn_blocking(move || fetch_live_market_news(first_sym.as_deref(), 20))
+                .await
+            && !live_items.is_empty()
+        {
+            {
+                let mut eng = state.engine.lock().await;
+                eng.set_live_news(live_items.clone());
+            }
+            return Json(json!({
+                "symbols": requested,
+                "live": true,
+                "count": live_items.len(),
+                "headlines": live_items,
+            }));
+        }
+    }
+
     let mut headlines = Vec::new();
     for sym in &requested {
         headlines.extend(ticker_headlines(sym));
     }
     Json(json!({
         "symbols": requested,
+        "live": false,
         "count": headlines.len(),
         "headlines": headlines,
     }))
@@ -1898,17 +1999,38 @@ async fn market_financials_summary_api(
     let raw = q.symbol.unwrap_or_else(|| "NASDAQ:NVDA".to_owned());
     let trimmed = raw.trim();
     let upper = trimmed.to_uppercase();
-    let (last_price, vol_24h) = {
+    let (last_price, vol_24h, cached_fund) = {
         let eng = state.engine.lock().await;
-        eng.quotes
+        let q_pair = eng
+            .quotes
             .get(&upper)
             .or_else(|| {
                 eng.quotes
                     .values()
                     .find(|qt| qt.id.symbol_part() == upper.as_str())
             })
-            .map_or((100.0, 25_000_000.0), |qt| (qt.last, qt.volume_24h))
+            .map_or((100.0, 25_000_000.0), |qt| (qt.last, qt.volume_24h));
+        (q_pair.0, q_pair.1, eng.live_fundamentals_for(&upper).cloned())
     };
+    let live_fund = if state.live_data {
+        if let Ok(inst) = InstrumentId::new(trimmed) {
+            let inst_c = inst.clone();
+            if let Ok(fetched) =
+                tokio::task::spawn_blocking(move || fetch_live_fundamentals(&inst_c)).await
+            {
+                let mut eng = state.engine.lock().await;
+                eng.set_live_fundamentals(inst.as_str(), fetched.clone());
+                Some(fetched)
+            } else {
+                cached_fund
+            }
+        } else {
+            cached_fund
+        }
+    } else {
+        cached_fund
+    };
+
     let dir = default_symbol_directory().unwrap_or_default();
     let dir_match = dir
         .iter()
@@ -1919,7 +2041,7 @@ async fn market_financials_summary_api(
         .unwrap_or_else(|| upper.rsplit_once(':').map_or(upper.clone(), |(_, s)| s.to_owned()));
     let profile = symbol_profile(trimmed, last_price);
 
-    let (market_cap, pe_ratio, eps, revenue_growth, beta, gross_margin, div_yield) = match ticker.as_str() {
+    let (def_mcap, def_pe, def_eps, revenue_growth, def_beta, gross_margin, def_div) = match ticker.as_str() {
         "NVDA" => (3_280_000_000_000.0_f64, 52.4, 2.68, 0.936, 1.68, 0.751, 0.0003),
         "AAPL" => (3_540_000_000_000.0, 34.8, 6.72, 0.061, 1.21, 0.462, 0.0044),
         "MSFT" => (3_190_000_000_000.0, 35.1, 12.14, 0.158, 0.91, 0.698, 0.0072),
@@ -1937,17 +2059,61 @@ async fn market_financials_summary_api(
             AssetClass::Commodities => (0.0, 0.0, 0.0, 0.0, 0.48, 0.0, 0.0),
         },
     };
-    let low_52w = profile.low_52w.min(last_price * 0.72);
-    let high_52w = profile.high_52w.max(last_price * 1.14);
+    let eff_last = live_fund
+        .as_ref()
+        .and_then(|f| f.price)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(last_price);
+    let market_cap = live_fund
+        .as_ref()
+        .and_then(|f| f.market_cap)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(def_mcap);
+    let pe_ratio = live_fund
+        .as_ref()
+        .and_then(|f| f.pe_ratio)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(def_pe);
+    let eps = live_fund
+        .as_ref()
+        .and_then(|f| f.eps_ttm)
+        .filter(|v| v.is_finite())
+        .unwrap_or(def_eps);
+    let beta = live_fund
+        .as_ref()
+        .and_then(|f| f.beta)
+        .filter(|v| v.is_finite())
+        .unwrap_or(def_beta);
+    let div_yield = live_fund
+        .as_ref()
+        .and_then(|f| f.dividend_yield_pct)
+        .filter(|v| v.is_finite())
+        .map_or(def_div, |pct| pct / 100.0);
+    let eff_vol = live_fund
+        .as_ref()
+        .and_then(|f| f.volume_24h_usd.or(f.volume))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(vol_24h);
+    let low_52w = live_fund
+        .as_ref()
+        .and_then(|f| f.low_52w)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| profile.low_52w.min(eff_last * 0.72));
+    let high_52w = live_fund
+        .as_ref()
+        .and_then(|f| f.high_52w)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| profile.high_52w.max(eff_last * 1.14));
     let span = (high_52w - low_52w).max(1e-6);
-    let current_pct = ((last_price - low_52w) / span * 100.0).clamp(0.0, 100.0);
+    let current_pct = ((eff_last - low_52w) / span * 100.0).clamp(0.0, 100.0);
 
     Json(json!({
         "symbol": ticker,
         "instrument": profile.symbol,
-        "name": profile.name,
-        "assetClass": asset_class.label(),
-        "lastPrice": last_price,
+        "name": live_fund.as_ref().map_or(profile.name.as_str(), |f| f.name.as_str()),
+        "assetClass": live_fund.as_ref().map_or(asset_class.label(), |f| f.asset_class.as_str()),
+        "live": live_fund.as_ref().is_some_and(|f| f.live),
+        "lastPrice": eff_last,
         "marketCap": market_cap,
         "peRatio": pe_ratio,
         "eps": eps,
@@ -1955,7 +2121,7 @@ async fn market_financials_summary_api(
         "beta": beta,
         "grossMargin": gross_margin,
         "dividendYield": div_yield,
-        "volume24h": vol_24h,
+        "volume24h": eff_vol,
         "high52w": high_52w,
         "low52w": low_52w,
         "range52w": {
@@ -1963,6 +2129,7 @@ async fn market_financials_summary_api(
             "high": high_52w,
             "currentPct": current_pct,
         },
+        "fundamentals": live_fund,
         "updatedAt": format_utc_iso(now_epoch_ms()),
     }))
 }
@@ -1972,8 +2139,42 @@ struct EconomicEventsQuery {
     days: Option<u32>,
 }
 
-async fn market_economic_events_api(Query(q): Query<EconomicEventsQuery>) -> impl IntoResponse {
+async fn market_economic_events_api(
+    State(state): State<SharedState>,
+    Query(q): Query<EconomicEventsQuery>,
+) -> impl IntoResponse {
     let window_days = q.days.unwrap_or(14).clamp(1, 90);
+    if state.live_data {
+        if let Ok(live_events) =
+            tokio::task::spawn_blocking(fetch_live_economic_calendar).await
+            && !live_events.is_empty()
+        {
+            {
+                let mut eng = state.engine.lock().await;
+                eng.set_live_calendar(live_events.clone());
+            }
+            return Json(json!({
+                "days": window_days,
+                "live": true,
+                "count": live_events.len(),
+                "events": live_events,
+            }));
+        }
+    } else {
+        let cached = {
+            let eng = state.engine.lock().await;
+            eng.live_calendar().to_vec()
+        };
+        if !cached.is_empty() {
+            return Json(json!({
+                "days": window_days,
+                "live": cached.iter().any(|e| e.live),
+                "count": cached.len(),
+                "events": cached,
+            }));
+        }
+    }
+
     let now_ms = now_epoch_ms();
     let day_ms = 86_400_000_u64;
     let all_events = [
@@ -2010,8 +2211,71 @@ async fn market_economic_events_api(Query(q): Query<EconomicEventsQuery>) -> imp
 
     Json(json!({
         "days": window_days,
+        "live": false,
         "count": events.len(),
         "events": events,
+    }))
+}
+
+async fn market_macro_api(State(state): State<SharedState>) -> impl IntoResponse {
+    if state.live_data
+        && let Ok(snap) = tokio::task::spawn_blocking(fetch_live_macro_snapshot).await
+    {
+        let mut eng = state.engine.lock().await;
+        eng.set_live_macro(snap.clone());
+        return Json(json!({
+            "ok": true,
+            "live": snap.live,
+            "macro": snap,
+        }));
+    }
+    let cached = {
+        let eng = state.engine.lock().await;
+        eng.live_macro().cloned()
+    };
+    Json(json!({
+        "ok": true,
+        "live": cached.as_ref().is_some_and(|m| m.live),
+        "macro": cached,
+    }))
+}
+
+async fn market_derivatives_api(
+    State(state): State<SharedState>,
+    Query(q): Query<SymbolProfileQuery>,
+) -> impl IntoResponse {
+    let sym = q
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("BINANCE:BTCUSDT")
+        .to_ascii_uppercase();
+    if state.live_data
+        && InstrumentId::new(&sym).is_ok_and(|id| is_crypto_instrument(&id))
+    {
+        let sym_c = sym.clone();
+        if let Ok(snap) = tokio::task::spawn_blocking(move || fetch_crypto_derivatives(&sym_c)).await
+        {
+            let mut eng = state.engine.lock().await;
+            eng.set_live_derivatives(&sym, snap.clone());
+            return Json(json!({
+                "ok": true,
+                "symbol": sym,
+                "live": snap.live,
+                "derivatives": snap,
+            }));
+        }
+    }
+    let cached = {
+        let eng = state.engine.lock().await;
+        eng.live_derivatives_for(&sym).cloned()
+    };
+    Json(json!({
+        "ok": true,
+        "symbol": sym,
+        "live": cached.as_ref().is_some_and(|d| d.live),
+        "derivatives": cached,
     }))
 }
 
@@ -3385,6 +3649,8 @@ fn build_router(state: SharedState) -> Router {
             get(market_financials_summary_api),
         )
         .route("/api/markets/economic-events", get(market_economic_events_api))
+        .route("/api/markets/macro", get(market_macro_api))
+        .route("/api/markets/derivatives", get(market_derivatives_api))
         .route(
             "/api/markets/ticker-corporate-events",
             get(market_corporate_events_api),
@@ -3495,6 +3761,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = engine.hydrate_from_storage(&storage);
     let orchestrator = AgentOrchestrator::new_seeded(&mut engine);
 
+    let live_data = std::env::var("GALER_OFFLINE").is_err();
+    let watched_symbols = engine.all_watched_symbols();
     let (market_tx, _) = broadcast::channel::<String>(128);
     let state = Arc::new(AppState {
         engine: Mutex::new(engine),
@@ -3503,26 +3771,94 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage: Mutex::new(storage),
         runtime: Mutex::new(ServerRuntimeState::new_seeded()),
         market_tx: market_tx.clone(),
+        live_data,
     });
 
-    // Background 1 Hz deterministic market tick + WebSocket broadcaster
-    let ticker_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(1_000));
-        loop {
-            interval.tick().await;
-            let payload = {
-                let mut eng = ticker_state.engine.lock().await;
-                let _ = eng.dispatch("market:tick", json!({}));
-                json!({
-                    "type": "marketUpdate",
-                    "quotes": eng.quotes.values().collect::<Vec<_>>(),
-                })
-                .to_string()
-            };
-            let _ = market_tx.send(payload);
-        }
-    });
+    if live_data {
+        // Initial off-thread multi-market hydration (quotes, news, economic calendar, macro)
+        let hydrate_state = Arc::clone(&state);
+        let hydrate_syms = watched_symbols.clone();
+        tokio::spawn(async move {
+            let live_quotes = tokio::task::spawn_blocking(move || {
+                fetch_live_multi_market_quotes(&hydrate_syms)
+            })
+            .await
+            .unwrap_or_default();
+            let live_news =
+                tokio::task::spawn_blocking(|| fetch_live_market_news(None, 25))
+                    .await
+                    .unwrap_or_default();
+            let live_cal =
+                tokio::task::spawn_blocking(fetch_live_economic_calendar)
+                    .await
+                    .unwrap_or_default();
+            let live_macro =
+                tokio::task::spawn_blocking(fetch_live_macro_snapshot)
+                    .await
+                    .ok();
+            let mut eng = hydrate_state.engine.lock().await;
+            if !live_quotes.is_empty() {
+                let _ = eng.ingest_live_multi_quotes(&live_quotes);
+            }
+            if !live_news.is_empty() {
+                eng.set_live_news(live_news);
+            }
+            if !live_cal.is_empty() {
+                eng.set_live_calendar(live_cal);
+            }
+            if let Some(m) = live_macro {
+                eng.set_live_macro(m);
+            }
+        });
+
+        // Live all-market real-time WS ticker hub (Binance !miniTicker@arr + Yahoo Live Protobuf WS)
+        let ticker_state = Arc::clone(&state);
+        let hub_syms = watched_symbols;
+        tokio::spawn(async move {
+            let hub = MarketTickerHub::start(&hub_syms);
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                let batch = hub.drain_quotes();
+                if batch.is_empty() {
+                    continue;
+                }
+                let payload = {
+                    let mut eng = ticker_state.engine.lock().await;
+                    let _ = eng.ingest_live_ticker_quotes(&batch);
+                    json!({
+                        "type": "marketUpdate",
+                        "live": true,
+                        "feedStatus": eng.feed_status(),
+                        "quotes": eng.quotes.values().collect::<Vec<_>>(),
+                        "liveQuotes": eng.live_quotes,
+                    })
+                    .to_string()
+                };
+                let _ = market_tx.send(payload);
+            }
+        });
+    } else {
+        // Offline deterministic 1 Hz simulated market tick + WebSocket broadcaster
+        let ticker_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(1_000));
+            loop {
+                interval.tick().await;
+                let payload = {
+                    let mut eng = ticker_state.engine.lock().await;
+                    let _ = eng.dispatch("market:tick", json!({}));
+                    json!({
+                        "type": "marketUpdate",
+                        "live": false,
+                        "quotes": eng.quotes.values().collect::<Vec<_>>(),
+                    })
+                    .to_string()
+                };
+                let _ = market_tx.send(payload);
+            }
+        });
+    }
 
     let addr: SocketAddr = bind_addr.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -3563,6 +3899,7 @@ mod tests {
             storage: Mutex::new(storage),
             runtime: Mutex::new(ServerRuntimeState::new_seeded()),
             market_tx,
+            live_data: false,
         })
     }
 
@@ -4470,5 +4807,55 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|r| r.starts_with("diag-"))
         );
+    }
+
+    #[tokio::test]
+    async fn multi_market_live_endpoints_and_commands_work_deterministically_offline() {
+        let addr = spawn_test_server("multi-market-offline").await;
+
+        let (st, list) =
+            http_request(addr, "GET", "/api/markets/public-get-market-list", None).await;
+        assert_eq!(st, 200);
+        assert!(list.get("liveQuotes").and_then(Value::as_object).is_some());
+        assert!(list.get("feedStatus").is_some());
+        let markets = list.get("markets").and_then(Value::as_array).unwrap();
+        assert!(markets.len() >= 19, "expected all 6 asset classes seeded");
+
+        let (st, macro_resp) = http_request(addr, "GET", "/api/markets/macro", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(macro_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(macro_resp.get("live").and_then(Value::as_bool), Some(false));
+
+        let (st, deriv_resp) = http_request(
+            addr,
+            "GET",
+            "/api/markets/derivatives?symbol=BINANCE:BTCUSDT",
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(deriv_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(deriv_resp.get("live").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            deriv_resp.get("symbol").and_then(Value::as_str),
+            Some("BINANCE:BTCUSDT")
+        );
+
+        for (cmd_name, payload) in [
+            ("markets:refreshQuotes", json!({})),
+            ("markets:news", json!({ "symbol": "BINANCE:BTCUSDT", "limit": 5 })),
+            ("markets:calendar", json!({ "impact": "high" })),
+            ("markets:fundamentals", json!({ "symbol": "NASDAQ:NVDA" })),
+        ] {
+            let body = json!({ "command": cmd_name, "payload": payload }).to_string();
+            let (st, resp) =
+                http_request(addr, "POST", "/api/commands/dispatch", Some(&body)).await;
+            assert_eq!(st, 200, "dispatch failed for {cmd_name}: {resp}");
+            assert_eq!(
+                resp.get("ok").and_then(Value::as_bool),
+                Some(true),
+                "ok=false for {cmd_name}: {resp}"
+            );
+        }
     }
 }

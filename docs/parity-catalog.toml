@@ -564,3 +564,28 @@ id = "pine:updateScript"
 category = "quant"
 label = "Update Pine / Strategy editor script source"
 status = "implemented"
+
+# --- Global Multi-Market Live Intelligence ---
+[[commands]]
+id = "markets:refreshQuotes"
+category = "market"
+label = "Refresh live multi-market quotes across watchlist and screener"
+status = "implemented"
+
+[[commands]]
+id = "markets:news"
+category = "market"
+label = "Fetch or inspect live breaking multi-market news headlines"
+status = "implemented"
+
+[[commands]]
+id = "markets:calendar"
+category = "market"
+label = "Fetch or inspect live macroeconomic calendar events"
+status = "implemented"
+
+[[commands]]
+id = "markets:fundamentals"
+category = "market"
+label = "Fetch or inspect live instrument fundamentals and macro snapshot"
+status = "implemented"

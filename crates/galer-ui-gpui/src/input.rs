@@ -45,7 +45,7 @@ pub fn normalize_custom_timeframe(raw: &str) -> Option<String> {
     Timeframe::parse(&candidate).ok().map(|tf| tf.label())
 }
 
-/// Normalizes a user-typed symbol string into `EXCHANGE:TICKER` form.
+/// Normalizes a user-typed symbol string into canonical `EXCHANGE:TICKER` form across all asset classes.
 pub fn normalize_symbol_input(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_uppercase();
     if trimmed.is_empty() {
@@ -59,6 +59,24 @@ pub fn normalize_symbol_input(raw: &str) -> Option<String> {
     {
         return Some(found.id.as_str().to_owned());
     }
+    if matches!(
+        trimmed.as_str(),
+        "SPX" | "NDX" | "DJI" | "VIX" | "DXY" | "RUT" | "FTSE" | "N225" | "HSI"
+    ) {
+        return Some(format!("INDEX:{trimmed}"));
+    }
+    if matches!(trimmed.as_str(), "US10Y" | "US30Y" | "US02Y" | "US13W") {
+        return Some(format!("BOND:{trimmed}"));
+    }
+    if matches!(
+        trimmed.as_str(),
+        "XAUUSD" | "XAGUSD" | "GOLD" | "SILVER" | "WTI" | "USOIL" | "BRENT" | "NATGAS" | "COPPER"
+    ) {
+        return Some(format!("COMMODITY:{trimmed}"));
+    }
+    if trimmed.ends_with(".P") || trimmed.ends_with("-PERP") {
+        return Some(format!("BINANCE_PERP:{trimmed}"));
+    }
     if trimmed.ends_with("USDT")
         || trimmed.ends_with("USDC")
         || trimmed.ends_with("BTC")
@@ -66,9 +84,20 @@ pub fn normalize_symbol_input(raw: &str) -> Option<String> {
     {
         Some(format!("BINANCE:{trimmed}"))
     } else if trimmed.len() == 6
-        && (trimmed.ends_with("USD") || trimmed.ends_with("JPY") || trimmed.ends_with("EUR"))
+        && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+        && (trimmed.ends_with("USD")
+            || trimmed.ends_with("JPY")
+            || trimmed.ends_with("EUR")
+            || trimmed.ends_with("GBP")
+            || trimmed.ends_with("CHF")
+            || trimmed.ends_with("CAD")
+            || trimmed.ends_with("AUD")
+            || trimmed.ends_with("NZD")
+            || trimmed.ends_with("IDR"))
     {
         Some(format!("FX:{trimmed}"))
+    } else if trimmed.contains('.') {
+        Some(format!("GLOBAL:{trimmed}"))
     } else {
         Some(format!("NASDAQ:{trimmed}"))
     }
@@ -1521,6 +1550,7 @@ fn maybe_trigger_live_search(
 ) {
     if target == InputTarget::SymbolSearch {
         view.symbol_search_cursor = 0;
+        view.selected_symbol_preview.clear();
     }
     if matches!(target, InputTarget::SymbolSearch | InputTarget::CompareSearch) {
         let q = view.inputs.get(target).to_owned();
@@ -1788,11 +1818,11 @@ pub fn submit_input(
                 .iter()
                 .find(|s| {
                     q.is_empty()
-                        || s.id.as_str().to_lowercase().contains(&q)
+                        || s.instrument.as_str().to_lowercase().contains(&q)
                         || s.ticker.to_lowercase().contains(&q)
                         || s.name.to_lowercase().contains(&q)
                 })
-                .map(|s| s.id.as_str().to_owned());
+                .map(|s| s.instrument.as_str().to_owned());
             let picked = live_pick
                 .or_else(|| {
                     default_symbol_directory()
@@ -2307,5 +2337,18 @@ mod tests {
         let multi_lines = wrap_text_visual_lines(multi, 28);
         assert!(multi_lines.len() >= 4);
         assert!(multi_lines.first().is_some_and(|l| l.ends_hard));
+    }
+
+    #[test]
+    fn normalizes_global_multi_market_tickers() {
+        assert_eq!(normalize_symbol_input("AMD"), Some("NASDAQ:AMD".to_owned()));
+        assert_eq!(normalize_symbol_input("PLTR"), Some("NASDAQ:PLTR".to_owned()));
+        assert_eq!(normalize_symbol_input("SOLUSDT"), Some("BINANCE:SOLUSDT".to_owned()));
+        assert_eq!(normalize_symbol_input("XAUUSD"), Some("COMMODITY:XAUUSD".to_owned()));
+        assert_eq!(normalize_symbol_input("EURJPY"), Some("FX:EURJPY".to_owned()));
+        assert_eq!(normalize_symbol_input("BBRI.JK"), Some("GLOBAL:BBRI.JK".to_owned()));
+        assert_eq!(normalize_symbol_input("SPX"), Some("INDEX:SPX".to_owned()));
+        assert_eq!(normalize_symbol_input("US10Y"), Some("BOND:US10Y".to_owned()));
+        assert_eq!(normalize_symbol_input("BTCUSDT.P"), Some("BINANCE_PERP:BTCUSDT.P".to_owned()));
     }
 }

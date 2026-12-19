@@ -1,16 +1,36 @@
+pub mod markets;
 pub mod stream;
+pub mod ticker_hub;
 pub mod updater;
+pub mod yahoo_ws;
+pub use markets::{
+    LiveEconomicEvent, LiveFundamentals, LiveMacroSnapshot, LiveMultiQuote, LiveNewsItem,
+    LiveSymbolMatch, MacroQuotePoint, WebFetchResult, WebSearchHit,
+    classify_instrument_asset_class, extract_readable_text_from_html, fetch_live_economic_calendar,
+    fetch_live_fundamentals, fetch_live_macro_snapshot, fetch_live_market_news,
+    fetch_live_multi_market_quotes, search_live_symbols, search_live_symbols_filtered,
+    web_fetch_url, web_search_live,
+};
 pub use stream::{
-    CoalescedStreamBatch, LiveStreamEvent, LiveStreamHandle, LiveStreamStats, LocalBookState,
-    StreamVenue, TradeBatchSummary, parse_bybit_stream_message, parse_kraken_v2_stream_message,
-    parse_okx_stream_message, start_live_ws_stream, start_multi_venue_ws_stream,
-    start_venue_ws_stream,
+    CoalescedStreamBatch, LiveStreamEvent, LiveStreamHandle, LiveStreamQuote, LiveStreamStats,
+    LocalBookState, MarketSession, StreamEvent, StreamVenue, TradeBatchSummary,
+    coinbase_product_id, is_binance_perp_instrument, parse_bybit_stream_message,
+    parse_coinbase_stream_message, parse_kraken_v2_stream_message, parse_okx_stream_message,
+    start_live_ws_stream, start_multi_venue_ws_stream, start_venue_ws_stream,
+};
+pub use ticker_hub::{
+    LiveTickerQuote, MarketTickerHub, TickerHubStats, parse_binance_mini_ticker_arr,
+    yahoo_pricing_to_ticker_quotes,
 };
 pub use updater::{
     AvailableRelease, DEFAULT_RELEASE_REPO, Sha256Hasher, UpdateStatus, check_github_release,
     default_updates_dir, download_and_verify_update, is_version_newer, launch_macos_update,
     launch_update_installer, launch_windows_installer, parse_github_release_json,
     parse_github_release_json_for_target, parse_sha256sums, sha256_file_hex, sha256_hex,
+};
+pub use yahoo_ws::{
+    YAHOO_WS_URLS, YahooPricingData, YahooWsHandle, decode_base64, decode_yahoo_pricing_protobuf,
+    decode_yahoo_ws_message, from_yahoo_ws_ticker, start_yahoo_ws, to_yahoo_ws_ticker,
 };
 
 use galer_liquidity::{LiquidityAggregator, PriceLevel, VenueBook};
@@ -250,7 +270,7 @@ pub fn quote_from_series(series: &BarSeries) -> Option<QuoteTick> {
     })
 }
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
     let dur = Duration::from_secs(timeout_secs.max(1));
     ureq::AgentBuilder::new()
         .timeout_connect(dur)
@@ -288,7 +308,7 @@ pub(crate) fn json_i64(val: &Value) -> Option<i64> {
     val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
 }
 
-fn percent_encode_query_value(raw: &str) -> String {
+pub(crate) fn percent_encode_query_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().saturating_mul(2));
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -312,14 +332,24 @@ fn percent_encode_query_value(raw: &str) -> String {
 }
 
 /// Returns `true` when `instrument` is a cryptocurrency pair (as opposed to TradFi equities,
-/// ETFs, FX, or commodities).
+/// ETFs, indices, FX, commodities, or bonds).
 pub fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
     let exchange = instrument.exchange_part().unwrap_or("");
     let symbol = instrument.symbol_part();
 
     if matches!(
         exchange,
-        "BINANCE" | "BINANCE.US" | "COINBASE" | "OKX" | "KRAKEN" | "BYBIT" | "HYPERLIQUID"
+        "BINANCE"
+            | "BINANCE_PERP"
+            | "BINANCE-PERP"
+            | "BINANCEF"
+            | "BINANCE_FUTURES"
+            | "BINANCE.US"
+            | "COINBASE"
+            | "OKX"
+            | "KRAKEN"
+            | "BYBIT"
+            | "HYPERLIQUID"
     ) {
         return true;
     }
@@ -328,12 +358,36 @@ pub fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
         exchange,
         "FX" | "FOREX"
             | "LMAX"
+            | "OANDA"
             | "COMMODITY"
             | "COMMODITIES"
             | "CME"
+            | "COMEX"
+            | "NYMEX"
+            | "CBOT"
             | "NASDAQ"
             | "NYSE"
+            | "AMEX"
+            | "ARCA"
+            | "BATS"
             | "EDGX"
+            | "IDX"
+            | "TSE"
+            | "LSE"
+            | "TSX"
+            | "HKEX"
+            | "XETR"
+            | "ASX"
+            | "NSE"
+            | "INDEX"
+            | "INDICES"
+            | "SP"
+            | "TVC"
+            | "BOND"
+            | "BONDS"
+            | "RATES"
+            | "TREASURY"
+            | "US"
             | "ECONOMICS"
             | "FRED"
     ) {
@@ -348,12 +402,47 @@ pub fn is_crypto_instrument(instrument: &InstrumentId) -> bool {
     }
     if matches!(
         symbol,
-        "EURUSD" | "GBPUSD" | "AUDUSD" | "NZDUSD" | "XAUUSD" | "XAGUSD"
+        "EURUSD"
+            | "GBPUSD"
+            | "USDJPY"
+            | "AUDUSD"
+            | "USDCAD"
+            | "USDCHF"
+            | "NZDUSD"
+            | "EURJPY"
+            | "GBPJPY"
+            | "USDIDR"
+            | "EURGBP"
+            | "XAUUSD"
+            | "XAGUSD"
+            | "WTI"
+            | "USOIL"
+            | "BRENT"
+            | "UKOIL"
+            | "NATGAS"
+            | "COPPER"
+            | "SPX"
+            | "NDX"
+            | "DJI"
+            | "VIX"
+            | "DXY"
+            | "RUT"
+            | "FTSE"
+            | "N225"
+            | "HSI"
+            | "US10Y"
+            | "US30Y"
+            | "US02Y"
+            | "US13W"
     ) {
         return false;
     }
 
-    symbol.ends_with("USDT") || symbol.ends_with("USD") || symbol.ends_with("USDC")
+    symbol.ends_with("USDT")
+        || symbol.ends_with("USDT.P")
+        || symbol.ends_with("USD")
+        || symbol.ends_with("USDC")
+        || symbol.ends_with("PERP")
 }
 
 /// Extracts `(base, quote)` for a crypto instrument while strictly preserving fiat `"USD"`,
@@ -364,10 +453,9 @@ pub(crate) fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
     } else {
         instrument.symbol_part()
     };
-    let cleaned = raw_sym
-        .trim()
-        .to_uppercase()
-        .replace(['-', '/', '_'], "");
+    let upper = raw_sym.trim().to_uppercase();
+    let without_dot_p = upper.strip_suffix(".P").unwrap_or(&upper);
+    let cleaned = without_dot_p.replace(['-', '/', '_'], "");
     let cleaned = cleaned.strip_suffix("PERP").unwrap_or(&cleaned).to_owned();
 
     let (raw_base, quote) = if let Some(base) = cleaned.strip_suffix("USDT")
@@ -398,6 +486,13 @@ pub(crate) fn crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
         raw_base
     };
     (base, quote)
+}
+
+/// Maps a crypto instrument to Coinbase Exchange's product ID while strictly preserving its
+/// exact quote currency (`BTC-USD` for fiat USD, `BTC-USDT` for USDT, `BTC-USDC` for USDC).
+pub fn normalize_coinbase_product_id(instrument: &InstrumentId) -> String {
+    let (base, quote) = crypto_base_quote(instrument);
+    format!("{base}-{quote}")
 }
 
 /// Returns the canonical quote currency for a crypto instrument (`"USDT"`, `"USDC"`, or `"USD"`).
@@ -445,7 +540,9 @@ fn kraken_result_quote_currency(pair_key: &str) -> Option<&'static str> {
     }
 }
 
-fn normalize_yahoo_symbol(instrument: &InstrumentId) -> String {
+/// Maps any GALER [`InstrumentId`] across Stocks, ETFs, Indices, Forex, Commodities, Bonds,
+/// and international tickers (e.g. `BBRI.JK`, `7203.T`, `BRK.B`) to its Yahoo Finance symbol.
+pub fn normalize_yahoo_symbol(instrument: &InstrumentId) -> String {
     let exchange = instrument.exchange_part().unwrap_or("");
     let raw_ticker = if is_asset_class_tag(instrument.symbol_part()) {
         exchange
@@ -453,24 +550,73 @@ fn normalize_yahoo_symbol(instrument: &InstrumentId) -> String {
         instrument.symbol_part()
     };
     let ticker = raw_ticker.trim().to_uppercase();
+    let fx_clean = ticker.replace(['/', '-'], "");
+
+    if matches!(exchange, "FX" | "FOREX" | "LMAX" | "OANDA")
+        && fx_clean.len() == 6
+        && fx_clean.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return format!("{fx_clean}=X");
+    }
+
     match ticker.as_str() {
-        "EURUSD" => "EURUSD=X".to_owned(),
-        "USDJPY" => "USDJPY=X".to_owned(),
-        "GBPUSD" => "GBPUSD=X".to_owned(),
-        "XAUUSD" => "GC=F".to_owned(),
-        "XAGUSD" => "SI=F".to_owned(),
-        "USOIL" => "CL=F".to_owned(),
-        "BRENT" | "UKOIL" => "BZ=F".to_owned(),
-        "NATGAS" => "NG=F".to_owned(),
+        // Major Indices
+        "SPX" | "GSPC" | "SP500" | "US500" => "^GSPC".to_owned(),
+        "NDX" | "NAS100" | "US100" => "^NDX".to_owned(),
+        "IXIC" | "COMP" => "^IXIC".to_owned(),
+        "DJI" | "US30" | "DJIA" => "^DJI".to_owned(),
+        "VIX" => "^VIX".to_owned(),
+        "DXY" | "USDX" => "DX-Y.NYB".to_owned(),
+        "RUT" | "US2000" => "^RUT".to_owned(),
+        "FTSE" | "UK100" => "^FTSE".to_owned(),
+        "N225" | "NI225" | "JP225" => "^N225".to_owned(),
+        "HSI" | "HK50" => "^HSI".to_owned(),
+        "DAX" | "GDAXI" | "DE40" => "^GDAXI".to_owned(),
+        "CAC40" | "FCHI" => "^FCHI".to_owned(),
+        "STOXX50E" | "EU50" => "^STOXX50E".to_owned(),
+        "JKSE" | "IHSG" => "^JKSE".to_owned(),
+        "KS11" | "KOSPI" => "^KS11".to_owned(),
+        "AXJO" | "ASX200" => "^AXJO".to_owned(),
+        "SENSEX" | "BSESN" => "^BSESN".to_owned(),
+        "NIFTY" | "NSEI" => "^NSEI".to_owned(),
+        // US Treasury Yields / Bonds
+        "US10Y" | "TNX" => "^TNX".to_owned(),
+        "US30Y" | "TYX" => "^TYX".to_owned(),
+        "US05Y" | "US5Y" | "FVX" => "^FVX".to_owned(),
+        "US13W" | "US3M" | "IRX" => "^IRX".to_owned(),
+        "US02Y" | "US2Y" | "2YY" => "2YY=F".to_owned(),
+        // Forex Majors & Crosses
+        "EURUSD" | "GBPUSD" | "USDJPY" | "AUDUSD" | "USDCAD" | "USDCHF" | "NZDUSD"
+        | "EURJPY" | "GBPJPY" | "USDIDR" | "EURGBP" | "AUDJPY" | "EURCHF" | "USDCNH"
+        | "USDCNY" | "USDSGD" | "USDHKD" | "USDKRW" | "USDINR" | "USDMXN" | "USDBRL"
+        | "USDTRY" | "USDZAR" => format!("{ticker}=X"),
+        // Commodities
+        "XAUUSD" | "GOLD" | "GC" => "GC=F".to_owned(),
+        "XAGUSD" | "SILVER" | "SI" => "SI=F".to_owned(),
+        "WTI" | "USOIL" | "CL" | "CRUDE" => "CL=F".to_owned(),
+        "BRENT" | "UKOIL" | "BZ" => "BZ=F".to_owned(),
+        "NATGAS" | "NG" => "NG=F".to_owned(),
+        "COPPER" | "HG" | "XCUUSD" => "HG=F".to_owned(),
+        "PLATINUM" | "XPTUSD" | "PL" => "PL=F".to_owned(),
+        "PALLADIUM" | "XPDUSD" | "PA" => "PA=F".to_owned(),
+        "CORN" | "ZC" => "ZC=F".to_owned(),
+        "WHEAT" | "ZW" => "ZW=F".to_owned(),
+        "SOYBEAN" | "ZS" => "ZS=F".to_owned(),
+        "COFFEE" | "KC" => "KC=F".to_owned(),
         _ => {
-            if matches!(exchange, "FX" | "FOREX" | "LMAX")
-                && ticker.len() == 6
-                && ticker.bytes().all(|b| b.is_ascii_alphabetic())
-            {
-                format!("{ticker}=X")
-            } else {
-                ticker.replace('.', "-")
+            if matches!(exchange, "INDEX" | "INDICES") && !ticker.starts_with('^') {
+                return format!("^{ticker}");
             }
+            // Convert US share-class dot suffixes (e.g. BRK.B -> BRK-B, BF.A -> BF-A)
+            // while preserving international exchange suffixes (e.g. BBRI.JK, 7203.T, VOD.L).
+            if let Some((lhs, rhs)) = ticker.split_once('.')
+                && matches!(rhs, "A" | "B" | "C")
+                && lhs.bytes().all(|b| b.is_ascii_alphabetic())
+                && matches!(exchange, "" | "NYSE" | "NASDAQ" | "AMEX" | "ARCA" | "BATS" | "EDGX")
+            {
+                return format!("{lhs}-{rhs}");
+            }
+            ticker
         }
     }
 }
@@ -885,7 +1031,7 @@ fn parse_yahoo_chart_json(
     BarSeries::from_bars(instrument.clone(), timeframe, trimmed)
 }
 
-fn get_json_with_agent(agent: &ureq::Agent, url: &str, label: &str) -> GalerResult<Value> {
+pub(crate) fn get_json_with_agent(agent: &ureq::Agent, url: &str, label: &str) -> GalerResult<Value> {
     let resp = agent
         .get(url)
         .set("Accept", "application/json")
@@ -893,6 +1039,136 @@ fn get_json_with_agent(agent: &ureq::Agent, url: &str, label: &str) -> GalerResu
         .map_err(|e| GalerError::Network(format!("{label} request failed: {e}")))?;
     resp.into_json::<Value>()
         .map_err(|e| GalerError::Network(format!("{label} json parse failed: {e}")))
+}
+
+fn select_coinbase_base_timeframe(target: Timeframe) -> (Timeframe, u32) {
+    const NATIVE: [Timeframe; 6] = [
+        Timeframe::D1,
+        Timeframe { seconds: 21_600 },
+        Timeframe::H1,
+        Timeframe::M15,
+        Timeframe::M5,
+        Timeframe::M1,
+    ];
+    for base in NATIVE {
+        if target.seconds == base.seconds {
+            return (base, 1);
+        }
+    }
+    for base in NATIVE {
+        if target.seconds > base.seconds && target.seconds.is_multiple_of(base.seconds) {
+            return (base, target.seconds / base.seconds);
+        }
+    }
+    (Timeframe::M1, 1)
+}
+
+/// Parses Coinbase Exchange REST candles (`[[time_sec, low, high, open, close, volume], ...]`,
+/// returned newest-first) into an ascending [`BarSeries`].
+fn parse_coinbase_candles_json(
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    payload: &Value,
+) -> GalerResult<BarSeries> {
+    let rows = payload
+        .as_array()
+        .ok_or_else(|| GalerError::Network("coinbase candles payload is not an array".to_owned()))?;
+    let mut bars = Vec::with_capacity(rows.len());
+    for row_val in rows.iter().rev() {
+        let Some(row) = row_val.as_array() else {
+            continue;
+        };
+        let Some(ts_sec) = row.first().and_then(json_i64) else {
+            continue;
+        };
+        let Some(low) = row.get(1).and_then(json_f64) else {
+            continue;
+        };
+        let Some(high) = row.get(2).and_then(json_f64) else {
+            continue;
+        };
+        let Some(open) = row.get(3).and_then(json_f64) else {
+            continue;
+        };
+        let Some(close) = row.get(4).and_then(json_f64) else {
+            continue;
+        };
+        let volume = row.get(5).and_then(json_f64).unwrap_or(0.0).max(0.0);
+        if open <= 0.0 || high <= 0.0 || low <= 0.0 || close <= 0.0 {
+            continue;
+        }
+        let safe_high = high.max(low).max(open).max(close);
+        let safe_low = low.min(high).min(open).min(close);
+        bars.push(Bar::new(
+            ts_sec.saturating_mul(1_000),
+            open,
+            safe_high,
+            safe_low,
+            close,
+            volume,
+        )?);
+    }
+    if bars.is_empty() {
+        return Err(GalerError::Network(
+            "coinbase candles produced zero valid bars".to_owned(),
+        ));
+    }
+    bars.sort_by_key(|b| b.time_ms);
+    BarSeries::from_bars(instrument.clone(), timeframe, bars)
+}
+
+fn fetch_coinbase_klines_with_agent(
+    agent: &ureq::Agent,
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    limit: usize,
+) -> GalerResult<BarSeries> {
+    let product_id = normalize_coinbase_product_id(instrument);
+    let (base_tf, factor) = select_coinbase_base_timeframe(timeframe);
+    let gran = base_tf.seconds;
+    let target_limit = limit.clamp(10, 300);
+    let url = format!(
+        "https://api.exchange.coinbase.com/products/{product_id}/candles?granularity={gran}"
+    );
+    let payload = get_json_with_agent(agent, &url, "coinbase candles")?;
+    let base_series = parse_coinbase_candles_json(instrument, base_tf, &payload)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        trim_series_tail(base_series, target_limit)
+    }
+}
+
+fn fetch_binance_fapi_klines_with_agent(
+    agent: &ureq::Agent,
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    limit: usize,
+) -> GalerResult<BarSeries> {
+    let symbol = normalize_binance_symbol(instrument);
+    let (base_tf, factor) = select_base_timeframe(timeframe);
+    let interval = binance_interval(base_tf);
+    let target_limit = limit.clamp(10, 1_000);
+    let fetch_limit = if factor > 1 {
+        target_limit
+            .saturating_mul(factor as usize)
+            .saturating_add(factor as usize)
+            .clamp(10, 1_000)
+    } else {
+        target_limit
+    };
+    let url = format!(
+        "https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={interval}&limit={fetch_limit}"
+    );
+    let payload = get_json_with_agent(agent, &url, "binance fapi klines")?;
+    let base_series = parse_binance_klines_json(instrument, base_tf, &payload)?;
+    if factor > 1 {
+        let resampled = resample_bar_series(&base_series, timeframe)?;
+        trim_series_tail(resampled, target_limit)
+    } else {
+        Ok(base_series)
+    }
 }
 
 fn fetch_binance_klines_with_agent(
@@ -995,12 +1271,18 @@ fn fetch_yahoo_klines_with_agent(
     limit: usize,
 ) -> GalerResult<BarSeries> {
     let yf_sym = normalize_yahoo_symbol(instrument);
+    let encoded_sym = percent_encode_query_value(&yf_sym);
     let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
     let (yf_iv, yf_range) = yahoo_interval_and_range(base_tf, factor);
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&range={yf_range}"
+    let url1 = format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&range={yf_range}&includePrePost=true"
     );
-    let payload = get_json_with_agent(agent, &url, "yahoo finance chart")?;
+    let payload = get_json_with_agent(agent, &url1, "yahoo finance chart").or_else(|_| {
+        let url2 = format!(
+            "https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&range={yf_range}&includePrePost=true"
+        );
+        get_json_with_agent(agent, &url2, "yahoo finance chart fallback")
+    })?;
     let target_limit = limit.clamp(10, 1_000);
     let parse_limit = if factor > 1 {
         target_limit
@@ -1026,6 +1308,18 @@ fn fetch_live_klines_with_source(
 ) -> GalerResult<(BarSeries, &'static str)> {
     let agent = http_agent(5);
     if is_crypto_instrument(instrument) {
+        if is_binance_perp_instrument(instrument)
+            && let Ok(series) =
+                fetch_binance_fapi_klines_with_agent(&agent, instrument, timeframe, limit)
+        {
+            return Ok((series, "Binance Futures"));
+        }
+        if instrument.exchange_part() == Some("COINBASE")
+            && let Ok(series) =
+                fetch_coinbase_klines_with_agent(&agent, instrument, timeframe, limit)
+        {
+            return Ok((series, "Coinbase"));
+        }
         let binance_err = match fetch_binance_klines_with_agent(&agent, instrument, timeframe, limit)
         {
             Ok(series) => return Ok((series, "Binance")),
@@ -1035,10 +1329,14 @@ fn fetch_live_klines_with_source(
             Ok(series) => return Ok((series, "OKX")),
             Err(e) => e,
         };
-        match fetch_bybit_klines_with_agent(&agent, instrument, timeframe, limit) {
-            Ok(series) => Ok((series, "Bybit")),
-            Err(bybit_err) => Err(GalerError::Network(format!(
-                "all crypto kline venues failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err})"
+        let bybit_err = match fetch_bybit_klines_with_agent(&agent, instrument, timeframe, limit) {
+            Ok(series) => return Ok((series, "Bybit")),
+            Err(e) => e,
+        };
+        match fetch_coinbase_klines_with_agent(&agent, instrument, timeframe, limit) {
+            Ok(series) => Ok((series, "Coinbase")),
+            Err(cb_err) => Err(GalerError::Network(format!(
+                "all crypto kline venues failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err}), coinbase=({cb_err})"
             ))),
         }
     } else {
@@ -1097,7 +1395,7 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
-fn days_in_month(year: i64, month: u32) -> u32 {
+pub(crate) fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -1113,7 +1411,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Converts a UTC civil date `(year, month, day)` to days since Unix epoch (`1970-01-01`).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400) as u64;
@@ -1122,6 +1420,28 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Formats UTC epoch milliseconds as ISO-8601 `"YYYY-MM-DDTHH:MM:SSZ"`.
+pub(crate) fn format_iso_utc_from_ms(ts_ms: i64) -> String {
+    let total_secs = ts_ms.div_euclid(1_000);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Parses an ISO UTC date/datetime string (`"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM"`,
@@ -1268,6 +1588,35 @@ fn select_bars_around_target(
     Ok(bars.get(start..end).unwrap_or(&bars).to_vec())
 }
 
+fn fetch_coinbase_older_candles_with_agent(
+    agent: &ureq::Agent,
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    before_ms: i64,
+    limit: usize,
+) -> GalerResult<Vec<Bar>> {
+    let product_id = normalize_coinbase_product_id(instrument);
+    let (base_tf, factor) = select_coinbase_base_timeframe(timeframe);
+    let gran = base_tf.seconds;
+    let max_base_bars = limit
+        .saturating_mul(factor.max(1) as usize)
+        .saturating_add(factor.max(1) as usize)
+        .clamp(10, 290) as i64;
+    let end_ms = before_ms.saturating_sub(1_000).max(1_000);
+    let span_ms = i64::from(gran)
+        .saturating_mul(1_000)
+        .saturating_mul(max_base_bars);
+    let start_ms = end_ms.saturating_sub(span_ms).max(0);
+    let iso_start = format_iso_utc_from_ms(start_ms);
+    let iso_end = format_iso_utc_from_ms(end_ms);
+    let url = format!(
+        "https://api.exchange.coinbase.com/products/{product_id}/candles?granularity={gran}&start={iso_start}&end={iso_end}"
+    );
+    let payload = get_json_with_agent(agent, &url, "coinbase older candles")?;
+    let base_series = parse_coinbase_candles_json(instrument, base_tf, &payload)?;
+    filter_and_resample_older_bars(&base_series, timeframe, before_ms, limit)
+}
+
 /// Fetches historical OHLCV candles centered around `target_ms` for TradingView Go-To Date
 /// navigation (`chart:goTo`), supporting custom timeframe resampling and multi-venue crypto/TradFi
 /// fallback.
@@ -1309,6 +1658,18 @@ pub fn fetch_candles_around(
         };
         let binance_sym = normalize_binance_symbol(instrument);
         let binance_iv = binance_interval(base_tf);
+        if is_binance_perp_instrument(instrument) {
+            let fapi_url = format!(
+                "https://fapi.binance.com/fapi/v1/klines?symbol={binance_sym}&interval={binance_iv}&startTime={window_start_ms}&endTime={window_end_ms}&limit={fetch_limit}"
+            );
+            if let Ok(bars) = get_json_with_agent(&agent, &fapi_url, "binance fapi around klines")
+                .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
+                .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
+                && !bars.is_empty()
+            {
+                return Ok(bars);
+            }
+        }
         let binance_url = format!(
             "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&startTime={window_start_ms}&endTime={window_end_ms}&limit={fetch_limit}"
         );
@@ -1367,6 +1728,7 @@ pub fn fetch_candles_around(
         }
     } else {
         let yf_sym = normalize_yahoo_symbol(instrument);
+        let encoded_sym = percent_encode_query_value(&yf_sym);
         let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
         let (yf_iv, _) = yahoo_interval_and_range(base_tf, factor);
         let target_sec = (target_ms / 1_000).max(60);
@@ -1389,10 +1751,17 @@ pub fn fetch_candles_around(
             .saturating_add(half_secs)
             .min(now_sec)
             .max(period1.saturating_add(60));
-        let url = format!(
-            "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&period1={period1}&period2={period2}"
+        let url1 = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&period1={period1}&period2={period2}&includePrePost=true"
         );
-        let payload = get_json_with_agent(&agent, &url, "yahoo finance around chart")?;
+        let payload = get_json_with_agent(&agent, &url1, "yahoo finance around chart").or_else(
+            |_| {
+                let url2 = format!(
+                    "https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&period1={period1}&period2={period2}&includePrePost=true"
+                );
+                get_json_with_agent(&agent, &url2, "yahoo finance around chart fallback")
+            },
+        )?;
         let parse_limit = target_limit
             .saturating_mul(factor.max(1) as usize)
             .saturating_add(factor.max(1) as usize)
@@ -1420,6 +1789,18 @@ pub fn fetch_older_candles(
     let end_ms = before_ms.saturating_sub(1);
 
     if is_crypto_instrument(instrument) {
+        if instrument.exchange_part() == Some("COINBASE")
+            && let Ok(bars) = fetch_coinbase_older_candles_with_agent(
+                &agent,
+                instrument,
+                timeframe,
+                before_ms,
+                target_limit,
+            )
+            && !bars.is_empty()
+        {
+            return Ok(bars);
+        }
         let (base_tf, factor) = select_base_timeframe(timeframe);
         let fetch_limit = if factor > 1 {
             target_limit
@@ -1431,6 +1812,18 @@ pub fn fetch_older_candles(
         };
         let binance_sym = normalize_binance_symbol(instrument);
         let binance_iv = binance_interval(base_tf);
+        if is_binance_perp_instrument(instrument) {
+            let fapi_url = format!(
+                "https://fapi.binance.com/fapi/v1/klines?symbol={binance_sym}&interval={binance_iv}&endTime={end_ms}&limit={fetch_limit}"
+            );
+            if let Ok(bars) = get_json_with_agent(&agent, &fapi_url, "binance fapi older klines")
+                .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
+                .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
+                && !bars.is_empty()
+            {
+                return Ok(bars);
+            }
+        }
         let binance_url = format!(
             "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={end_ms}&limit={fetch_limit}"
         );
@@ -1462,20 +1855,33 @@ pub fn fetch_older_candles(
         let bybit_url = format!(
             "https://api.bybit.com/v5/market/kline?category=spot&symbol={binance_sym}&interval={bybit_iv}&end={end_ms}&limit={fetch_limit}"
         );
-        match get_json_with_agent(&agent, &bybit_url, "bybit older klines")
+        let bybit_err = match get_json_with_agent(&agent, &bybit_url, "bybit older klines")
             .and_then(|v| parse_bybit_klines_json(instrument, base_tf, &v))
             .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
         {
+            Ok(bars) if !bars.is_empty() => return Ok(bars),
+            Ok(_) => GalerError::Network("bybit returned zero older bars".to_owned()),
+            Err(e) => e,
+        };
+
+        match fetch_coinbase_older_candles_with_agent(
+            &agent,
+            instrument,
+            timeframe,
+            before_ms,
+            target_limit,
+        ) {
             Ok(bars) if !bars.is_empty() => Ok(bars),
             Ok(_) => Err(GalerError::Network(format!(
                 "no older bars available before {before_ms} for {instrument}"
             ))),
-            Err(bybit_err) => Err(GalerError::Network(format!(
-                "older klines failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err})"
+            Err(cb_err) => Err(GalerError::Network(format!(
+                "older klines failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err}), coinbase=({cb_err})"
             ))),
         }
     } else {
         let yf_sym = normalize_yahoo_symbol(instrument);
+        let encoded_sym = percent_encode_query_value(&yf_sym);
         let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
         let (yf_iv, _) = yahoo_interval_and_range(base_tf, factor);
         let period2 = (end_ms / 1_000).max(60);
@@ -1492,10 +1898,17 @@ pub fn fetch_older_candles(
         };
         let span_secs = desired_span_secs.clamp(i64::from(timeframe.seconds).max(3_600), max_span_secs);
         let period1 = period2.saturating_sub(span_secs).max(0);
-        let url = format!(
-            "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&period1={period1}&period2={period2}"
+        let url1 = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&period1={period1}&period2={period2}&includePrePost=true"
         );
-        let payload = get_json_with_agent(&agent, &url, "yahoo finance older chart")?;
+        let payload = get_json_with_agent(&agent, &url1, "yahoo finance older chart").or_else(
+            |_| {
+                let url2 = format!(
+                    "https://query2.finance.yahoo.com/v8/finance/chart/{encoded_sym}?interval={yf_iv}&period1={period1}&period2={period2}&includePrePost=true"
+                );
+                get_json_with_agent(&agent, &url2, "yahoo finance older chart fallback")
+            },
+        )?;
         let parse_limit = target_limit
             .saturating_mul(factor.max(1) as usize)
             .saturating_add(factor.max(1) as usize)
@@ -2039,8 +2452,47 @@ fn parse_kraken_book_json(
     .with_quote_currency(returned_quote))
 }
 
-/// Fetches real live multi-venue L2 order books in parallel while keeping fiat `USD`, `USDT`,
-/// and `USDC` quote currencies strictly separated so USD and USDT books never cross under one instrument.
+fn parse_coinbase_book_json(
+    instrument: &InstrumentId,
+    payload: &Value,
+    max_levels: usize,
+    latency_ms: u32,
+    timestamp_ms: i64,
+) -> GalerResult<VenueBook> {
+    let bids_raw = payload
+        .get("bids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| GalerError::Network("coinbase book missing bids".to_owned()))?;
+    let asks_raw = payload
+        .get("asks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| GalerError::Network("coinbase book missing asks".to_owned()))?;
+    let cap = max_levels.clamp(1, 100);
+    let bids_slice = bids_raw.get(..cap.min(bids_raw.len())).unwrap_or(bids_raw);
+    let asks_slice = asks_raw.get(..cap.min(asks_raw.len())).unwrap_or(asks_raw);
+    let bids = parse_price_levels_array(bids_slice);
+    let asks = parse_price_levels_array(asks_slice);
+    if bids.is_empty() || asks.is_empty() {
+        return Err(GalerError::Network(
+            "coinbase book returned empty levels".to_owned(),
+        ));
+    }
+    let (_, exact_quote) = crypto_base_quote(instrument);
+    Ok(VenueBook::new(
+        VenueId::new("coinbase")?,
+        instrument.clone(),
+        bids,
+        asks,
+        4.5,
+        latency_ms,
+        timestamp_ms,
+    )?
+    .with_quote_currency(exact_quote))
+}
+
+/// Fetches real live multi-venue L2 order books in parallel across Binance, OKX, Bybit, Kraken,
+/// and Coinbase Exchange while keeping fiat `USD`, `USDT`, and `USDC` quote currencies strictly
+/// separated so USD and USDT books never cross under one instrument.
 pub fn fetch_live_multi_venue_books(
     instrument: &InstrumentId,
     levels: usize,
@@ -2056,8 +2508,9 @@ pub fn fetch_live_multi_venue_books(
     let binance_sym = normalize_binance_symbol(instrument);
     let okx_inst = normalize_okx_inst_id(instrument);
     let kraken_pair = normalize_kraken_pair(instrument);
+    let coinbase_product = normalize_coinbase_product_id(instrument);
 
-    let mut books = Vec::with_capacity(4);
+    let mut books = Vec::with_capacity(5);
     std::thread::scope(|scope| {
         let h_binance = include_stablecoin_venues.then(|| {
             scope.spawn(|| {
@@ -2101,8 +2554,20 @@ pub fn fetch_live_multi_venue_books(
             let payload = get_json_with_agent(&agent, &url, "kraken depth")?;
             parse_kraken_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
         }));
+        let h_coinbase = Some(scope.spawn(|| {
+            let started = Instant::now();
+            let agent = http_agent(4);
+            let url = format!(
+                "https://api.exchange.coinbase.com/products/{coinbase_product}/book?level=2"
+            );
+            let payload = get_json_with_agent(&agent, &url, "coinbase book")?;
+            parse_coinbase_book_json(instrument, &payload, lvl, elapsed_ms_u32(started), now_ms())
+        }));
 
-        for handle in [h_binance, h_okx, h_bybit, h_kraken].into_iter().flatten() {
+        for handle in [h_binance, h_okx, h_bybit, h_kraken, h_coinbase]
+            .into_iter()
+            .flatten()
+        {
             if let Ok(Ok(book)) = handle.join() {
                 books.push(book);
             }
@@ -2117,8 +2582,9 @@ pub fn fetch_live_multi_venue_books(
     Ok(books)
 }
 
-/// Fetches real live secondary-venue L2 books (OKX, Bybit, Kraken) matching the instrument's
-/// exact quote currency without re-fetching Binance when Binance is streaming over WebSocket.
+/// Fetches real live secondary-venue L2 books (OKX, Bybit, Kraken, Coinbase Exchange) matching
+/// the instrument's exact quote currency without re-fetching Binance when Binance is streaming
+/// over WebSocket.
 pub fn fetch_live_secondary_venue_books(
     instrument: &InstrumentId,
     levels: usize,
@@ -2132,8 +2598,9 @@ pub fn fetch_live_secondary_venue_books(
     let binance_sym = normalize_binance_symbol(instrument);
     let okx_inst = normalize_okx_inst_id(instrument);
     let kraken_pair = normalize_kraken_pair(instrument);
+    let coinbase_product = normalize_coinbase_product_id(instrument);
 
-    let mut books = Vec::with_capacity(3);
+    let mut books = Vec::with_capacity(4);
     std::thread::scope(|scope| {
         let h_okx = include_stablecoin_venues.then(|| {
             scope.spawn(|| {
@@ -2166,8 +2633,17 @@ pub fn fetch_live_secondary_venue_books(
             let payload = get_json_with_agent(&agent, &url, "kraken depth")?;
             parse_kraken_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
         }));
+        let h_coinbase = Some(scope.spawn(|| {
+            let started = Instant::now();
+            let agent = http_agent(3);
+            let url = format!(
+                "https://api.exchange.coinbase.com/products/{coinbase_product}/book?level=2"
+            );
+            let payload = get_json_with_agent(&agent, &url, "coinbase book")?;
+            parse_coinbase_book_json(instrument, &payload, lvl, elapsed_ms_u32(started), now_ms())
+        }));
 
-        for handle in [h_okx, h_bybit, h_kraken].into_iter().flatten() {
+        for handle in [h_okx, h_bybit, h_kraken, h_coinbase].into_iter().flatten() {
             if let Ok(Ok(book)) = handle.join() {
                 books.push(book);
             }
@@ -3083,6 +3559,9 @@ fn is_asset_class_tag(part: &str) -> bool {
             | "COMMODITIES"
             | "INDEX"
             | "INDICES"
+            | "BOND"
+            | "BONDS"
+            | "TREASURY"
             | "ECONOMICS"
             | "FRED"
     )
@@ -3103,19 +3582,29 @@ fn normalize_symbol_parts(raw: &str) -> (String, String, Option<AssetClass>) {
                 "CRYPTO" => Some(AssetClass::Crypto),
                 "STOCKS" | "STOCK" | "EQUITY" | "EQUITIES" => Some(AssetClass::Stocks),
                 "FOREX" | "FX" => Some(AssetClass::Forex),
-                "ETF" | "ETFS" | "INDEX" | "INDICES" => Some(AssetClass::Etfs),
+                "ETF" | "ETFS" | "INDEX" | "INDICES" | "BOND" | "BONDS" | "TREASURY" => {
+                    Some(AssetClass::Etfs)
+                }
                 "COMMODITY" | "COMMODITIES" => Some(AssetClass::Commodities),
                 _ => None,
             };
             return (left.to_owned(), left.to_owned(), class);
         }
         let class = match left {
-            "BINANCE" | "BINANCE.US" | "COINBASE" | "OKX" | "KRAKEN" | "BYBIT" | "HYPERLIQUID" => {
-                Some(AssetClass::Crypto)
+            "BINANCE"
+            | "BINANCE_PERP"
+            | "BINANCE.US"
+            | "COINBASE"
+            | "OKX"
+            | "KRAKEN"
+            | "BYBIT"
+            | "HYPERLIQUID" => Some(AssetClass::Crypto),
+            "NASDAQ" | "NYSE" | "AMEX" | "ARCA" | "BATS" | "EDGX" => Some(AssetClass::Stocks),
+            "FX" | "FOREX" | "LMAX" | "OANDA" => Some(AssetClass::Forex),
+            "COMMODITY" | "COMMODITIES" | "CME" | "COMEX" | "NYMEX" => {
+                Some(AssetClass::Commodities)
             }
-            "NASDAQ" | "NYSE" | "EDGX" => Some(AssetClass::Stocks),
-            "FX" | "LMAX" => Some(AssetClass::Forex),
-            "COMMODITY" | "CME" => Some(AssetClass::Commodities),
+            "INDEX" | "INDICES" | "BOND" | "BONDS" | "TREASURY" => Some(AssetClass::Etfs),
             _ => None,
         };
         return (trimmed.clone(), right.to_owned(), class);
@@ -3331,7 +3820,7 @@ fn yahoo_news_query_for_symbol(symbol: &str) -> String {
     ticker
 }
 
-fn format_relative_age(published_secs: i64, now_secs: i64) -> String {
+pub(crate) fn format_relative_age(published_secs: i64, now_secs: i64) -> String {
     let diff = now_secs.saturating_sub(published_secs).max(0);
     if diff < 60 {
         "just now".to_owned()
@@ -3344,7 +3833,7 @@ fn format_relative_age(published_secs: i64, now_secs: i64) -> String {
     }
 }
 
-fn classify_headline_sentiment(title: &str) -> &'static str {
+pub(crate) fn classify_headline_sentiment(title: &str) -> &'static str {
     let lower = title.to_lowercase();
     let mut bull: u32 = 0;
     let mut bear: u32 = 0;
@@ -5159,6 +5648,7 @@ mod tests {
                     LiveStreamEvent::Kline { .. } => klines += 1,
                     LiveStreamEvent::Trade { .. } => trades += 1,
                     LiveStreamEvent::Depth { .. } => depths += 1,
+                    LiveStreamEvent::LiveQuote { .. } => {}
                     LiveStreamEvent::Disconnected(reason) => {
                         eprintln!("[live-ws] disconnected/offline: {reason}");
                     }
@@ -5467,5 +5957,107 @@ mod tests {
         // `fetch_candles_around` rejects non-positive target_ms without network I/O
         assert!(fetch_candles_around(&btc, Timeframe::H1, 0, 50).is_err());
         assert!(fetch_candles_around(&btc, Timeframe::H1, -1000, 50).is_err());
+    }
+
+    #[test]
+    fn normalizes_all_six_tradingview_asset_classes_and_international_tickers() {
+        let cases = [
+            ("NASDAQ:PLTR", "PLTR"),
+            ("NYSE:BRK.B", "BRK-B"),
+            ("AMEX:SPY", "SPY"),
+            ("ARCA:GLD", "GLD"),
+            ("IDX:BBRI.JK", "BBRI.JK"),
+            ("TSE:7203.T", "7203.T"),
+            ("INDEX:SPX", "^GSPC"),
+            ("INDEX:NDX", "^NDX"),
+            ("INDEX:DJI", "^DJI"),
+            ("INDEX:VIX", "^VIX"),
+            ("INDEX:DXY", "DX-Y.NYB"),
+            ("INDEX:RUT", "^RUT"),
+            ("INDEX:FTSE", "^FTSE"),
+            ("INDEX:N225", "^N225"),
+            ("INDEX:HSI", "^HSI"),
+            ("FX:EURUSD", "EURUSD=X"),
+            ("FX:GBPUSD", "GBPUSD=X"),
+            ("FX:USDJPY", "USDJPY=X"),
+            ("FX:AUDUSD", "AUDUSD=X"),
+            ("FX:USDCAD", "USDCAD=X"),
+            ("FX:USDCHF", "USDCHF=X"),
+            ("FX:NZDUSD", "NZDUSD=X"),
+            ("FX:EURJPY", "EURJPY=X"),
+            ("FX:GBPJPY", "GBPJPY=X"),
+            ("FX:USDIDR", "USDIDR=X"),
+            ("COMMODITY:XAUUSD", "GC=F"),
+            ("COMMODITY:XAGUSD", "SI=F"),
+            ("COMMODITY:WTI", "CL=F"),
+            ("COMMODITY:BRENT", "BZ=F"),
+            ("COMMODITY:NATGAS", "NG=F"),
+            ("COMMODITY:COPPER", "HG=F"),
+            ("BOND:US10Y", "^TNX"),
+            ("BOND:US30Y", "^TYX"),
+            ("BOND:US02Y", "2YY=F"),
+            ("BOND:US13W", "^IRX"),
+        ];
+        for (raw, expected) in cases {
+            let inst = InstrumentId::new(raw).unwrap();
+            assert!(!is_crypto_instrument(&inst), "{raw} must not be classified as crypto");
+            assert_eq!(normalize_yahoo_symbol(&inst), expected, "mismatch for {raw}");
+        }
+
+        let perp = InstrumentId::new("BINANCE_PERP:BTCUSDT.P").unwrap();
+        assert!(is_crypto_instrument(&perp));
+        assert!(is_binance_perp_instrument(&perp));
+        assert_eq!(normalize_binance_symbol(&perp), "BTCUSDT");
+
+        let cb_usd = InstrumentId::new("COINBASE:BTCUSD").unwrap();
+        let bin_usdt = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        assert_eq!(normalize_coinbase_product_id(&cb_usd), "BTC-USD");
+        assert_eq!(normalize_coinbase_product_id(&bin_usdt), "BTC-USDT");
+    }
+
+    #[test]
+    fn parses_coinbase_candles_book_and_iso_utc_roundtrip() {
+        let cb_usd = InstrumentId::new("COINBASE:BTCUSD").unwrap();
+        let bin_usdt = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+
+        // Coinbase returns [time_sec, low, high, open, close, volume] newest-first
+        let candles_json = json!([
+            [1_700_000_900_i64, 47_050.0, 47_290.0, 47_180.0, 47_250.0, 27.5],
+            [1_700_000_000_i64, 47_000.0, 47_210.0, 47_100.0, 47_180.0, 42.2]
+        ]);
+        let series = parse_coinbase_candles_json(&cb_usd, Timeframe::M15, &candles_json).unwrap();
+        assert_eq!(series.len(), 2);
+        let b0 = series.get(0).unwrap();
+        assert_eq!(b0.time_ms, 1_700_000_000_000);
+        assert!((b0.open - 47_100.0).abs() < 1e-6);
+        assert!((b0.high - 47_210.0).abs() < 1e-6);
+        assert!((b0.low - 47_000.0).abs() < 1e-6);
+        assert!((b0.close - 47_180.0).abs() < 1e-6);
+        assert!((b0.volume - 42.2).abs() < 1e-6);
+
+        // Coinbase timeframe base divisor (4h -> 1h x 4)
+        assert_eq!(select_coinbase_base_timeframe(Timeframe::H4), (Timeframe::H1, 4));
+        assert_eq!(select_coinbase_base_timeframe(Timeframe::M15), (Timeframe::M15, 1));
+
+        // Coinbase L2 book preserves exact quote currency (USD vs USDT) & truncates levels
+        let book_json = json!({
+            "bids": [["47181.05", "0.50", 2], ["47180.00", "1.20", 1], ["47179.00", "2.00", 3]],
+            "asks": [["47182.00", "0.40", 1], ["47183.00", "0.80", 2], ["47184.00", "1.50", 1]]
+        });
+        let book_usd =
+            parse_coinbase_book_json(&cb_usd, &book_json, 2, 19, 1_700_000_000_000).unwrap();
+        assert_eq!(book_usd.venue.as_str(), "coinbase");
+        assert_eq!(book_usd.bids.len(), 2);
+        assert_eq!(book_usd.asks.len(), 2);
+        assert_eq!(book_usd.quote_currency.as_deref(), Some("USD"));
+
+        let book_usdt =
+            parse_coinbase_book_json(&bin_usdt, &book_json, 2, 19, 1_700_000_000_000).unwrap();
+        assert_eq!(book_usdt.quote_currency.as_deref(), Some("USDT"));
+
+        // ISO UTC roundtrip
+        let ts = parse_iso_timestamp_ms("2026-12-19T13:20:02Z").unwrap();
+        assert_eq!(format_iso_utc_from_ms(ts), "2026-12-19T13:20:02Z");
+        assert_eq!(format_iso_utc_from_ms(0), "1970-01-01T00:00:00Z");
     }
 }

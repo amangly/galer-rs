@@ -1,5 +1,14 @@
 pub mod commands;
 
+pub use galer_data::{
+    CryptoDerivativesSnapshot, LiveEconomicEvent, LiveFundamentals, LiveMacroSnapshot,
+    LiveMultiQuote, LiveNewsItem, LiveSymbolMatch, LiveTickerQuote, MacroQuotePoint, MarketSession,
+    WebFetchResult, WebSearchHit, classify_instrument_asset_class, fetch_crypto_derivatives,
+    fetch_live_economic_calendar, fetch_live_fundamentals, fetch_live_macro_snapshot,
+    fetch_live_market_news, fetch_live_multi_market_quotes, search_live_symbols,
+    search_live_symbols_filtered, web_fetch_url, web_search_live,
+};
+
 use galer_alerts::{AlertCondition, AlertEvent, AlertOptions, AlertStore};
 use galer_backtest::{BacktestConfig, BacktestResult, run_ema_crossover, run_pine_script};
 use galer_data::{
@@ -186,6 +195,59 @@ impl FeedStatus {
     }
 }
 
+/// Default multi-market Watchlist & Screener universe covering all 6 TradingView asset classes:
+/// Crypto, Stocks/ETFs, Indices, Forex, Commodities, and Bonds.
+pub const DEFAULT_MULTI_MARKET_WATCHLIST: &[&str] = &[
+    // Crypto
+    "BINANCE:BTCUSDT",
+    "BINANCE:ETHUSDT",
+    "BINANCE:SOLUSDT",
+    "BINANCE:BNBUSDT",
+    // Stocks & ETFs
+    "NASDAQ:NVDA",
+    "NASDAQ:AAPL",
+    "NASDAQ:TSLA",
+    "NYSE:SPY",
+    "NASDAQ:QQQ",
+    // Indices
+    "INDEX:SPX",
+    "INDEX:NDX",
+    "INDEX:DXY",
+    "INDEX:VIX",
+    // Forex
+    "FX:EURUSD",
+    "FX:GBPUSD",
+    "FX:USDJPY",
+    // Commodities
+    "COMMODITY:XAUUSD",
+    "COMMODITY:WTI",
+    // Bonds
+    "BOND:US10Y",
+];
+
+/// Builds the deduplicated default multi-market Watchlist / Screener universe across all 6 asset classes.
+pub fn default_multi_market_universe() -> Vec<InstrumentId> {
+    DEFAULT_MULTI_MARKET_WATCHLIST
+        .iter()
+        .filter_map(|raw| InstrumentId::new(*raw).ok())
+        .collect()
+}
+
+/// Real-time multi-market quote state for Watchlist, Screener, and Multi-Pane chart cells.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveQuoteState {
+    pub price: f64,
+    pub change_pct: f64,
+    pub volume_24h: f64,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub session: MarketSession,
+    pub venue: String,
+    pub updated_at_ms: i64,
+    /// Most recent tick price direction: `1` (up), `-1` (down), `0` (flat/initial).
+    pub last_tick_dir: i8,
+}
+
 /// Live engine state orchestrating all GALER pure-data domain crates.
 #[derive(Debug)]
 pub struct GalerEngine {
@@ -197,6 +259,7 @@ pub struct GalerEngine {
     pub router: SmartRouter,
     pub series_cache: BTreeMap<(String, u32), BarSeries>,
     pub quotes: BTreeMap<String, QuoteTick>,
+    pub live_quotes: BTreeMap<String, LiveQuoteState>,
     pub last_backtest: Option<BacktestResult>,
     pub saved_strategies: Vec<SavedStrategy>,
     pub cached_plans: BTreeMap<String, RoutePlan>,
@@ -210,7 +273,11 @@ pub struct GalerEngine {
     pub last_storage_warning: Option<String>,
     pub recent_trades: BTreeMap<String, Vec<Value>>,
     pub fired_alert_toasts: Vec<AlertEvent>,
-    pub live_news: BTreeMap<String, Vec<galer_data::TickerHeadline>>,
+    pub live_news: Vec<LiveNewsItem>,
+    pub live_calendar: Vec<LiveEconomicEvent>,
+    pub live_fundamentals: BTreeMap<String, LiveFundamentals>,
+    pub live_macro: Option<LiveMacroSnapshot>,
+    pub live_derivatives: BTreeMap<String, CryptoDerivativesSnapshot>,
     pub recent_fills: Vec<ExecutionReceipt>,
     live_depth_instruments: BTreeSet<String>,
     live_series_keys: BTreeSet<(String, u32)>,
@@ -225,7 +292,13 @@ pub struct GalerEngine {
 
 impl GalerEngine {
     pub fn new_seeded() -> GalerResult<Self> {
-        let workspace = WorkspaceDocument::default_seeded()?;
+        let mut workspace = WorkspaceDocument::default_seeded()?;
+        let multi_market_universe = default_multi_market_universe();
+        if let Some(core_wl) = workspace.watchlists.iter_mut().find(|w| w.id == "wl-core") {
+            core_wl.symbols = multi_market_universe.clone();
+        } else if let Some(first_wl) = workspace.watchlists.first_mut() {
+            first_wl.symbols = multi_market_universe.clone();
+        }
         // 2025-12-18 09:34:44 UTC (matches Vela reference session clock cleanly)
         let sim_clock_ms = 1_766_050_484_000_i64;
         let mut engine = Self {
@@ -237,6 +310,7 @@ impl GalerEngine {
             router: SmartRouter::new(RiskPolicy::default()),
             series_cache: BTreeMap::new(),
             quotes: BTreeMap::new(),
+            live_quotes: BTreeMap::new(),
             last_backtest: None,
             saved_strategies: Vec::new(),
             cached_plans: BTreeMap::new(),
@@ -250,7 +324,11 @@ impl GalerEngine {
             last_storage_warning: None,
             recent_trades: BTreeMap::new(),
             fired_alert_toasts: Vec::new(),
-            live_news: BTreeMap::new(),
+            live_news: Vec::new(),
+            live_calendar: Vec::new(),
+            live_fundamentals: BTreeMap::new(),
+            live_macro: None,
+            live_derivatives: BTreeMap::new(),
             recent_fills: Vec::new(),
             live_depth_instruments: BTreeSet::new(),
             live_series_keys: BTreeSet::new(),
@@ -263,25 +341,34 @@ impl GalerEngine {
             next_run_seq: 1,
         };
 
-        // Seed bars & quotes for the default symbol directory; seed crypto L2 books ONLY for crypto.
-        let dir = default_symbol_directory()?;
-        for sym in dir {
+        // Seed bars & quotes for the default symbol directory + full 6-asset-class universe;
+        // seed crypto L2 books ONLY for crypto instruments.
+        let mut seed_ids: Vec<InstrumentId> = default_symbol_directory()?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        for inst in multi_market_universe {
+            if !seed_ids.contains(&inst) {
+                seed_ids.push(inst);
+            }
+        }
+        for sym_id in seed_ids {
             let series =
-                generate_deterministic_series(&sym.id, Timeframe::M15, 240, engine.sim_clock_ms)?;
+                generate_deterministic_series(&sym_id, Timeframe::M15, 240, engine.sim_clock_ms)?;
             if let Some(q) = quote_from_series(&series) {
-                if is_crypto_instrument(&sym.id) {
+                if is_crypto_instrument(&sym_id) {
                     seed_multi_venue_liquidity(
                         &mut engine.liquidity,
-                        &sym.id,
+                        &sym_id,
                         q.last,
                         q.timestamp_ms,
                     )?;
                 }
-                engine.quotes.insert(sym.id.as_str().to_owned(), q);
+                engine.quotes.insert(sym_id.as_str().to_owned(), q);
             }
             engine
                 .series_cache
-                .insert((sym.id.as_str().to_owned(), Timeframe::M15.seconds), series);
+                .insert((sym_id.as_str().to_owned(), Timeframe::M15.seconds), series);
         }
 
         // Seed one initial alert rule and an initial backtest so panels are rich on first paint.
@@ -387,6 +474,174 @@ impl GalerEngine {
     pub fn active_series_is_live(&self) -> bool {
         self.active_symbol()
             .is_some_and(|sym| self.has_live_series(&sym, self.active_timeframe()))
+    }
+
+    /// Returns the most recent real-time [`LiveQuoteState`] for `symbol`, supporting exact canonical
+    /// keys (`NASDAQ:NVDA`, `BINANCE:BTCUSDT`) as well as bare ticker fallback (`NVDA`, `BTCUSDT`).
+    pub fn live_quote(&self, symbol: &str) -> Option<&LiveQuoteState> {
+        let trimmed = symbol.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(q) = self.live_quotes.get(&upper) {
+            return Some(q);
+        }
+        let target_sym = upper.split_once(':').map_or(upper.as_str(), |(_, s)| s);
+        self.live_quotes
+            .iter()
+            .find(|(k, _)| {
+                let k_sym = k.split_once(':').map_or(k.as_str(), |(_, s)| s);
+                k_sym.eq_ignore_ascii_case(target_sym)
+            })
+            .map(|(_, v)| v)
+    }
+
+    /// Replaces the cached live breaking market news feed (populated off-thread by UI or commands).
+    pub fn set_live_news(&mut self, items: Vec<LiveNewsItem>) {
+        self.live_news = items;
+    }
+
+    /// Returns all cached live breaking market news headlines (newest first).
+    pub fn live_news(&self) -> &[LiveNewsItem] {
+        &self.live_news
+    }
+
+    /// Returns cached live breaking news headlines matching `symbol` (by canonical ID or ticker),
+    /// sorted in feed order.
+    pub fn live_news_for_symbol(&self, symbol: &str) -> Vec<&LiveNewsItem> {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return self.live_news.iter().collect();
+        }
+        let short = upper.split_once(':').map_or(upper.as_str(), |(_, s)| s);
+        let base = short
+            .strip_suffix("USDT")
+            .or_else(|| short.strip_suffix("USDC"))
+            .or_else(|| short.strip_suffix("USD"))
+            .filter(|b| b.len() >= 2)
+            .unwrap_or(short);
+        self.live_news
+            .iter()
+            .filter(|item| {
+                item.symbols.iter().any(|s| {
+                    let su = s.trim().to_ascii_uppercase();
+                    su == upper || su == short || su == base || su.ends_with(&format!(":{short}"))
+                }) || item.title.to_ascii_uppercase().contains(short)
+                    || (base.len() >= 3 && item.title.to_ascii_uppercase().contains(base))
+            })
+            .collect()
+    }
+
+    /// Replaces the cached current-week macroeconomic calendar events (populated off-thread).
+    pub fn set_live_calendar(&mut self, events: Vec<LiveEconomicEvent>) {
+        self.live_calendar = events;
+    }
+
+    /// Returns all cached current-week macroeconomic calendar events.
+    pub fn live_calendar(&self) -> &[LiveEconomicEvent] {
+        &self.live_calendar
+    }
+
+    /// Caches live fundamentals for `symbol` (keyed by uppercase canonical instrument ID).
+    pub fn set_live_fundamentals(
+        &mut self,
+        symbol: impl Into<String>,
+        fundamentals: LiveFundamentals,
+    ) {
+        let key = symbol.into().trim().to_ascii_uppercase();
+        if !key.is_empty() {
+            self.live_fundamentals.insert(key, fundamentals);
+        }
+    }
+
+    /// Looks up cached live fundamentals for `symbol` (canonical key or ticker fallback).
+    pub fn live_fundamentals_for(&self, symbol: &str) -> Option<&LiveFundamentals> {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return None;
+        }
+        if let Some(f) = self.live_fundamentals.get(&upper) {
+            return Some(f);
+        }
+        let short = upper.split_once(':').map_or(upper.as_str(), |(_, s)| s);
+        self.live_fundamentals
+            .iter()
+            .find(|(k, _)| {
+                let ks = k.split_once(':').map_or(k.as_str(), |(_, s)| s);
+                ks.eq_ignore_ascii_case(short)
+            })
+            .map(|(_, v)| v)
+    }
+
+    /// Replaces the cached cross-asset macro regime snapshot (DXY, US10Y, VIX, BTC.D, Fear & Greed).
+    pub fn set_live_macro(&mut self, macro_snapshot: LiveMacroSnapshot) {
+        self.live_macro = Some(macro_snapshot);
+    }
+
+    /// Returns the cached cross-asset live macro snapshot, if available.
+    pub fn live_macro(&self) -> Option<&LiveMacroSnapshot> {
+        self.live_macro.as_ref()
+    }
+
+    /// Caches live crypto derivatives telemetry (funding rate, open interest, L/S ratio) for `symbol`.
+    pub fn set_live_derivatives(
+        &mut self,
+        symbol: impl Into<String>,
+        snapshot: CryptoDerivativesSnapshot,
+    ) {
+        let key = symbol.into().trim().to_ascii_uppercase();
+        if !key.is_empty() {
+            self.live_derivatives.insert(key, snapshot);
+        }
+    }
+
+    /// Looks up cached live crypto derivatives telemetry for `symbol` (canonical key or ticker fallback).
+    pub fn live_derivatives_for(&self, symbol: &str) -> Option<&CryptoDerivativesSnapshot> {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return None;
+        }
+        if let Some(d) = self.live_derivatives.get(&upper) {
+            return Some(d);
+        }
+        let short = upper.split_once(':').map_or(upper.as_str(), |(_, s)| s);
+        self.live_derivatives
+            .iter()
+            .find(|(k, _)| {
+                let ks = k.split_once(':').map_or(k.as_str(), |(_, s)| s);
+                ks.eq_ignore_ascii_case(short)
+            })
+            .map(|(_, v)| v)
+    }
+
+    /// Returns the deduplicated union of all instruments across every watchlist, every multi-pane
+    /// chart tab/cell, and the default 6-asset-class Screener universe.
+    pub fn all_watched_symbols(&self) -> Vec<InstrumentId> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push_unique = |inst: &InstrumentId| {
+            if seen.insert(inst.as_str().to_owned()) {
+                out.push(inst.clone());
+            }
+        };
+        for tab in &self.workspace.tabs {
+            for cell in &tab.cells {
+                push_unique(&cell.symbol);
+                for cmp in &cell.compares {
+                    push_unique(&cmp.symbol);
+                }
+            }
+        }
+        for wl in &self.workspace.watchlists {
+            for sym in &wl.symbols {
+                push_unique(sym);
+            }
+        }
+        for sym in default_multi_market_universe() {
+            push_unique(&sym);
+        }
+        out
     }
 
     /// Toggles an alert rule's active flag and marks engine storage dirty for immediate persistence.
@@ -1677,6 +1932,343 @@ impl GalerEngine {
             live_trades,
             source_label: snap.source_label,
         })
+    }
+
+    fn canonical_quote_alias(sym_part: &str) -> &str {
+        match sym_part {
+            "USOIL" => "WTI",
+            "UKOIL" => "BRENT",
+            "GOLD" => "XAUUSD",
+            "SILVER" => "XAGUSD",
+            "GSPC" => "SPX",
+            other => other,
+        }
+    }
+
+    fn matching_quote_targets(&self, incoming: &LiveTickerQuote) -> Vec<InstrumentId> {
+        let mut targets = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        let inc_key = incoming.instrument.as_str();
+        let inc_alt_key = incoming.symbol_key.trim().to_ascii_uppercase();
+        let inc_sym = incoming.instrument.symbol_part();
+        let inc_alias = Self::canonical_quote_alias(inc_sym);
+        let inc_is_crypto = is_crypto_instrument(&incoming.instrument);
+
+        let mut add_if_new = |inst: InstrumentId| {
+            if seen.insert(inst.as_str().to_owned()) {
+                targets.push(inst);
+            }
+        };
+        add_if_new(incoming.instrument.clone());
+        if !inc_alt_key.is_empty()
+            && inc_alt_key != inc_key
+            && let Ok(alt_inst) = InstrumentId::new(&inc_alt_key)
+        {
+            add_if_new(alt_inst);
+        }
+
+        let mut check_candidate = |cand: &InstrumentId| {
+            let ck = cand.as_str();
+            if ck == inc_key || ck == inc_alt_key.as_str() {
+                add_if_new(cand.clone());
+                return;
+            }
+            let cand_sym = cand.symbol_part();
+            let cand_alias = Self::canonical_quote_alias(cand_sym);
+            let cand_is_crypto = is_crypto_instrument(cand);
+            if cand_is_crypto != inc_is_crypto {
+                return;
+            }
+            if !cand_is_crypto {
+                // Match TradFi aliases (e.g. COMMODITY:USOIL <-> COMMODITY:WTI, bare NVDA <-> NASDAQ:NVDA).
+                if cand_alias.eq_ignore_ascii_case(inc_alias)
+                    && (cand.exchange_part().is_none()
+                        || incoming.instrument.exchange_part().is_none()
+                        || cand.exchange_part() == incoming.instrument.exchange_part())
+                {
+                    add_if_new(cand.clone());
+                }
+            } else if (cand.exchange_part().is_none()
+                || incoming.instrument.exchange_part().is_none())
+                && cand_sym.eq_ignore_ascii_case(inc_sym)
+            {
+                add_if_new(cand.clone());
+            }
+        };
+
+        for tab in &self.workspace.tabs {
+            for cell in &tab.cells {
+                check_candidate(&cell.symbol);
+                for cmp in &cell.compares {
+                    check_candidate(&cmp.symbol);
+                }
+            }
+        }
+        for wl in &self.workspace.watchlists {
+            for sym in &wl.symbols {
+                check_candidate(sym);
+            }
+        }
+        for key in self.quotes.keys() {
+            if let Ok(cand) = InstrumentId::new(key) {
+                check_candidate(&cand);
+            }
+        }
+        targets
+    }
+
+    /// Ingests real-time multi-market ticker quotes from `MarketTickerHub` (Binance `!miniTicker@arr`
+    /// + Yahoo Live Protobuf WS) or REST batch hydration across ALL 6 asset classes:
+    /// - Updates `live_quotes` and `quotes` for every matching Watchlist, Screener, and Multi-Pane symbol.
+    /// - Updates the live forming candle (OHLC + volume delta + timeframe bucket rollover) for EVERY
+    ///   visible chart pane (active AND secondary `2x2`/`1x2`/`3x1` grid cells) whose symbol matches.
+    /// - Evaluates active price alerts (preserving per-bar edge-crossing deduplication) and open paper
+    ///   SL/TP/limit/trailing orders at the live tick price, and transitions `FeedStatus::Live` cleanly.
+    pub fn ingest_live_ticker_quotes(
+        &mut self,
+        quotes: &[LiveTickerQuote],
+    ) -> (Vec<AlertEvent>, Vec<ExecutionReceipt>) {
+        if quotes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        // Snapshot visible chart cells on the active tab so active + secondary multi-pane cells
+        // all update their forming candles live on matching ticks.
+        let visible_cells: Vec<(InstrumentId, Timeframe)> = self
+            .workspace
+            .active_tab()
+            .map(|tab| {
+                tab.cells
+                    .iter()
+                    .map(|c| (c.symbol.clone(), c.timeframe))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut all_fired: Vec<AlertEvent> = Vec::new();
+        let mut all_fills: Vec<ExecutionReceipt> = Vec::new();
+        let mut any_valid = false;
+        let mut last_venue_label: Option<String> = None;
+
+        for q in quotes {
+            if !q.price.is_finite() || q.price <= 0.0 {
+                continue;
+            }
+            any_valid = true;
+            if !q.venue.trim().is_empty() {
+                last_venue_label = Some(q.venue.clone());
+            }
+
+            let ts_ms = if q.ts_ms > 0 {
+                q.ts_ms
+            } else {
+                self.sim_clock_ms
+            };
+            let clean_change_pct = if q.change_pct.is_finite() {
+                q.change_pct
+            } else {
+                0.0
+            };
+            let clean_vol = if q.volume.is_finite() && q.volume >= 0.0 {
+                q.volume
+            } else {
+                0.0
+            };
+            let valid_bid = q.bid.filter(|b| b.is_finite() && *b > 0.0);
+            let valid_ask = q
+                .ask
+                .filter(|a| a.is_finite() && *a > 0.0 && valid_bid.is_none_or(|b| *a >= b));
+
+            let targets = self.matching_quote_targets(q);
+
+            for inst in &targets {
+                let inst_key = inst.as_str().to_owned();
+                let (prev_price, prev_dir, prev_vol) =
+                    if let Some(prev) = self.live_quotes.get(&inst_key) {
+                        (Some(prev.price), prev.last_tick_dir, prev.volume_24h)
+                    } else if let Some(prev_q) = self.quotes.get(&inst_key) {
+                        (Some(prev_q.last), 0_i8, 0.0)
+                    } else {
+                        (None, 0_i8, 0.0)
+                    };
+
+                let last_tick_dir = match prev_price {
+                    Some(prev) if q.price > prev + 1e-12 => 1_i8,
+                    Some(prev) if q.price < prev - 1e-12 => -1_i8,
+                    Some(_) => prev_dir,
+                    None => 0_i8,
+                };
+                let vol_delta = if prev_vol > 0.0 && clean_vol > prev_vol {
+                    clean_vol - prev_vol
+                } else {
+                    0.0
+                };
+
+                let (eff_bid, eff_ask) = match (valid_bid, valid_ask) {
+                    (Some(b), Some(a)) => (b, a),
+                    _ => {
+                        if let Ok(nbbo) = self.liquidity.nbbo(inst)
+                            && !nbbo.is_crossed
+                            && (nbbo.mid_price - q.price).abs() / q.price <= 0.01
+                        {
+                            (nbbo.best_bid, nbbo.best_ask)
+                        } else {
+                            let half = (q.price * 0.0001).max(1e-8);
+                            ((q.price - half).max(0.0), q.price + half)
+                        }
+                    }
+                };
+
+                self.live_quotes.insert(
+                    inst_key.clone(),
+                    LiveQuoteState {
+                        price: q.price,
+                        change_pct: clean_change_pct,
+                        volume_24h: clean_vol,
+                        bid: valid_bid.or(Some(eff_bid)),
+                        ask: valid_ask.or(Some(eff_ask)),
+                        session: q.session,
+                        venue: q.venue.clone(),
+                        updated_at_ms: ts_ms,
+                        last_tick_dir,
+                    },
+                );
+                self.quotes.insert(
+                    inst_key.clone(),
+                    QuoteTick {
+                        id: inst.clone(),
+                        last: q.price,
+                        bid: eff_bid,
+                        ask: eff_ask,
+                        change_pct: clean_change_pct,
+                        volume_24h: clean_vol,
+                        timestamp_ms: ts_ms,
+                    },
+                );
+
+                // Update forming candle for EVERY visible chart cell (active OR secondary grid pane)
+                // whose symbol matches this real-time tick.
+                let mut updated_tfs = BTreeSet::new();
+                for (cell_sym, cell_tf) in &visible_cells {
+                    if cell_sym != inst || !updated_tfs.insert(cell_tf.seconds) {
+                        continue;
+                    }
+                    let series_key = (inst_key.clone(), cell_tf.seconds);
+                    let tf_ms = i64::from(cell_tf.seconds).saturating_mul(1_000).max(1_000);
+                    let bucket_ms = ts_ms - ts_ms.rem_euclid(tf_ms);
+                    let series_was_live = self.live_series_keys.contains(&series_key);
+
+                    let mut candle_updated = false;
+                    if let Some(series) = self.series_cache.get_mut(&series_key) {
+                        if let Some(last) = series.last() {
+                            if bucket_ms > last.time_ms {
+                                let gap = bucket_ms - last.time_ms;
+                                if gap <= tf_ms.saturating_mul(4) {
+                                    let open = last.close;
+                                    let hi = open.max(q.price);
+                                    let lo = open.min(q.price);
+                                    if let Ok(next_bar) =
+                                        Bar::new(bucket_ms, open, hi, lo, q.price, vol_delta)
+                                    {
+                                        let _ = series.push(next_bar);
+                                        candle_updated = true;
+                                    }
+                                } else if series_was_live {
+                                    // Session gap open on an already-live TradFi / FX / Index series
+                                    if let Ok(next_bar) =
+                                        Bar::new(bucket_ms, q.price, q.price, q.price, q.price, vol_delta)
+                                    {
+                                        let _ = series.push(next_bar);
+                                        candle_updated = true;
+                                    }
+                                }
+                            } else if bucket_ms >= last.time_ms.saturating_sub(tf_ms) {
+                                let hi = last.high.max(q.price);
+                                let lo = last.low.min(q.price);
+                                let next_vol = (last.volume + vol_delta).max(0.0);
+                                if let Ok(updated) =
+                                    Bar::new(last.time_ms, last.open, hi, lo, q.price, next_vol)
+                                {
+                                    let _ = series.push(updated);
+                                    candle_updated = true;
+                                }
+                            }
+                        } else if let Ok(opened) =
+                            Bar::new(bucket_ms, q.price, q.price, q.price, q.price, vol_delta)
+                        {
+                            let _ = series.push(opened);
+                            candle_updated = true;
+                        }
+                    }
+
+                    if candle_updated {
+                        self.live_series_keys.insert(series_key.clone());
+                        if !self.alerts.rules.is_empty()
+                            && let Some(series) = self.series_cache.get(&series_key)
+                        {
+                            let fired = self
+                                .alerts
+                                .evaluate_series_with_options(series, false, ts_ms);
+                            if !fired.is_empty() {
+                                self.storage_dirty = true;
+                                self.push_alert_toasts(&fired);
+                                all_fired.extend(fired);
+                            }
+                        }
+                    }
+                }
+
+                // Evaluate resting paper limit/stop/trailing orders & open position SL/TP brackets.
+                let has_open_exposure = self
+                    .router
+                    .positions
+                    .get(&inst_key)
+                    .is_some_and(|p| p.net_qty.abs() > 1e-12)
+                    || self
+                        .router
+                        .pending_orders
+                        .iter()
+                        .any(|o| o.instrument == *inst);
+                if has_open_exposure {
+                    let fills =
+                        self.router
+                            .evaluate_live_price(&self.liquidity, inst, q.price, ts_ms);
+                    if !fills.is_empty() {
+                        self.storage_dirty = true;
+                        self.push_recent_fills(&fills);
+                        all_fills.extend(fills);
+                    }
+                }
+            }
+        }
+
+        if any_valid {
+            if self.is_offline_feed() {
+                let venue_txt = last_venue_label
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or("Multi-Market");
+                self.live_feed_source = format!("WS · {venue_txt} Live");
+            }
+            self.feed_status = FeedStatus::Live;
+        }
+
+        (all_fired, all_fills)
+    }
+
+    /// Convenience bridge ingesting batch REST [`LiveMultiQuote`] responses through
+    /// [`GalerEngine::ingest_live_ticker_quotes`].
+    pub fn ingest_live_multi_quotes(
+        &mut self,
+        quotes: &[LiveMultiQuote],
+    ) -> (Vec<AlertEvent>, Vec<ExecutionReceipt>) {
+        let converted: Vec<LiveTickerQuote> = quotes
+            .iter()
+            .filter(|q| q.price.is_finite() && q.price > 0.0)
+            .map(LiveMultiQuote::to_live_ticker_quote)
+            .collect();
+        self.ingest_live_ticker_quotes(&converted)
     }
 
     /// Unified engine command dispatcher shared by GPUI, REST/WS server, CLI, and MCP.
@@ -4478,6 +5070,190 @@ impl GalerEngine {
                 self.storage_dirty = true;
                 Ok(json!({ "ok": true, "len": self.workspace.pine_script_source.len() }))
             }
+            "markets:refreshQuotes" => {
+                let fetch_live = payload
+                    .get("fetch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let requested: Vec<InstrumentId> = if let Some(arr) =
+                    payload.get("symbols").and_then(Value::as_array)
+                {
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Some(raw) = item.as_str() {
+                            parsed.push(InstrumentId::new(raw)?);
+                        }
+                    }
+                    parsed
+                } else {
+                    self.all_watched_symbols()
+                };
+
+                let mut fetched_count = 0_usize;
+                if fetch_live && !requested.is_empty() {
+                    let live_batch = fetch_live_multi_market_quotes(&requested);
+                    fetched_count = live_batch.len();
+                    let _ = self.ingest_live_multi_quotes(&live_batch);
+                }
+
+                let live_quotes_out: BTreeMap<String, &LiveQuoteState> = requested
+                    .iter()
+                    .filter_map(|inst| {
+                        self.live_quote(inst.as_str())
+                            .map(|q| (inst.as_str().to_owned(), q))
+                    })
+                    .collect();
+                let quotes_out: BTreeMap<String, &QuoteTick> = requested
+                    .iter()
+                    .filter_map(|inst| {
+                        self.quotes
+                            .get(inst.as_str())
+                            .map(|q| (inst.as_str().to_owned(), q))
+                    })
+                    .collect();
+
+                Ok(json!({
+                    "ok": true,
+                    "fetched": fetch_live,
+                    "fetchedCount": fetched_count,
+                    "watchedCount": requested.len(),
+                    "liveCount": live_quotes_out.len(),
+                    "feedStatus": self.feed_status,
+                    "liveQuotes": live_quotes_out,
+                    "quotes": quotes_out,
+                }))
+            }
+            "markets:news" => {
+                let sym_filter = payload
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let limit = payload
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 50) as usize;
+                let fetch_live = payload
+                    .get("fetch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if fetch_live {
+                    let fetched = fetch_live_market_news(sym_filter.as_deref(), limit);
+                    if !fetched.is_empty() {
+                        self.live_news = fetched;
+                    }
+                }
+
+                let items: Vec<&LiveNewsItem> = match sym_filter.as_deref() {
+                    Some(sym) => {
+                        let matched = self.live_news_for_symbol(sym);
+                        if matched.is_empty() {
+                            self.live_news.iter().take(limit).collect()
+                        } else {
+                            matched.into_iter().take(limit).collect()
+                        }
+                    }
+                    None => self.live_news.iter().take(limit).collect(),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "symbol": sym_filter,
+                    "fetched": fetch_live,
+                    "count": items.len(),
+                    "items": items,
+                }))
+            }
+            "markets:calendar" => {
+                let impact_filter = payload
+                    .get("impact")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && s != "all");
+                let country_filter = payload
+                    .get("country")
+                    .or_else(|| payload.get("currency"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty() && s != "ALL");
+                let fetch_live = payload
+                    .get("fetch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if fetch_live {
+                    let fetched = fetch_live_economic_calendar();
+                    if !fetched.is_empty() {
+                        self.live_calendar = fetched;
+                    }
+                }
+
+                let events: Vec<&LiveEconomicEvent> = self
+                    .live_calendar
+                    .iter()
+                    .filter(|ev| {
+                        impact_filter
+                            .as_deref()
+                            .is_none_or(|imp| ev.impact.eq_ignore_ascii_case(imp))
+                            && country_filter
+                                .as_deref()
+                                .is_none_or(|cc| ev.country.eq_ignore_ascii_case(cc))
+                    })
+                    .collect();
+                let high_impact_count = events
+                    .iter()
+                    .filter(|ev| ev.impact.eq_ignore_ascii_case("high"))
+                    .count();
+                Ok(json!({
+                    "ok": true,
+                    "fetched": fetch_live,
+                    "count": events.len(),
+                    "highImpactCount": high_impact_count,
+                    "events": events,
+                }))
+            }
+            "markets:fundamentals" => {
+                let sym = payload
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .map(InstrumentId::new)
+                    .transpose()?
+                    .or_else(|| self.active_symbol())
+                    .ok_or_else(|| GalerError::NotFound("no active symbol".to_owned()))?;
+                let fetch_live = payload
+                    .get("fetch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if fetch_live {
+                    let fund = fetch_live_fundamentals(&sym);
+                    self.live_fundamentals
+                        .insert(sym.as_str().to_owned(), fund);
+                    let macro_snap = fetch_live_macro_snapshot();
+                    self.live_macro = Some(macro_snap);
+                    if is_crypto_instrument(&sym) {
+                        let deriv = fetch_crypto_derivatives(sym.as_str());
+                        self.live_derivatives
+                            .insert(sym.as_str().to_owned(), deriv);
+                    }
+                }
+
+                let fundamentals = self.live_fundamentals_for(sym.as_str()).cloned();
+                let derivatives = self.live_derivatives_for(sym.as_str()).cloned();
+                let live_quote = self.live_quote(sym.as_str()).cloned();
+                Ok(json!({
+                    "ok": true,
+                    "symbol": sym.as_str(),
+                    "assetClass": classify_instrument_asset_class(&sym),
+                    "fetched": fetch_live,
+                    "fundamentals": fundamentals,
+                    "macro": self.live_macro,
+                    "derivatives": derivatives,
+                    "liveQuote": live_quote,
+                }))
+            }
             other => Err(GalerError::CommandUnknown(other.to_owned())),
         }
     }
@@ -5919,5 +6695,317 @@ mod tests {
 
         // Missing both timestampMs and barIndex errors cleanly
         assert!(engine.dispatch("replay:startAt", json!({})).is_err());
+    }
+
+    #[test]
+    fn default_watchlist_spans_all_6_tradingview_asset_classes() {
+        let engine = GalerEngine::new_seeded().unwrap();
+        let wl = engine.workspace.active_watchlist().unwrap();
+        let syms: Vec<&str> = wl.symbols.iter().map(InstrumentId::as_str).collect();
+        for expected in [
+            "BINANCE:BTCUSDT",
+            "BINANCE:ETHUSDT",
+            "BINANCE:SOLUSDT",
+            "BINANCE:BNBUSDT",
+            "NASDAQ:NVDA",
+            "NASDAQ:AAPL",
+            "NASDAQ:TSLA",
+            "NYSE:SPY",
+            "NASDAQ:QQQ",
+            "INDEX:SPX",
+            "INDEX:NDX",
+            "INDEX:DXY",
+            "INDEX:VIX",
+            "FX:EURUSD",
+            "FX:GBPUSD",
+            "FX:USDJPY",
+            "COMMODITY:XAUUSD",
+            "COMMODITY:WTI",
+            "BOND:US10Y",
+        ] {
+            assert!(
+                syms.contains(&expected),
+                "default watchlist missing {expected}"
+            );
+            assert!(
+                engine.quotes.contains_key(expected),
+                "default seeded quotes missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_live_ticker_quotes_updates_all_panes_watchlist_alerts_and_paper_orders() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        // Switch to 2x2 grid: BTCUSDT (cell 0), ETHUSDT (cell 1), NVDA (cell 2), EURUSD (cell 3)
+        engine
+            .dispatch("chart:setLayout", json!({ "layout": "2x2" }))
+            .unwrap();
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+        let eurusd = InstrumentId::new("FX:EURUSD").unwrap();
+        let fresh_sym = InstrumentId::new("NASDAQ:AMD").unwrap();
+        let tf = Timeframe::M15;
+        let tf_ms = i64::from(tf.seconds) * 1_000;
+
+        let nvda_bar0 = engine.ensure_series(&nvda, tf).unwrap().last().unwrap();
+        let nvda_len0 = engine.ensure_series(&nvda, tf).unwrap().len();
+        let eur_bar0 = engine.ensure_series(&eurusd, tf).unwrap().last().unwrap();
+
+        // Register a recurring alert on secondary pane NASDAQ:NVDA & a resting limit buy
+        engine.alerts.rules.clear();
+        engine
+            .dispatch(
+                "alerts:create",
+                json!({
+                    "symbol": "NASDAQ:NVDA",
+                    "condition": "price-above",
+                    "price": nvda_bar0.high + 5.0,
+                    "title": "NVDA Secondary Pane Breakout",
+                    "fireOnce": false
+                }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "router:executePaper",
+                json!({
+                    "symbol": "NASDAQ:NVDA",
+                    "side": "buy",
+                    "quantity": 10.0,
+                    "orderType": "limit",
+                    "limitPrice": nvda_bar0.high + 10.0,
+                    "stopLoss": nvda_bar0.low,
+                    "takeProfit": nvda_bar0.high + 30.0
+                }),
+            )
+            .unwrap();
+
+        let tick_px = nvda_bar0.high + 7.5;
+        let eur_px = eur_bar0.close + 0.0045;
+        let quotes = vec![
+            LiveTickerQuote {
+                instrument: nvda.clone(),
+                symbol_key: nvda.as_str().to_owned(),
+                price: tick_px,
+                change_pct: 4.25,
+                volume: 42_500_000.0,
+                bid: Some(tick_px - 0.02),
+                ask: Some(tick_px + 0.02),
+                session: MarketSession::Regular,
+                venue: "nasdaq".to_owned(),
+                ts_ms: nvda_bar0.time_ms + 2_000,
+            },
+            LiveTickerQuote {
+                instrument: eurusd.clone(),
+                symbol_key: eurusd.as_str().to_owned(),
+                price: eur_px,
+                change_pct: 0.42,
+                volume: 120_000.0,
+                bid: Some(eur_px - 0.0001),
+                ask: Some(eur_px + 0.0001),
+                session: MarketSession::Regular,
+                venue: "yahoo".to_owned(),
+                ts_ms: eur_bar0.time_ms + 2_000,
+            },
+            LiveTickerQuote {
+                instrument: fresh_sym.clone(),
+                symbol_key: fresh_sym.as_str().to_owned(),
+                price: 164.35,
+                change_pct: 2.15,
+                volume: 18_200_000.0,
+                bid: Some(164.34),
+                ask: Some(164.36),
+                session: MarketSession::PreMarket,
+                venue: "nasdaq".to_owned(),
+                ts_ms: nvda_bar0.time_ms + 2_000,
+            },
+        ];
+
+        let (fired1, fills1) = engine.ingest_live_ticker_quotes(&quotes);
+        assert_eq!(engine.feed_status(), FeedStatus::Live);
+        assert_eq!(fired1.len(), 1, "secondary pane alert must fire once");
+        assert_eq!(fills1.len(), 1, "resting NVDA limit buy must fill on live tick");
+
+        // Verify secondary panes updated their forming candles in-place
+        let nvda_after = engine.ensure_series(&nvda, tf).unwrap().last().unwrap();
+        assert_eq!(engine.ensure_series(&nvda, tf).unwrap().len(), nvda_len0);
+        assert!((nvda_after.close - tick_px).abs() < 1e-6);
+        assert!((nvda_after.high - tick_px).abs() < 1e-6);
+        let eur_after = engine.ensure_series(&eurusd, tf).unwrap().last().unwrap();
+        assert!((eur_after.close - eur_px).abs() < 1e-6);
+
+        // Verify freshly added symbol AMD is live (never stuck at 100.0)
+        let amd_q = engine.live_quote("NASDAQ:AMD").unwrap();
+        assert!((amd_q.price - 164.35).abs() < 1e-6);
+        assert_eq!(amd_q.session, MarketSession::PreMarket);
+        assert_eq!(engine.live_quote("NASDAQ:NVDA").unwrap().last_tick_dir, 1);
+
+        // Repeated tick on same bar must NOT spam duplicate alerts (edge-crossing dedupe!)
+        let (fired_dup, _) = engine.ingest_live_ticker_quotes(&[LiveTickerQuote {
+            instrument: nvda.clone(),
+            symbol_key: nvda.as_str().to_owned(),
+            price: tick_px - 0.5,
+            change_pct: 4.10,
+            volume: 42_505_000.0,
+            bid: None,
+            ask: None,
+            session: MarketSession::Regular,
+            venue: "nasdaq".to_owned(),
+            ts_ms: nvda_bar0.time_ms + 4_000,
+        }]);
+        assert!(fired_dup.is_empty(), "same-bar repeat must not spam alerts");
+        assert_eq!(engine.live_quote("NASDAQ:NVDA").unwrap().last_tick_dir, -1);
+
+        // Tick in next 15m bucket rolls seamlessly into a new live candle!
+        let next_ts = ((nvda_bar0.time_ms / tf_ms) + 1) * tf_ms + 500;
+        let _ = engine.ingest_live_ticker_quotes(&[LiveTickerQuote {
+            instrument: nvda.clone(),
+            symbol_key: nvda.as_str().to_owned(),
+            price: tick_px + 2.0,
+            change_pct: 4.9,
+            volume: 42_600_000.0,
+            bid: None,
+            ask: None,
+            session: MarketSession::Regular,
+            venue: "nasdaq".to_owned(),
+            ts_ms: next_ts,
+        }]);
+        assert_eq!(engine.ensure_series(&nvda, tf).unwrap().len(), nvda_len0 + 1);
+    }
+
+    #[test]
+    fn live_market_caches_and_four_markets_commands_dispatch_cleanly() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+
+        engine.set_live_news(vec![LiveNewsItem {
+            id: "news-1".to_owned(),
+            title: "NVDA data center revenue surges on Blackwell demand".to_owned(),
+            source: "Yahoo Finance".to_owned(),
+            url: "https://finance.yahoo.com/news/nvda".to_owned(),
+            published_at_ms: 1_766_050_500_000,
+            published_ago: "5m ago".to_owned(),
+            sentiment: "bullish".to_owned(),
+            category: "equities".to_owned(),
+            symbols: vec!["NVDA".to_owned(), "NASDAQ:NVDA".to_owned()],
+            live: true,
+        }]);
+        engine.set_live_calendar(vec![LiveEconomicEvent {
+            id: "cal-fomc".to_owned(),
+            title: "FOMC Rate Decision".to_owned(),
+            country: "USD".to_owned(),
+            impact: "High".to_owned(),
+            date: "2026-12-19T19:00:00Z".to_owned(),
+            date_display: "Sat 19:00".to_owned(),
+            timestamp_ms: 1_766_170_800_000,
+            forecast: "4.25%".to_owned(),
+            previous: "4.50%".to_owned(),
+            actual: None,
+            live: true,
+        }]);
+        engine.set_live_fundamentals(
+            "NASDAQ:NVDA",
+            LiveFundamentals {
+                instrument: nvda.clone(),
+                name: "NVIDIA Corporation".to_owned(),
+                asset_class: "Stocks".to_owned(),
+                sector: Some("Technology".to_owned()),
+                industry: Some("Semiconductors".to_owned()),
+                currency: "USD".to_owned(),
+                price: Some(145.0),
+                change_pct: Some(2.4),
+                market_cap: Some(3_550_000_000_000.0),
+                pe_ratio: Some(48.2),
+                forward_pe: Some(33.5),
+                eps_ttm: Some(3.01),
+                dividend_yield_pct: Some(0.03),
+                beta: Some(1.66),
+                high_52w: Some(153.13),
+                low_52w: Some(75.60),
+                day_high: Some(146.2),
+                day_low: Some(142.8),
+                volume: Some(55_000_000.0),
+                avg_volume: Some(48_000_000.0),
+                volume_24h_usd: None,
+                funding_rate: None,
+                open_interest_usd: None,
+                btc_dominance_pct: None,
+                fear_greed_index: None,
+                fear_greed_label: None,
+                circulating_supply: None,
+                source: "Yahoo Finance".to_owned(),
+                live: true,
+                fetched_at_ms: 1_766_050_500_000,
+            },
+        );
+        engine.set_live_macro(LiveMacroSnapshot {
+            dxy: Some(MacroQuotePoint {
+                symbol: "INDEX:DXY".to_owned(),
+                label: "DXY".to_owned(),
+                value: 106.4,
+                change_pct: -0.22,
+                unit: "pts".to_owned(),
+                live: true,
+            }),
+            us10y: Some(MacroQuotePoint {
+                symbol: "BOND:US10Y".to_owned(),
+                label: "US10Y".to_owned(),
+                value: 4.38,
+                change_pct: -0.5,
+                unit: "%".to_owned(),
+                live: true,
+            }),
+            us30y: None,
+            us13w: None,
+            vix: Some(MacroQuotePoint {
+                symbol: "INDEX:VIX".to_owned(),
+                label: "VIX".to_owned(),
+                value: 14.2,
+                change_pct: -3.1,
+                unit: "pts".to_owned(),
+                live: true,
+            }),
+            gold: None,
+            wti: None,
+            spx: None,
+            btc_dominance_pct: Some(57.4),
+            eth_dominance_pct: Some(12.8),
+            total_crypto_market_cap_usd: Some(3_300_000_000_000.0),
+            total_crypto_mcap_change_24h_pct: Some(1.8),
+            fear_greed_value: Some(68),
+            fear_greed_label: Some("Greed".to_owned()),
+            treasury_avg_rate_date: None,
+            source: "Yahoo + CoinGecko".to_owned(),
+            live: true,
+            fetched_at_ms: 1_766_050_500_000,
+        });
+
+        let r_quotes = engine.dispatch("markets:refreshQuotes", json!({})).unwrap();
+        assert_eq!(r_quotes.get("ok").and_then(Value::as_bool), Some(true));
+        assert!(r_quotes.get("watchedCount").and_then(Value::as_u64).unwrap() >= 19);
+
+        let r_news = engine
+            .dispatch("markets:news", json!({ "symbol": "NASDAQ:NVDA" }))
+            .unwrap();
+        assert_eq!(r_news.get("count").and_then(Value::as_u64), Some(1));
+
+        let r_cal = engine
+            .dispatch("markets:calendar", json!({ "impact": "high" }))
+            .unwrap();
+        assert_eq!(r_cal.get("count").and_then(Value::as_u64), Some(1));
+        assert_eq!(r_cal.get("highImpactCount").and_then(Value::as_u64), Some(1));
+
+        let r_fund = engine
+            .dispatch("markets:fundamentals", json!({ "symbol": "NASDAQ:NVDA" }))
+            .unwrap();
+        assert_eq!(r_fund.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            r_fund.pointer("/fundamentals/pe_ratio").and_then(Value::as_f64),
+            Some(48.2)
+        );
+        assert_eq!(
+            r_fund.pointer("/macro/btc_dominance_pct").and_then(Value::as_f64),
+            Some(57.4)
+        );
     }
 }

@@ -33,10 +33,11 @@ use crate::chart::{
 };
 use crate::icons::{IconKind, drawing_tool_icon, galer_logo, icon};
 use crate::state::{
-    AgentSetupTab, AlertConditionKind, CanvasDrawing, CaptureRect, CompareOverlay, ConnectAgentTab,
-    ContextMenuState, DrawingDragMode, IndicatorCategoryTab, InputStore, InputTarget,
-    MeasureOverlay, OrderTicketState, PendingDrawing, PopoverKind, QuantPanelView, SettingsTab,
-    StrategyTesterTab, SymbolClassTab, WorkflowsScopeTab, ZoomBoxRect,
+    AgentSetupTab, AlertConditionKind, CalendarImpactFilter, CanvasDrawing, CaptureRect,
+    CompareOverlay, ConnectAgentTab, ContextMenuState, DrawingDragMode, IndicatorCategoryTab,
+    InputStore, InputTarget, MeasureOverlay, OrderTicketState, PendingDrawing, PopoverKind,
+    QuantPanelView, ScreenerAssetFilter, ScreenerSortField, SettingsTab, StrategyTesterTab,
+    SymbolClassTab, TablesDockTab, WatchlistDockTab, WorkflowsScopeTab, ZoomBoxRect,
 };
 use galer_acp::{
     AcpAgent, AcpChatEntry, AgentOrchestrator, AgentProviderInfo, AsyncPromptPrep, AsyncSwarmJob,
@@ -45,11 +46,14 @@ use galer_acp::{
     discover_subscription_agents, fetch_live_acp_registry, install_mcp_config, preview_mcp_install,
 };
 use galer_data::{
-    AvailableRelease, DEFAULT_RELEASE_REPO, LiveStreamHandle, UpdateStatus, check_github_release,
-    default_updates_dir, download_and_verify_update, fetch_candles_around, fetch_live_24h_quotes,
-    fetch_live_instrument_snapshot, fetch_live_klines, fetch_live_secondary_venue_books,
-    fetch_live_symbol_search, fetch_live_ticker_news, fetch_older_candles,
-    launch_update_installer, start_multi_venue_ws_stream,
+    AvailableRelease, DEFAULT_RELEASE_REPO, LiveStreamHandle, LiveSymbolMatch, LiveTickerQuote,
+    MarketSession, MarketTickerHub, UpdateStatus, check_github_release, default_updates_dir,
+    download_and_verify_update, fetch_candles_around, fetch_crypto_derivatives,
+    fetch_live_economic_calendar, fetch_live_fundamentals, fetch_live_instrument_snapshot,
+    fetch_live_klines, fetch_live_macro_snapshot, fetch_live_market_news,
+    fetch_live_multi_market_quotes, fetch_live_secondary_venue_books, fetch_older_candles,
+    is_crypto_instrument, launch_update_installer, search_live_symbols_filtered,
+    start_multi_venue_ws_stream,
 };
 use galer_drawings::{ChartPoint, DrawingKind, DrawingStyle, LineStyle, catalog as drawing_catalog};
 use galer_engine::{FeedStatus, GalerEngine};
@@ -214,14 +218,17 @@ pub(crate) fn route_plan_matches_ticket(
         && (plan.requested_qty - qty).abs() <= 1e-6
 }
 
-/// Computes an honest topbar feed badge `(tone, label)` reflecting real WebSocket / exchange
-/// connectivity and [`FeedStatus`] vs reconnecting / simulated / offline / paused states.
+/// Computes an honest, asset-aware topbar feed badge `(tone, label)` reflecting real WebSocket /
+/// exchange connectivity, TradFi market session (`REG` / `PRE` / `AH` / `CLOSED`), and
+/// [`FeedStatus`] vs reconnecting / simulated / offline / paused states.
 pub(crate) fn compute_live_badge(
     live_streaming: bool,
     offline_mode: bool,
     feed_status: FeedStatus,
     ws_stats: Option<galer_data::LiveStreamStats>,
     live_feed_source: &str,
+    is_crypto: bool,
+    session: Option<MarketSession>,
 ) -> (LiveBadgeTone, String) {
     if !live_streaming {
         return (LiveBadgeTone::Paused, "PAUSED".to_owned());
@@ -230,6 +237,16 @@ pub(crate) fn compute_live_badge(
         return (LiveBadgeTone::Simulated, "SIM · OFFLINE".to_owned());
     }
     if ws_stats.is_some_and(|s| s.connected) {
+        if !is_crypto {
+            let sess_lbl = match session {
+                Some(MarketSession::PreMarket) => "LIVE · PRE",
+                Some(MarketSession::Regular) => "LIVE · REG",
+                Some(MarketSession::PostMarket) => "LIVE · AH",
+                Some(MarketSession::Closed) => "LIVE · CLOSED",
+                Some(MarketSession::Crypto24x7) | None => "LIVE · EXCH",
+            };
+            return (LiveBadgeTone::Live, sess_lbl.to_owned());
+        }
         let label = match ws_stats {
             Some(st) if st.wire_latency_ms > 0 && st.msgs_per_sec > 0 => {
                 format!("WS · {}ms · {}/s", st.wire_latency_ms, st.msgs_per_sec)
@@ -243,7 +260,15 @@ pub(crate) fn compute_live_badge(
     }
     match feed_status {
         FeedStatus::Live => {
-            let label = if live_feed_source.starts_with("WS") {
+            let label = if !is_crypto {
+                match session {
+                    Some(MarketSession::PreMarket) => "LIVE · PRE".to_owned(),
+                    Some(MarketSession::Regular) => "LIVE · REG".to_owned(),
+                    Some(MarketSession::PostMarket) => "LIVE · AH".to_owned(),
+                    Some(MarketSession::Closed) => "LIVE · CLOSED".to_owned(),
+                    Some(MarketSession::Crypto24x7) | None => "LIVE · EXCH".to_owned(),
+                }
+            } else if live_feed_source.starts_with("WS") {
                 "WS · LIVE".to_owned()
             } else {
                 "LIVE · EXCH".to_owned()
@@ -375,12 +400,29 @@ pub struct GalerWorkstationView {
     pub live_streaming: bool,
     /// When `true` (`--offline` or `GALER_OFFLINE=1`), keeps deterministic local series without calling exchanges.
     pub offline_mode: bool,
-    /// Active real-time Binance WebSocket stream handle (auto-stops on drop / symbol switch).
+    /// Active real-time multi-venue WebSocket stream handle (Crypto 5-venue + Yahoo Live WS for TradFi/FX/Commodities/Indices/Bonds).
     pub ws_stream: Option<LiveStreamHandle>,
-    /// Live global symbol search results from Binance + Yahoo Finance.
-    pub live_search_results: Vec<galer_types::SymbolInfo>,
+    /// Unified background all-market ticker hub (Binance `!miniTicker@arr` + Yahoo Live Protobuf WS).
+    pub ticker_hub: Option<MarketTickerHub>,
+    /// Live global symbol search results across Crypto, Stocks, ETFs, Forex, Indices, Commodities & Bonds.
+    pub live_search_results: Vec<LiveSymbolMatch>,
     pub live_search_query: String,
     pub live_search_loading: bool,
+    live_search_seq: u64,
+    /// Active sub-tab in Watchlist right-dock panel (`Watchlist | News | Calendar`).
+    pub watchlist_dock_tab: WatchlistDockTab,
+    /// Active sub-tab in Tables & Screener right-dock panel (`Screener | News | Calendar`).
+    pub tables_dock_tab: TablesDockTab,
+    /// Active asset-class filter pill in Live Multi-Market Screener.
+    pub screener_asset_filter: ScreenerAssetFilter,
+    /// Active sort column in Live Multi-Market Screener.
+    pub screener_sort_field: ScreenerSortField,
+    /// Sort direction in Live Multi-Market Screener (`true` = descending).
+    pub screener_sort_desc: bool,
+    /// Impact filter in Live Economic Calendar (`All | High | Med | Low`).
+    pub calendar_impact_filter: CalendarImpactFilter,
+    /// Whether Live News tab filters to the active chart symbol vs all markets.
+    pub news_filter_active_symbol: bool,
     /// Exact `(cell_idx, x_frac, y_frac)` computed from live GPUI `canvas` `Bounds<Pixels>`.
     pub hover_state: Option<(usize, f32, f32)>,
     /// Live window-space canvas bounds recorded every frame by each chart cell's `canvas` prepaint.
@@ -662,9 +704,18 @@ impl GalerWorkstationView {
             live_streaming: true,
             offline_mode: std::env::var("GALER_OFFLINE").is_ok(),
             ws_stream: None,
+            ticker_hub: None,
             live_search_results: Vec::new(),
             live_search_query: String::new(),
             live_search_loading: false,
+            live_search_seq: 0,
+            watchlist_dock_tab: WatchlistDockTab::Quotes,
+            tables_dock_tab: TablesDockTab::Screener,
+            screener_asset_filter: ScreenerAssetFilter::All,
+            screener_sort_field: ScreenerSortField::ChangePct,
+            screener_sort_desc: true,
+            calendar_impact_filter: CalendarImpactFilter::All,
+            news_filter_active_symbol: false,
             hover_state: None,
             cell_bounds: Rc::new(RefCell::new(BTreeMap::new())),
             drag_pan: None,
@@ -2603,12 +2654,30 @@ impl GalerWorkstationView {
     pub(crate) fn set_live_streaming(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.live_streaming = enabled;
         if self.live_streaming && !self.offline_mode {
+            self.sync_ticker_hub_symbols();
             self.restart_ws_stream();
             self.trigger_visible_cells_live_sync(cx);
+            self.trigger_multi_market_quotes_sync(cx);
         } else {
             self.ws_stream = None;
+            self.ticker_hub = None;
         }
         cx.notify();
+    }
+
+    /// Starts or updates the unified background `MarketTickerHub` (Binance `!miniTicker@arr` +
+    /// Yahoo Finance Live Protobuf WS) subscribed to ALL Watchlist + Screener + Multi-Pane symbols.
+    pub fn sync_ticker_hub_symbols(&mut self) {
+        if self.offline_mode || !self.live_streaming {
+            self.ticker_hub = None;
+            return;
+        }
+        let syms = self.engine.all_watched_symbols();
+        if let Some(ref hub) = self.ticker_hub {
+            hub.update_watched_symbols(&syms);
+        } else {
+            self.ticker_hub = Some(MarketTickerHub::start(&syms));
+        }
     }
 
     /// Fetches real live public exchange candles, 4-venue L2 orderbooks, and aggTrades
@@ -2698,8 +2767,9 @@ impl GalerWorkstationView {
         }
     }
 
-    /// Synchronizes cached route plan, WebSocket subscription, live candle fetch, and news
-    /// whenever the active cell, tab, layout, symbol, or timeframe changes.
+    /// Synchronizes cached route plan, WebSocket subscription, `MarketTickerHub` universe,
+    /// live candle fetch, quote hydration, fundamentals/derivatives, and news whenever the
+    /// active cell, tab, layout, symbol, or timeframe changes.
     fn on_active_instrument_changed(
         &mut self,
         sym_changed: bool,
@@ -2711,15 +2781,23 @@ impl GalerWorkstationView {
             self.clear_cached_route_plan();
         }
         if !self.offline_mode && self.live_streaming {
+            if sym_changed || sync_all_visible {
+                self.sync_ticker_hub_symbols();
+            }
             if sym_changed || tf_changed {
                 self.restart_ws_stream();
             }
             if sync_all_visible {
                 self.trigger_visible_cells_live_sync(cx);
+                self.trigger_multi_market_quotes_sync(cx);
             } else if sym_changed || tf_changed {
                 self.trigger_live_sync(cx);
             }
             if sym_changed {
+                if let Some(sym) = self.engine.active_symbol() {
+                    self.trigger_single_symbol_quote_sync(sym, cx);
+                }
+                self.trigger_fundamentals_sync(cx);
                 self.trigger_news_sync(cx);
             }
         }
@@ -2749,32 +2827,61 @@ impl GalerWorkstationView {
         }
     }
 
-    /// Refreshes real live 24h crypto ticker quotes for Watchlist & Screener in one background batch call.
-    pub fn trigger_watchlist_live_sync(&self, cx: &mut Context<Self>) {
+    /// Batch-hydrates real live quotes across ALL markets (Crypto + Stocks + ETFs + Indices +
+    /// Forex + Commodities + Bonds) off-thread so Watchlist, Screener, and Multi-Pane charts
+    /// start 100% live immediately and newly added tickers never freeze at `100.0`.
+    pub fn trigger_multi_market_quotes_sync(&self, cx: &mut Context<Self>) {
         if self.offline_mode {
             return;
         }
-        let syms: Vec<galer_types::InstrumentId> = self
-            .engine
-            .quotes
-            .values()
-            .map(|q| q.id.clone())
-            .collect();
+        let syms = self.engine.all_watched_symbols();
         if syms.is_empty() {
             return;
         }
         cx.spawn(async move |weak, cx| {
             let live_quotes = cx
                 .background_executor()
-                .spawn(async move { fetch_live_24h_quotes(&syms) })
+                .spawn(async move { fetch_live_multi_market_quotes(&syms) })
                 .await;
             if live_quotes.is_empty() {
                 return;
             }
             let _ = weak.update(cx, |this, cx| {
-                for q in live_quotes {
-                    this.engine.quotes.insert(q.id.as_str().to_owned(), q);
+                let (alerts, fills) = this.engine.ingest_live_multi_quotes(&live_quotes);
+                if !fills.is_empty() {
+                    this.status_banner = format!("Auto-filled {} resting/bracket order(s)", fills.len());
+                    this.flush_storage_async(cx);
+                } else if !alerts.is_empty() {
+                    this.status_banner = format!("Alert triggered ({})", alerts.len());
+                    this.flush_storage_async(cx);
+                } else if this.engine.take_storage_dirty() {
+                    this.flush_storage_async(cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fast single-instrument quote hydration off-thread when selecting or adding any fresh global ticker.
+    pub fn trigger_single_symbol_quote_sync(
+        &self,
+        sym: galer_types::InstrumentId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offline_mode {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let live_quotes = cx
+                .background_executor()
+                .spawn(async move { fetch_live_multi_market_quotes(&[sym]) })
+                .await;
+            if live_quotes.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                let _ = this.engine.ingest_live_multi_quotes(&live_quotes);
                 cx.notify();
             });
         })
@@ -2887,8 +2994,89 @@ impl GalerWorkstationView {
         }
     }
 
-    /// Fetches real live Yahoo Finance news headlines for the active symbol off-thread.
+    /// Fetches real live breaking News headlines across Crypto & TradFi off-thread
+    /// (merges active-symbol headlines with global breaking feed, deduplicated newest-first).
     pub fn trigger_news_sync(&self, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            return;
+        }
+        let active_sym_str = self
+            .engine
+            .active_symbol()
+            .map(|s| s.as_str().to_owned());
+        cx.spawn(async move |weak, cx| {
+            let merged = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut items = fetch_live_market_news(None, 30);
+                    if let Some(ref sym_s) = active_sym_str {
+                        let sym_items = fetch_live_market_news(Some(sym_s), 15);
+                        let mut seen: BTreeSet<String> =
+                            items.iter().map(|i| i.title.to_ascii_lowercase()).collect();
+                        for it in sym_items {
+                            if seen.insert(it.title.to_ascii_lowercase()) {
+                                items.push(it);
+                            }
+                        }
+                    }
+                    items.sort_by_key(|a| std::cmp::Reverse(a.published_at_ms));
+                    items.truncate(45);
+                    items
+                })
+                .await;
+            if merged.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.engine.set_live_news(merged);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches the real current-week macroeconomic calendar off-thread (High/Medium/Low impact events).
+    pub fn trigger_calendar_sync(&self, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let events = cx
+                .background_executor()
+                .spawn(async move { fetch_live_economic_calendar() })
+                .await;
+            if events.is_empty() {
+                return;
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.engine.set_live_calendar(events);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches the real live global macro snapshot (`DXY`, `US10Y`, `VIX`, `BTC.D`, `F&G`) off-thread.
+    pub fn trigger_macro_sync(&self, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { fetch_live_macro_snapshot() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.engine.set_live_macro(snap);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches live Fundamentals (and Crypto Perpetual Derivatives when active symbol is crypto)
+    /// for the active chart instrument strictly off-thread.
+    pub fn trigger_fundamentals_sync(&self, cx: &mut Context<Self>) {
         if self.offline_mode {
             return;
         }
@@ -2896,26 +3084,37 @@ impl GalerWorkstationView {
             return;
         };
         let sym_key = sym.as_str().to_owned();
+        let crypto = is_crypto_instrument(&sym);
         cx.spawn(async move |weak, cx| {
-            let sym_for_fetch = sym_key.clone();
-            let news = cx
+            let (fund, deriv_opt) = cx
                 .background_executor()
-                .spawn(async move { fetch_live_ticker_news(&sym_for_fetch) })
+                .spawn(async move {
+                    let fund = fetch_live_fundamentals(&sym);
+                    let deriv = if crypto {
+                        Some(fetch_crypto_derivatives(sym.as_str()))
+                    } else {
+                        None
+                    };
+                    (fund, deriv)
+                })
                 .await;
-            if news.is_empty() {
-                return;
-            }
             let _ = weak.update(cx, |this, cx| {
-                this.engine.live_news.insert(sym_key, news);
+                this.engine.set_live_fundamentals(&sym_key, fund);
+                if let Some(deriv) = deriv_opt {
+                    this.engine.set_live_derivatives(&sym_key, deriv);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Fetches real live global symbol search matches (1,500+ Binance pairs + Yahoo Finance equities/FX/ETFs).
+    /// Debounced (`180ms`) off-thread live global symbol search across Crypto (Binance/Coinbase/Bybit),
+    /// Stocks, ETFs, Indices, Forex, Commodities & Bonds (Yahoo Finance autocomplete).
     pub fn trigger_live_symbol_search(&mut self, query: String, cx: &mut Context<Self>) {
         let trimmed = query.trim().to_owned();
+        self.live_search_seq = self.live_search_seq.wrapping_add(1);
+        let seq = self.live_search_seq;
         if self.offline_mode || trimmed.len() < 2 {
             self.live_search_query = trimmed;
             self.live_search_loading = false;
@@ -2924,19 +3123,28 @@ impl GalerWorkstationView {
             }
             return;
         }
-        if self.live_search_query == trimmed {
+        if self.live_search_query == trimmed && !self.live_search_results.is_empty() {
             return;
         }
         self.live_search_query = trimmed.clone();
         self.live_search_loading = true;
         cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let still_current = weak
+                .update(cx, |this, _| this.live_search_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let q_bg = trimmed.clone();
             let results = cx
                 .background_executor()
-                .spawn(async move { fetch_live_symbol_search(&q_bg) })
+                .spawn(async move { search_live_symbols_filtered(&q_bg, None, 40) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.live_search_query == trimmed {
+                if this.live_search_seq == seq && this.live_search_query == trimmed {
                     this.live_search_results = results;
                     this.live_search_loading = false;
                     cx.notify();
@@ -2974,17 +3182,22 @@ impl GalerWorkstationView {
         .detach();
     }
 
-    /// Starts the real-time 60 FPS (`16ms`) coalesced WebSocket drain, smooth price/zoom/pan
-    /// animation driver, off-thread debounced `redb` persistence, secondary-venue depth refresh,
-    /// Watchlist 24h refresh, live news fetch, and Bar Replay loop inside GPUI's async executor.
+    /// Starts the real-time 60 FPS (`16ms`) coalesced WebSocket drain, unified all-market
+    /// `MarketTickerHub` drain, smooth price/zoom/pan animation driver, off-thread debounced
+    /// `redb` persistence, secondary-venue depth refresh, multi-market batch quote hydration,
+    /// live news/calendar/macro/fundamentals refresh, and Bar Replay loop inside GPUI's async executor.
     pub fn start_live_ticker(&mut self, cx: &mut Context<Self>) {
         if !self.offline_mode {
             self.engine
                 .set_feed_status(FeedStatus::Reconnecting, Some("Connecting to live feed…"));
+            self.sync_ticker_hub_symbols();
             self.restart_ws_stream();
             self.trigger_visible_cells_live_sync(cx);
-            self.trigger_watchlist_live_sync(cx);
+            self.trigger_multi_market_quotes_sync(cx);
             self.trigger_news_sync(cx);
+            self.trigger_calendar_sync(cx);
+            self.trigger_macro_sync(cx);
+            self.trigger_fundamentals_sync(cx);
             self.refresh_all_provider_auth_async(cx);
         } else {
             self.engine
@@ -3294,7 +3507,78 @@ impl GalerWorkstationView {
                                     }
                                 }
                             }
+                            if let Some(lq) = batch.latest_live_quote {
+                                let venue = if is_crypto_instrument(&lq.instrument) {
+                                    lq.instrument
+                                        .exchange_part()
+                                        .unwrap_or("BINANCE")
+                                        .to_owned()
+                                } else {
+                                    "YAHOO".to_owned()
+                                };
+                                let existing_q = this.engine.live_quote(lq.instrument.as_str());
+                                let ticker_q = LiveTickerQuote {
+                                    symbol_key: lq.instrument.as_str().to_owned(),
+                                    instrument: lq.instrument,
+                                    price: lq.price,
+                                    change_pct: lq
+                                        .change_24h_pct
+                                        .or_else(|| existing_q.map(|q| q.change_pct))
+                                        .unwrap_or(0.0),
+                                    volume: lq
+                                        .volume_24h
+                                        .or_else(|| existing_q.map(|q| q.volume_24h))
+                                        .unwrap_or(0.0),
+                                    bid: lq.bid,
+                                    ask: lq.ask,
+                                    session: lq.session,
+                                    venue,
+                                    ts_ms: lq.ts_ms,
+                                };
+                                let (alerts, fills) =
+                                    this.engine.ingest_live_ticker_quotes(&[ticker_q]);
+                                if !fills.is_empty() {
+                                    ws_mutated_durable = true;
+                                    this.status_banner = format!(
+                                        "Auto-filled {} resting/bracket order(s)",
+                                        fills.len()
+                                    );
+                                } else if !alerts.is_empty() {
+                                    ws_mutated_durable = true;
+                                    this.status_banner =
+                                        format!("Alert triggered ({})", alerts.len());
+                                }
+                            }
                             if ws_mutated_durable || this.engine.take_storage_dirty() {
+                                this.flush_storage_async(cx);
+                            }
+                            dirty = true;
+                        }
+                    }
+
+                    // 1b. Drain unified background `MarketTickerHub` (Binance `!miniTicker@arr` +
+                    //     Yahoo Finance Live Protobuf WS) so EVERY Watchlist row, Screener row,
+                    //     and secondary multi-pane grid cell ticks live at 60 FPS!
+                    if this.live_streaming
+                        && !this.offline_mode
+                        && !this.engine.workspace.replay.active
+                        && let Some(ref hub) = this.ticker_hub
+                    {
+                        let hub_quotes = hub.drain_quotes();
+                        if !hub_quotes.is_empty() {
+                            let (alerts, fills) =
+                                this.engine.ingest_live_ticker_quotes(&hub_quotes);
+                            if !fills.is_empty() {
+                                this.status_banner = format!(
+                                    "Auto-filled {} resting/bracket order(s)",
+                                    fills.len()
+                                );
+                                this.flush_storage_async(cx);
+                            } else if !alerts.is_empty() {
+                                this.status_banner =
+                                    format!("Alert triggered ({})", alerts.len());
+                                this.flush_storage_async(cx);
+                            } else if this.engine.take_storage_dirty() {
                                 this.flush_storage_async(cx);
                             }
                             dirty = true;
@@ -3477,31 +3761,51 @@ impl GalerWorkstationView {
                     }
 
                     // 6. 1-second cadence (~60 × 16ms): secondary-venue depth sync,
-                    //    Watchlist 24h refresh, live WS badge refresh, and offline fallback drift.
+                    //    multi-market batch quote hydration, live News/Calendar/Macro/Fundamentals,
+                    //    live WS badge refresh, and offline fallback drift.
                     if frame_tick.is_multiple_of(60) {
                         let sec = frame_tick / 60;
                         if this.live_streaming && !this.engine.workspace.replay.active {
                             if !this.offline_mode {
+                                let active_is_crypto = this
+                                    .engine
+                                    .active_symbol()
+                                    .as_ref()
+                                    .is_none_or(is_crypto_instrument);
                                 if ws_connected {
-                                    // WebSocket already drives Binance candles + 100ms depth + 0ms NBBO:
-                                    // refresh secondary venues (OKX/Bybit/Kraken) cleanly every 4s!
-                                    if sec.is_multiple_of(4) {
-                                        this.trigger_secondary_venues_sync(cx);
+                                    if active_is_crypto {
+                                        // WebSocket drives active crypto 5-venue depth + candles;
+                                        // keep REST backup depth fresh every 4s for any venue not yet pushed!
+                                        if sec.is_multiple_of(4) {
+                                            this.trigger_secondary_venues_sync(cx);
+                                        }
+                                    } else if sec.is_multiple_of(45) {
+                                        // Yahoo Live WS drives sub-second TradFi/FX/Commodity ticks;
+                                        // periodically reconcile exact bar OHLCV history off-thread.
+                                        this.trigger_visible_cells_live_sync(cx);
                                     }
-                                    // Keep topbar WS telemetry (`ms` / `msg/s`) & candle countdown fresh
+                                    // Keep topbar WS telemetry (`ms` / `msg/s` / session) & candle countdown fresh
                                     dirty = true;
                                 } else {
-                                    // Non-crypto (TradFi/Yahoo) or WS reconnecting -> HTTP snapshot every 8s
+                                    // WS reconnecting -> HTTP snapshot every 8s (NEVER inject synthetic
+                                    // `market:tick` drift in online mode while a live feed reconnects!)
                                     if sec.is_multiple_of(8) {
                                         this.trigger_visible_cells_live_sync(cx);
                                     }
-                                    if !this.engine.is_feed_live() {
-                                        let _ = this.engine.dispatch("market:tick", json!({}));
-                                        dirty = true;
-                                    }
+                                    dirty = true;
                                 }
-                                if sec.is_multiple_of(24) {
-                                    this.trigger_watchlist_live_sync(cx);
+                                if sec.is_multiple_of(20) {
+                                    this.trigger_multi_market_quotes_sync(cx);
+                                }
+                                if sec.is_multiple_of(120) {
+                                    this.trigger_news_sync(cx);
+                                }
+                                if sec.is_multiple_of(180) {
+                                    this.trigger_macro_sync(cx);
+                                    this.trigger_fundamentals_sync(cx);
+                                }
+                                if sec.is_multiple_of(600) {
+                                    this.trigger_calendar_sync(cx);
                                 }
                             } else {
                                 let _ = this.engine.dispatch("market:tick", json!({}));
@@ -3830,6 +4134,14 @@ impl GalerWorkstationView {
     ) {
         let prev_sym = self.engine.active_symbol();
         let prev_tf = self.engine.active_timeframe();
+        let added_wl_sym = if command_id == "watchlist:config" {
+            payload
+                .get("addSymbol")
+                .and_then(Value::as_str)
+                .and_then(|s| galer_types::InstrumentId::new(s).ok())
+        } else {
+            None
+        };
         match self.engine.dispatch(command_id, payload) {
             Ok(val) => {
                 if command_id == "router:plan" {
@@ -3916,7 +4228,28 @@ impl GalerWorkstationView {
                     && let Ok(cmp_id) = galer_types::InstrumentId::new(sym_s)
                 {
                     let tf = self.engine.active_timeframe();
-                    self.trigger_compare_live_sync(cmp_id, tf, cx);
+                    self.sync_ticker_hub_symbols();
+                    self.trigger_compare_live_sync(cmp_id.clone(), tf, cx);
+                    self.trigger_single_symbol_quote_sync(cmp_id, cx);
+                }
+                if matches!(
+                    command_id,
+                    "watchlist:config"
+                        | "watchlists:create"
+                        | "watchlists:delete"
+                        | "watchlists:select"
+                ) {
+                    self.sync_ticker_hub_symbols();
+                    if let Some(new_wl_sym) = added_wl_sym {
+                        self.trigger_single_symbol_quote_sync(new_wl_sym, cx);
+                    }
+                }
+                match command_id {
+                    "markets:refreshQuotes" => self.trigger_multi_market_quotes_sync(cx),
+                    "markets:news" => self.trigger_news_sync(cx),
+                    "markets:calendar" => self.trigger_calendar_sync(cx),
+                    "markets:fundamentals" => self.trigger_fundamentals_sync(cx),
+                    _ => {}
                 }
                 if command_id == "window:open" {
                     let db_opt = self.db_path.clone();
@@ -4711,30 +5044,42 @@ impl GalerWorkstationView {
     /// Opens an external HTTP(S) URL in the default browser off-thread (using `CREATE_NO_WINDOW`
     /// on Windows, `open` on macOS, and `xdg-open` on Linux) so links never block the UI thread.
     pub(crate) fn open_external_url_async(&mut self, url: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-        self.status_banner = format!("Opened release URL: {url}");
+        let trimmed = url.trim().to_owned();
+        let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
+        let has_unsafe = trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '|' | ';' | '<' | '>')
+        });
+        if !valid_scheme || has_unsafe {
+            self.status_banner = "Blocked invalid external URL".to_owned();
+            cx.notify();
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(trimmed.clone()));
+        self.status_banner = format!("Opened URL: {trimmed}");
         cx.notify();
         cx.background_executor()
             .spawn(async move {
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
-                    let mut cmd = std::process::Command::new("cmd");
-                    cmd.args(["/C", "start", "", &url])
+                    let mut cmd = std::process::Command::new("rundll32");
+                    cmd.args(["url.dll,FileProtocolHandler", &trimmed])
                         .creation_flags(0x0800_0000);
                     let _ = cmd.spawn();
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                    let _ = std::process::Command::new("open").arg(&trimmed).spawn();
                 }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                    let _ = std::process::Command::new("xdg-open").arg(&trimmed).spawn();
                 }
                 #[cfg(not(any(target_os = "windows", unix)))]
                 {
-                    let _ = url;
+                    let _ = trimmed;
                 }
             })
             .detach();
@@ -5519,13 +5864,33 @@ impl GalerWorkstationView {
         )
         // Right header actions (BYOS ACP indicator replaces Sign in / Sign up!)
         .child({
+            let active_sym_hdr = self.engine.active_symbol();
+            let active_is_crypto = active_sym_hdr
+                .as_ref()
+                .is_none_or(is_crypto_instrument);
             let ws_stats = self.ws_stream.as_ref().map(LiveStreamHandle::stats);
+            let active_session = self
+                .ws_stream
+                .as_ref()
+                .filter(|h| {
+                    let st = h.stats();
+                    st.connected && st.total_messages > 0
+                })
+                .map(LiveStreamHandle::session)
+                .or_else(|| {
+                    active_sym_hdr
+                        .as_ref()
+                        .and_then(|s| self.engine.live_quote(s.as_str()))
+                        .map(|q| q.session)
+                });
             let (badge_tone, live_lbl) = compute_live_badge(
                 live,
                 self.offline_mode,
                 self.engine.feed_status(),
                 ws_stats,
                 &self.engine.live_feed_source,
+                active_is_crypto,
+                active_session,
             );
             let badge_col = match badge_tone {
                 LiveBadgeTone::Live => pal.up,
@@ -7408,6 +7773,23 @@ impl GalerWorkstationView {
 
                 if cs.show_symbol_name {
                     let ws_stats_hdr = self.ws_stream.as_ref().map(LiveStreamHandle::stats);
+                    let cell_is_crypto = is_crypto_instrument(&cell_sym);
+                    let cell_session = if focused {
+                        self.ws_stream
+                            .as_ref()
+                            .filter(|h| {
+                                let st = h.stats();
+                                st.connected && st.total_messages > 0
+                            })
+                            .map(LiveStreamHandle::session)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        self.engine
+                            .live_quote(cell_sym.as_str())
+                            .map(|q| q.session)
+                    });
                     let cell_feed_status = if cell_has_live && !self.offline_mode {
                         FeedStatus::Live
                     } else {
@@ -7419,6 +7801,8 @@ impl GalerWorkstationView {
                         cell_feed_status,
                         if focused { ws_stats_hdr } else { None },
                         &self.engine.live_feed_source,
+                        cell_is_crypto,
+                        cell_session,
                     );
                     let dot_col = match dot_tone {
                         LiveBadgeTone::Live => pal.up,
@@ -8952,6 +9336,8 @@ mod tests {
             FeedStatus::Simulated,
             None,
             "Simulated (Offline)",
+            true,
+            None,
         );
         assert_eq!(tone_sim, LiveBadgeTone::Simulated);
         assert_eq!(lbl_sim, "SIMULATED");
@@ -8962,6 +9348,8 @@ mod tests {
             FeedStatus::Reconnecting,
             None,
             "Reconnecting",
+            true,
+            None,
         );
         assert_eq!(tone_reconn, LiveBadgeTone::Reconnecting);
         assert_eq!(lbl_reconn, "RECONNECTING");
@@ -8972,6 +9360,8 @@ mod tests {
             FeedStatus::Live,
             None,
             "Live · Binance",
+            true,
+            Some(galer_data::MarketSession::Crypto24x7),
         );
         assert_eq!(tone_off, LiveBadgeTone::Simulated);
         assert_eq!(lbl_off, "SIM · OFFLINE");
@@ -8982,6 +9372,8 @@ mod tests {
             FeedStatus::Live,
             None,
             "Live · Binance",
+            true,
+            Some(galer_data::MarketSession::Crypto24x7),
         );
         assert_eq!(tone_paused, LiveBadgeTone::Paused);
         assert_eq!(lbl_paused, "PAUSED");
@@ -8992,9 +9384,78 @@ mod tests {
             FeedStatus::Live,
             None,
             "Live · Yahoo",
+            false,
+            Some(galer_data::MarketSession::Regular),
         );
         assert_eq!(tone_exch, LiveBadgeTone::Live);
-        assert_eq!(lbl_exch, "LIVE · EXCH");
+        assert_eq!(lbl_exch, "LIVE · REG");
+
+        let ws_conn = galer_data::LiveStreamStats {
+            connected: true,
+            wire_latency_ms: 42,
+            msgs_per_sec: 180,
+            total_messages: 1_000,
+            last_msg_ms: 1_700_000_000_000,
+        };
+        let (tone_crypto_ws, lbl_crypto_ws) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            Some(ws_conn),
+            "WS · Binance",
+            true,
+            Some(galer_data::MarketSession::Crypto24x7),
+        );
+        assert_eq!(tone_crypto_ws, LiveBadgeTone::Live);
+        assert_eq!(lbl_crypto_ws, "WS · 42ms · 180/s");
+
+        let (tone_pre, lbl_pre) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            Some(ws_conn),
+            "WS · Yahoo",
+            false,
+            Some(galer_data::MarketSession::PreMarket),
+        );
+        assert_eq!(tone_pre, LiveBadgeTone::Live);
+        assert_eq!(lbl_pre, "LIVE · PRE");
+
+        let (tone_ah, lbl_ah) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            Some(ws_conn),
+            "WS · Yahoo",
+            false,
+            Some(galer_data::MarketSession::PostMarket),
+        );
+        assert_eq!(tone_ah, LiveBadgeTone::Live);
+        assert_eq!(lbl_ah, "LIVE · AH");
+
+        let (tone_closed, lbl_closed) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            Some(ws_conn),
+            "WS · Yahoo",
+            false,
+            Some(galer_data::MarketSession::Closed),
+        );
+        assert_eq!(tone_closed, LiveBadgeTone::Live);
+        assert_eq!(lbl_closed, "LIVE · CLOSED");
+
+        let (tone_unknown, lbl_unknown) = compute_live_badge(
+            true,
+            false,
+            FeedStatus::Live,
+            Some(ws_conn),
+            "WS · Yahoo",
+            false,
+            None,
+        );
+        assert_eq!(tone_unknown, LiveBadgeTone::Live);
+        assert_eq!(lbl_unknown, "LIVE · EXCH");
     }
 
     #[test]

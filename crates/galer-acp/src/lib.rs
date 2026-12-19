@@ -2142,7 +2142,7 @@ mod tests {
                 params: json!({}),
             },
         );
-        let tools_arr = list
+        let tools_vec = list
             .response
             .unwrap()
             .get("result")
@@ -2151,8 +2151,22 @@ mod tests {
             .unwrap()
             .as_array()
             .unwrap()
-            .len();
-        assert_eq!(tools_arr, 32);
+            .clone();
+        assert_eq!(tools_vec.len(), 38);
+        let tool_names: Vec<&str> = tools_vec
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for required in [
+            "get_news",
+            "get_fundamentals",
+            "get_economic_calendar",
+            "get_crypto_derivatives",
+            "web_fetch",
+            "web_search",
+        ] {
+            assert!(tool_names.contains(&required), "ACP tools/list missing {required}");
+        }
 
         let before = engine.drawings.objects.len();
         let draw_resp = agent.handle_rpc(
@@ -2275,18 +2289,25 @@ mod tests {
             lines.first().unwrap().get("result").unwrap().get("protocolVersion").unwrap(),
             &json!("2024-11-05")
         );
-        assert_eq!(
-            lines
-                .get(1)
-                .unwrap()
-                .get("result")
-                .unwrap()
-                .get("tools")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            32
+        let mcp_tools = lines
+            .get(1)
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(mcp_tools.len(), 38);
+        assert!(
+            mcp_tools
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("web_fetch"))
+        );
+        assert!(
+            mcp_tools
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("web_search"))
         );
         let call_res = lines.get(2).unwrap().get("result").unwrap();
         assert_eq!(call_res.get("isError").unwrap(), &json!(false));

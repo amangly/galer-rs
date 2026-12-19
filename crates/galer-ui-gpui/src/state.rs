@@ -233,43 +233,74 @@ impl ConnectAgentTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolClassTab {
     All,
+    Crypto,
     Stocks,
     Etfs,
-    Crypto,
-    Memecoins,
-    Indices,
-    Futures,
     Forex,
+    Indices,
     Commodities,
-    Economy,
+    Bonds,
+    Futures,
+    Memecoins,
 }
 
 impl SymbolClassTab {
     pub const ALL: [Self; 10] = [
         Self::All,
+        Self::Crypto,
         Self::Stocks,
         Self::Etfs,
-        Self::Crypto,
-        Self::Memecoins,
-        Self::Indices,
-        Self::Futures,
         Self::Forex,
+        Self::Indices,
         Self::Commodities,
-        Self::Economy,
+        Self::Bonds,
+        Self::Futures,
+        Self::Memecoins,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Crypto => "Crypto",
             Self::Stocks => "Stocks",
             Self::Etfs => "ETFs",
-            Self::Crypto => "Crypto",
-            Self::Memecoins => "Memecoins",
-            Self::Indices => "Indices",
-            Self::Futures => "Futures",
             Self::Forex => "Forex",
+            Self::Indices => "Indices",
             Self::Commodities => "Commodities",
-            Self::Economy => "Economy",
+            Self::Bonds => "Bonds",
+            Self::Futures => "Futures",
+            Self::Memecoins => "Memecoins",
+        }
+    }
+
+    /// Maps this UI tab to the canonical `galer_data::search_live_symbols_filtered` class filter.
+    pub const fn api_filter(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Crypto | Self::Memecoins => Some("Crypto"),
+            Self::Stocks => Some("Stocks"),
+            Self::Etfs => Some("ETFs"),
+            Self::Forex => Some("Forex"),
+            Self::Indices => Some("Indices"),
+            Self::Commodities | Self::Futures => Some("Commodities"),
+            Self::Bonds => Some("Bonds"),
+        }
+    }
+
+    /// Maps a canonical `galer_data` asset-class label (`"Crypto"`, `"Stocks"`, `"ETFs"`,
+    /// `"Indices"`, `"Forex"`, `"Commodities"`, `"Bonds"`) to a [`SymbolClassTab`].
+    pub fn from_asset_class_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "crypto" | "cryptocurrency" => Self::Crypto,
+            "stocks" | "equity" | "stock" => Self::Stocks,
+            "etfs" | "etf" => Self::Etfs,
+            "forex" | "fx" | "currency" => Self::Forex,
+            "indices" | "index" => Self::Indices,
+            "commodities" | "commodity" => Self::Commodities,
+            "bonds" | "bond" | "rates" | "economy" => Self::Bonds,
+            "futures" | "future" => Self::Futures,
+            "memecoins" => Self::Memecoins,
+            _ => Self::Stocks,
         }
     }
 }
@@ -402,6 +433,154 @@ impl StrategyTesterTab {
             Self::Overview => "Overview",
             Self::Performance => "Performance",
             Self::Trades => "Trades",
+        }
+    }
+}
+
+/// Active sub-tab in the Watchlist right-dock panel (`Quotes | News | Calendar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchlistDockTab {
+    #[default]
+    Quotes,
+    News,
+    Calendar,
+}
+
+impl WatchlistDockTab {
+    pub const ALL: [Self; 3] = [Self::Quotes, Self::News, Self::Calendar];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Quotes => "Watchlist",
+            Self::News => "News",
+            Self::Calendar => "Calendar",
+        }
+    }
+}
+
+/// Active sub-tab in the Tables & Screener right-dock panel (`Screener | News | Calendar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TablesDockTab {
+    #[default]
+    Screener,
+    News,
+    Calendar,
+}
+
+impl TablesDockTab {
+    pub const ALL: [Self; 3] = [Self::Screener, Self::News, Self::Calendar];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Screener => "Screener",
+            Self::News => "News",
+            Self::Calendar => "Calendar",
+        }
+    }
+}
+
+/// Multi-market asset-class filter pills inside the Live Screener panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenerAssetFilter {
+    #[default]
+    All,
+    Crypto,
+    Stocks,
+    Forex,
+    Indices,
+    Commodities,
+    Bonds,
+}
+
+impl ScreenerAssetFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Crypto,
+        Self::Stocks,
+        Self::Forex,
+        Self::Indices,
+        Self::Commodities,
+        Self::Bonds,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Crypto => "Crypto",
+            Self::Stocks => "Stocks",
+            Self::Forex => "Forex",
+            Self::Indices => "Indices",
+            Self::Commodities => "Commodities",
+            Self::Bonds => "Bonds",
+        }
+    }
+
+    pub fn matches_asset_class(self, class_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Crypto => class_name.eq_ignore_ascii_case("Crypto"),
+            Self::Stocks => {
+                class_name.eq_ignore_ascii_case("Stocks") || class_name.eq_ignore_ascii_case("ETFs")
+            }
+            Self::Forex => class_name.eq_ignore_ascii_case("Forex"),
+            Self::Indices => class_name.eq_ignore_ascii_case("Indices"),
+            Self::Commodities => class_name.eq_ignore_ascii_case("Commodities"),
+            Self::Bonds => class_name.eq_ignore_ascii_case("Bonds"),
+        }
+    }
+}
+
+/// Sort column in the Live Multi-Market Screener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenerSortField {
+    Symbol,
+    Price,
+    #[default]
+    ChangePct,
+    Volume,
+}
+
+impl ScreenerSortField {
+    pub const ALL: [Self; 4] = [Self::Symbol, Self::Price, Self::ChangePct, Self::Volume];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Symbol => "Sym",
+            Self::Price => "Price",
+            Self::ChangePct => "Chg%",
+            Self::Volume => "Vol",
+        }
+    }
+}
+
+/// Impact level filter for the Live Economic Calendar (`All | High | Med | Low`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarImpactFilter {
+    #[default]
+    All,
+    High,
+    Medium,
+    Low,
+}
+
+impl CalendarImpactFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::High, Self::Medium, Self::Low];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::High => "High",
+            Self::Medium => "Med",
+            Self::Low => "Low",
+        }
+    }
+
+    pub fn matches_impact(self, impact: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::High => impact.eq_ignore_ascii_case("High"),
+            Self::Medium => impact.eq_ignore_ascii_case("Medium") || impact.eq_ignore_ascii_case("Med"),
+            Self::Low => impact.eq_ignore_ascii_case("Low"),
         }
     }
 }
@@ -920,7 +1099,33 @@ impl Default for OrderTicketState {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputStore, InputTarget};
+    use super::{
+        CalendarImpactFilter, InputStore, InputTarget, ScreenerAssetFilter, SymbolClassTab,
+    };
+
+    #[test]
+    fn multi_market_filter_tabs_and_calendar_impacts_map_cleanly() {
+        assert_eq!(SymbolClassTab::from_asset_class_str("Crypto"), SymbolClassTab::Crypto);
+        assert_eq!(SymbolClassTab::from_asset_class_str("Stocks"), SymbolClassTab::Stocks);
+        assert_eq!(SymbolClassTab::from_asset_class_str("ETFs"), SymbolClassTab::Etfs);
+        assert_eq!(SymbolClassTab::from_asset_class_str("Forex"), SymbolClassTab::Forex);
+        assert_eq!(SymbolClassTab::from_asset_class_str("Indices"), SymbolClassTab::Indices);
+        assert_eq!(SymbolClassTab::from_asset_class_str("Commodities"), SymbolClassTab::Commodities);
+        assert_eq!(SymbolClassTab::from_asset_class_str("Bonds"), SymbolClassTab::Bonds);
+        assert_eq!(SymbolClassTab::Bonds.api_filter(), Some("Bonds"));
+        assert_eq!(SymbolClassTab::All.api_filter(), None);
+
+        assert!(ScreenerAssetFilter::Stocks.matches_asset_class("Stocks"));
+        assert!(ScreenerAssetFilter::Stocks.matches_asset_class("ETFs"));
+        assert!(!ScreenerAssetFilter::Stocks.matches_asset_class("Crypto"));
+        assert!(ScreenerAssetFilter::Bonds.matches_asset_class("Bonds"));
+        assert!(ScreenerAssetFilter::Indices.matches_asset_class("Indices"));
+
+        assert!(CalendarImpactFilter::High.matches_impact("High"));
+        assert!(!CalendarImpactFilter::High.matches_impact("Low"));
+        assert!(CalendarImpactFilter::Medium.matches_impact("Medium"));
+        assert!(CalendarImpactFilter::All.matches_impact("Low"));
+    }
 
     #[test]
     fn caret_multiline_navigation_insert_delete_and_undo_work() {

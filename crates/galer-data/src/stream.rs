@@ -1,15 +1,16 @@
 use crate::{
-    LiveTradeTick, binance_interval, crypto_base_quote, is_crypto_instrument, json_f64, json_i64,
-    normalize_binance_symbol, normalize_okx_inst_id, now_ms, parse_price_levels_array,
+    LiveTradeTick, binance_interval, is_crypto_instrument, json_f64, json_i64,
+    normalize_okx_inst_id, now_ms, parse_price_levels_array,
 };
 use galer_liquidity::{PriceLevel, VenueBook};
 use galer_types::{Bar, InstrumentId, Timeframe, VenueId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
@@ -28,53 +29,254 @@ const BINANCE_WS_HOSTS: [&str; 3] = [
     "wss://stream.binance.com:443/stream?streams=",
     "wss://data-stream.binance.vision:9443/stream?streams=",
 ];
+const BINANCE_PERP_WS_HOSTS: [&str; 2] = [
+    "wss://fstream.binance.com/stream?streams=",
+    "wss://fstream.binance.com:443/stream?streams=",
+];
 const BYBIT_SPOT_WS_URL: &str = "wss://stream.bybit.com/v5/public/spot";
 const OKX_PUBLIC_WS_URL: &str = "wss://ws.okx.com:8443/ws/v5/public";
 const KRAKEN_V2_WS_URL: &str = "wss://ws.kraken.com/v2";
+const COINBASE_EXCHANGE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
+
+/// Real-time market session state across 24/7 crypto and scheduled TradFi markets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MarketSession {
+    #[default]
+    Crypto24x7,
+    PreMarket,
+    Regular,
+    PostMarket,
+    Closed,
+}
+
+impl MarketSession {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crypto24x7 => "24/7",
+            Self::PreMarket => "PRE",
+            Self::Regular => "REG",
+            Self::PostMarket => "AH",
+            Self::Closed => "CLOSED",
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub const fn is_extended(self) -> bool {
+        matches!(self, Self::PreMarket | Self::PostMarket)
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Crypto24x7 => 0,
+            Self::PreMarket => 1,
+            Self::Regular => 2,
+            Self::PostMarket => 3,
+            Self::Closed => 4,
+        }
+    }
+
+    const fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::PreMarket,
+            2 => Self::Regular,
+            3 => Self::PostMarket,
+            4 => Self::Closed,
+            _ => Self::Crypto24x7,
+        }
+    }
+}
 
 /// Exchange venue supported by real live WebSocket streaming.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamVenue {
     Binance,
+    BinancePerp,
     Bybit,
     Okx,
     Kraken,
+    Coinbase,
+    Yahoo,
 }
 
 impl StreamVenue {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Binance => "binance",
+            Self::BinancePerp => "binance-perp",
             Self::Bybit => "bybit",
             Self::Okx => "okx",
             Self::Kraken => "kraken",
+            Self::Coinbase => "coinbase",
+            Self::Yahoo => "yahoo",
         }
     }
 
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Binance => "Binance",
+            Self::BinancePerp => "Binance Perp",
             Self::Bybit => "Bybit",
             Self::Okx => "OKX",
             Self::Kraken => "Kraken",
+            Self::Coinbase => "Coinbase",
+            Self::Yahoo => "Yahoo Live",
         }
     }
 
     pub const fn default_fee_bps(self) -> f64 {
         match self {
-            Self::Binance | Self::Bybit => 2.0,
+            Self::Binance | Self::BinancePerp | Self::Bybit => 2.0,
             Self::Okx => 2.5,
             Self::Kraken => 3.5,
+            Self::Coinbase => 4.5,
+            Self::Yahoo => 0.0,
         }
     }
 
     pub const fn default_latency_ms(self) -> u32 {
         match self {
-            Self::Binance => 8,
+            Self::Binance | Self::BinancePerp => 8,
             Self::Bybit => 14,
             Self::Okx => 16,
+            Self::Coinbase => 18,
             Self::Kraken => 22,
+            Self::Yahoo => 25,
         }
+    }
+}
+
+/// Returns `true` when `instrument` identifies a Binance USDM Perpetual Futures contract
+/// (e.g. `BINANCE_PERP:BTCUSDT`, `BINANCE:BTCUSDT.P`, `BINANCE:ETHUSDT-PERP`).
+pub fn is_binance_perp_instrument(instrument: &InstrumentId) -> bool {
+    let exchange = instrument.exchange_part().unwrap_or("");
+    let symbol = instrument.symbol_part();
+    if matches!(
+        exchange,
+        "BINANCE_PERP" | "BINANCE-PERP" | "BINANCEF" | "BINANCE_FUTURES"
+    ) {
+        return true;
+    }
+    if matches!(
+        exchange,
+        "NASDAQ"
+            | "NYSE"
+            | "AMEX"
+            | "ARCA"
+            | "FX"
+            | "FOREX"
+            | "LMAX"
+            | "OANDA"
+            | "COMMODITY"
+            | "COMMODITIES"
+            | "CME"
+            | "INDEX"
+            | "INDICES"
+            | "BOND"
+            | "BONDS"
+            | "RATES"
+            | "TREASURY"
+            | "GLOBAL"
+    ) {
+        return false;
+    }
+    symbol.ends_with(".P")
+        || symbol.ends_with("-PERP")
+        || symbol.ends_with("_PERP")
+        || symbol.ends_with("PERP")
+}
+
+/// Returns `true` for spot or perpetual crypto instruments while rejecting TradFi exchanges.
+pub(crate) fn is_crypto_or_perp_instrument(instrument: &InstrumentId) -> bool {
+    if is_binance_perp_instrument(instrument) {
+        return true;
+    }
+    let exchange = instrument.exchange_part().unwrap_or("");
+    if matches!(
+        exchange,
+        "INDEX"
+            | "INDICES"
+            | "BOND"
+            | "BONDS"
+            | "RATES"
+            | "TREASURY"
+            | "TVC"
+            | "AMEX"
+            | "ARCA"
+            | "OANDA"
+            | "COMEX"
+            | "NYMEX"
+            | "CBOT"
+            | "IDX"
+            | "TSE"
+            | "LSE"
+            | "TSX"
+            | "HKEX"
+            | "GLOBAL"
+    ) {
+        return false;
+    }
+    is_crypto_instrument(instrument)
+}
+
+/// Extracts `(base, quote)` for spot and perpetual crypto instruments (handling `.P` and `PERP`
+/// suffixes while strictly preserving fiat `"USD"` vs `"USDT"` vs `"USDC"`).
+pub(crate) fn stream_crypto_base_quote(instrument: &InstrumentId) -> (String, String) {
+    let sym = instrument.symbol_part().trim().to_ascii_uppercase();
+    let stripped_dot_p = sym.strip_suffix(".P").unwrap_or(&sym);
+    let cleaned = stripped_dot_p.replace(['-', '/', '_'], "");
+    let cleaned = cleaned.strip_suffix("PERP").unwrap_or(&cleaned);
+
+    let (raw_base, quote) = if let Some(base) = cleaned.strip_suffix("USDT")
+        && !base.is_empty()
+    {
+        (base.to_owned(), "USDT".to_owned())
+    } else if let Some(base) = cleaned.strip_suffix("USDC")
+        && !base.is_empty()
+    {
+        (base.to_owned(), "USDC".to_owned())
+    } else if let Some(base) = cleaned.strip_suffix("BUSD")
+        && !base.is_empty()
+    {
+        (base.to_owned(), "USDT".to_owned())
+    } else if let Some(base) = cleaned.strip_suffix("USD")
+        && !base.is_empty()
+    {
+        (base.to_owned(), "USD".to_owned())
+    } else if cleaned.is_empty() {
+        ("BTC".to_owned(), "USDT".to_owned())
+    } else {
+        (cleaned.to_owned(), "USDT".to_owned())
+    };
+
+    let base = if raw_base == "XBT" {
+        "BTC".to_owned()
+    } else {
+        raw_base
+    };
+    (base, quote)
+}
+
+pub(crate) fn stream_normalize_binance_symbol(instrument: &InstrumentId) -> String {
+    let (base, quote) = stream_crypto_base_quote(instrument);
+    let binance_quote = if quote == "USD" { "USDT" } else { quote.as_str() };
+    format!("{base}{binance_quote}")
+}
+
+/// Maps a crypto instrument to its Coinbase Exchange WS product ID (`BTC-USD` / `BTC-USDT`).
+///
+/// Strictly enforces quote-currency separation: Coinbase Exchange delisted `*-USDC` pairs, so
+/// `USDC`-quoted instruments return `None` instead of mixing fiat `USD` books into `USDC`.
+pub fn coinbase_product_id(instrument: &InstrumentId) -> Option<String> {
+    if !is_crypto_or_perp_instrument(instrument) {
+        return None;
+    }
+    let (base, quote) = stream_crypto_base_quote(instrument);
+    match quote.as_str() {
+        "USD" | "USDT" => Some(format!("{base}-{quote}")),
+        _ => None,
     }
 }
 
@@ -160,7 +362,7 @@ impl LocalBookState {
     }
 }
 
-/// Real-time market event pushed from a live exchange WebSocket stream.
+/// Real-time market event pushed from a live exchange or Yahoo Finance WebSocket stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveStreamEvent {
     BookTicker {
@@ -185,8 +387,34 @@ pub enum LiveStreamEvent {
         instrument: InstrumentId,
         book: VenueBook,
     },
+    LiveQuote {
+        instrument: InstrumentId,
+        price: f64,
+        bid: Option<f64>,
+        ask: Option<f64>,
+        change_24h_pct: Option<f64>,
+        volume_24h: Option<f64>,
+        session: MarketSession,
+        ts_ms: i64,
+    },
     Connected(String),
     Disconnected(String),
+}
+
+/// Alias for [`LiveStreamEvent`] matching multi-market real-time quote event terminology.
+pub type StreamEvent = LiveStreamEvent;
+
+/// Coalesced real-time quote payload carried inside [`CoalescedStreamBatch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveStreamQuote {
+    pub instrument: InstrumentId,
+    pub price: f64,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub change_24h_pct: Option<f64>,
+    pub volume_24h: Option<f64>,
+    pub session: MarketSession,
+    pub ts_ms: i64,
 }
 
 /// Lock-free real-time socket health & throughput snapshot for the UI topbar.
@@ -226,6 +454,9 @@ pub struct CoalescedStreamBatch {
     pub latest_depths: Vec<(InstrumentId, VenueBook)>,
     pub trades: Vec<(InstrumentId, LiveTradeTick)>,
     pub trade_summary: Option<TradeBatchSummary>,
+    /// Freshest multi-asset real-time quote (Yahoo Finance Live WS for Equities/FX/Indices/Commodities/Bonds
+    /// or Coinbase ticker for crypto).
+    pub latest_live_quote: Option<LiveStreamQuote>,
 }
 
 impl CoalescedStreamBatch {
@@ -235,7 +466,7 @@ impl CoalescedStreamBatch {
 }
 
 #[derive(Debug)]
-struct StreamTelemetry {
+pub(crate) struct StreamTelemetry {
     connected: AtomicBool,
     wire_latency_ms: AtomicU32,
     msgs_per_sec: AtomicU32,
@@ -243,10 +474,11 @@ struct StreamTelemetry {
     window_start_ms: AtomicI64,
     total_messages: AtomicU64,
     last_msg_ms: AtomicI64,
+    session: AtomicU8,
 }
 
 impl StreamTelemetry {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             connected: AtomicBool::new(false),
             wire_latency_ms: AtomicU32::new(0),
@@ -255,10 +487,19 @@ impl StreamTelemetry {
             window_start_ms: AtomicI64::new(now_ms()),
             total_messages: AtomicU64::new(0),
             last_msg_ms: AtomicI64::new(0),
+            session: AtomicU8::new(MarketSession::Crypto24x7.to_u8()),
         }
     }
 
-    fn set_connected(&self, on: bool, handshake_rtt_ms: Option<u32>) {
+    pub(crate) fn set_session(&self, session: MarketSession) {
+        self.session.store(session.to_u8(), Ordering::Release);
+    }
+
+    pub(crate) fn session(&self) -> MarketSession {
+        MarketSession::from_u8(self.session.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_connected(&self, on: bool, handshake_rtt_ms: Option<u32>) {
         self.connected.store(on, Ordering::Release);
         if on {
             if let Some(rtt) = handshake_rtt_ms
@@ -271,7 +512,7 @@ impl StreamTelemetry {
         }
     }
 
-    fn record_ping_rtt(&self, rtt_ms: u32) {
+    pub(crate) fn record_ping_rtt(&self, rtt_ms: u32) {
         let sample = rtt_ms.clamp(1, 5_000);
         let prev = self.wire_latency_ms.load(Ordering::Relaxed);
         let smoothed = if prev == 0 {
@@ -282,7 +523,7 @@ impl StreamTelemetry {
         self.wire_latency_ms.store(smoothed.max(1), Ordering::Relaxed);
     }
 
-    fn record_message(&self) {
+    pub(crate) fn record_message(&self) {
         let now = now_ms();
         self.last_msg_ms.store(now, Ordering::Relaxed);
         self.total_messages.fetch_add(1, Ordering::Relaxed);
@@ -425,6 +666,47 @@ impl LiveStreamHandle {
                     depths_by_venue.insert(vkey, (instrument.clone(), book.clone()));
                     batch.latest_depth = Some((instrument, book));
                 }
+                LiveStreamEvent::LiveQuote {
+                    instrument,
+                    price,
+                    bid,
+                    ask,
+                    change_24h_pct,
+                    volume_24h,
+                    session,
+                    ts_ms,
+                } => {
+                    if !is_crypto_or_perp_instrument(&instrument) && price.is_finite() && price > 0.0
+                    {
+                        if let Some(ref mut summary) = batch.trade_summary {
+                            summary.high = summary.high.max(price);
+                            summary.low = summary.low.min(price);
+                            summary.close = price;
+                            summary.last_timestamp_ms = summary.last_timestamp_ms.max(ts_ms);
+                            summary.trade_count = summary.trade_count.saturating_add(1);
+                        } else {
+                            batch.trade_summary = Some(TradeBatchSummary {
+                                instrument: instrument.clone(),
+                                high: price,
+                                low: price,
+                                close: price,
+                                total_volume: 0.0,
+                                last_timestamp_ms: ts_ms,
+                                trade_count: 1,
+                            });
+                        }
+                    }
+                    batch.latest_live_quote = Some(LiveStreamQuote {
+                        instrument,
+                        price,
+                        bid,
+                        ask,
+                        change_24h_pct,
+                        volume_24h,
+                        session,
+                        ts_ms,
+                    });
+                }
                 LiveStreamEvent::Connected(lbl) => {
                     batch.connected = Some(lbl);
                     batch.disconnected = None;
@@ -445,6 +727,11 @@ impl LiveStreamHandle {
         self.telemetry.snapshot()
     }
 
+    /// Returns the most recent market trading session reported by this live stream.
+    pub fn session(&self) -> MarketSession {
+        self.telemetry.session()
+    }
+
     /// Signals the background WebSocket worker thread to terminate cleanly.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -458,10 +745,10 @@ impl Drop for LiveStreamHandle {
 }
 
 fn binance_stream_channels(instrument: &InstrumentId, timeframe: Timeframe) -> Option<(String, String)> {
-    if !is_crypto_instrument(instrument) {
+    if !is_crypto_or_perp_instrument(instrument) {
         return None;
     }
-    let sym_upper = normalize_binance_symbol(instrument);
+    let sym_upper = stream_normalize_binance_symbol(instrument);
     if sym_upper.is_empty() {
         return None;
     }
@@ -474,17 +761,21 @@ fn binance_stream_channels(instrument: &InstrumentId, timeframe: Timeframe) -> O
 }
 
 /// Returns the primary Binance low-latency combined WebSocket URL (`@bookTicker`, `@aggTrade`,
-/// `@kline_`, `@depth20@100ms`) for a crypto instrument.
+/// `@kline_`, `@depth20@100ms`) for a spot or USDM perpetual crypto instrument.
 pub fn binance_combined_stream_url(
     instrument: &InstrumentId,
     timeframe: Timeframe,
 ) -> Option<(String, String)> {
     let (sym_upper, streams) = binance_stream_channels(instrument, timeframe)?;
-    let primary_host = BINANCE_WS_HOSTS.first().copied().unwrap_or_default();
+    let primary_host = if is_binance_perp_instrument(instrument) {
+        BINANCE_PERP_WS_HOSTS.first().copied().unwrap_or_default()
+    } else {
+        BINANCE_WS_HOSTS.first().copied().unwrap_or_default()
+    };
     Some((sym_upper, format!("{primary_host}{streams}")))
 }
 
-fn configure_low_latency_socket(stream: &mut MaybeTlsStream<TcpStream>) {
+pub(crate) fn configure_low_latency_socket(stream: &mut MaybeTlsStream<TcpStream>) {
     let apply = |tcp: &TcpStream| {
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
@@ -493,6 +784,26 @@ fn configure_low_latency_socket(stream: &mut MaybeTlsStream<TcpStream>) {
     match stream {
         MaybeTlsStream::Plain(tcp) => apply(tcp),
         MaybeTlsStream::Rustls(tls) => apply(&tls.sock),
+        _ => {}
+    }
+}
+
+/// Stamps live WebSocket `Depth` (`VenueBook`) and `BookTicker` events with the local host
+/// reception clock right before channel dispatch so multi-venue staleness checks
+/// (`galer_liquidity::fresh_books_for`, 1,500ms window) stay immune to Windows/macOS NTP skew
+/// across Binance, Bybit, OKX, Kraken, Coinbase, and Yahoo Live streams.
+///
+/// Pure parsers remain untouched so unit tests keep exact parsed fixture timestamps; `Kline` bar
+/// open times and `Trade` print timestamps are preserved verbatim.
+pub(crate) fn stamp_local_reception_time(ev: &mut LiveStreamEvent) {
+    let local_now = now_ms();
+    match ev {
+        LiveStreamEvent::Depth { book, .. } => {
+            book.timestamp_ms = local_now;
+        }
+        LiveStreamEvent::BookTicker { timestamp_ms, .. } => {
+            *timestamp_ms = local_now;
+        }
         _ => {}
     }
 }
@@ -521,7 +832,8 @@ fn run_socket_read_loop(
         }
         match socket.read() {
             Ok(Message::Text(txt)) => {
-                if let Some(event) = parse_binance_stream_message(&txt, instrument, timeframe) {
+                if let Some(mut event) = parse_binance_stream_message(&txt, instrument, timeframe) {
+                    stamp_local_reception_time(&mut event);
                     telemetry.record_message();
                     if tx.send(event).is_err() {
                         stop.store(true, Ordering::Release);
@@ -557,7 +869,8 @@ fn run_socket_read_loop(
     "stopped".to_owned()
 }
 
-/// Starts a background low-latency Binance combined WebSocket stream for a crypto instrument.
+/// Starts a background low-latency Binance combined WebSocket stream for a spot or USDM perpetual
+/// crypto instrument.
 ///
 /// Subscribes simultaneously to:
 /// - `@bookTicker` (0ms instant top-of-book NBBO push)
@@ -565,14 +878,23 @@ fn run_socket_read_loop(
 /// - `@kline_{iv}` (authoritative OHLCV candle open/close sync)
 /// - `@depth20@100ms` (10 Hz 20-level L2 order book stream)
 ///
+/// Routes perpetual instruments (`BINANCE_PERP:*`, `*.P`, `*-PERP`) to `wss://fstream.binance.com`
+/// and spot instruments to `wss://stream.binance.com:9443`.
 /// Uses `TCP_NODELAY`, multi-host failover, and fast exponential reconnect backoff.
-/// Returns `None` for non-crypto instruments (equities, ETFs, FX, and commodities use HTTP/Yahoo feeds).
+/// Returns `None` for non-crypto instruments (use [`start_multi_venue_ws_stream`] for all-market streaming).
 pub fn start_live_ws_stream(
     instrument: InstrumentId,
     timeframe: Timeframe,
 ) -> Option<LiveStreamHandle> {
+    let is_perp = is_binance_perp_instrument(&instrument);
     let (sym_upper, streams) = binance_stream_channels(&instrument, timeframe)?;
-    let urls: Vec<String> = BINANCE_WS_HOSTS
+    let hosts: &[&str] = if is_perp {
+        &BINANCE_PERP_WS_HOSTS
+    } else {
+        &BINANCE_WS_HOSTS
+    };
+    let venue_tag = if is_perp { "Binance Perp" } else { "Binance" };
+    let urls: Vec<String> = hosts
         .iter()
         .map(|host| format!("{host}{streams}"))
         .collect();
@@ -599,7 +921,7 @@ pub fn start_live_ws_stream(
                         worker_telemetry.set_connected(true, None);
                         if tx
                             .send(LiveStreamEvent::Connected(format!(
-                                "WS · Binance ({sym_upper})"
+                                "WS · {venue_tag} ({sym_upper})"
                             )))
                             .is_err()
                         {
@@ -620,7 +942,7 @@ pub fn start_live_ws_stream(
                         }
                         if tx
                             .send(LiveStreamEvent::Disconnected(format!(
-                                "WS · Binance ({sym_upper}): {reason}"
+                                "WS · {venue_tag} ({sym_upper}): {reason}"
                             )))
                             .is_err()
                         {
@@ -634,7 +956,7 @@ pub fn start_live_ws_stream(
                         }
                         if tx
                             .send(LiveStreamEvent::Disconnected(format!(
-                                "WS · Binance ({sym_upper}): {err}"
+                                "WS · {venue_tag} ({sym_upper}): {err}"
                             )))
                             .is_err()
                         {
@@ -757,7 +1079,7 @@ fn parse_depth_event(data: &Value, instrument: &InstrumentId) -> Option<LiveStre
     }
     let timestamp_ms = data.get("E").and_then(json_i64).unwrap_or_else(now_ms);
     let venue = VenueId::new("binance").ok()?;
-    let binance_sym = normalize_binance_symbol(instrument);
+    let binance_sym = stream_normalize_binance_symbol(instrument);
     let book_quote = if binance_sym.ends_with("USDC") {
         "USDC"
     } else {
@@ -817,7 +1139,7 @@ pub fn parse_binance_stream_message(
 }
 
 fn kraken_v2_symbol(instrument: &InstrumentId) -> String {
-    let (base, quote) = crypto_base_quote(instrument);
+    let (base, quote) = stream_crypto_base_quote(instrument);
     format!("{base}/{quote}")
 }
 
@@ -873,7 +1195,7 @@ pub fn parse_bybit_stream_message(
     let Some(topic) = root.get("topic").and_then(Value::as_str) else {
         return Vec::new();
     };
-    let (_, quote) = crypto_base_quote(instrument);
+    let (_, quote) = stream_crypto_base_quote(instrument);
     let book_quote = if quote == "USDC" { "USDC" } else { "USDT" };
     let msg_ts = root.get("ts").and_then(json_i64).unwrap_or_else(now_ms);
     let mut events = Vec::new();
@@ -980,7 +1302,7 @@ pub fn parse_okx_stream_message(
     let Some(rows) = root.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let (_, quote) = crypto_base_quote(instrument);
+    let (_, quote) = stream_crypto_base_quote(instrument);
     let book_quote = if quote == "USDC" { "USDC" } else { "USDT" };
     let mut events = Vec::new();
 
@@ -1080,7 +1402,7 @@ pub fn parse_kraken_v2_stream_message(
     let Some(rows) = root.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let (_, expected_quote) = crypto_base_quote(instrument);
+    let (_, expected_quote) = stream_crypto_base_quote(instrument);
     let mut events = Vec::new();
 
     if channel == "book" {
@@ -1177,6 +1499,192 @@ pub fn parse_kraken_v2_stream_message(
     events
 }
 
+/// Pure parser for Coinbase Exchange WebSocket frames (`snapshot`, `l2update`, `match`,
+/// `last_match`, and `ticker`), strictly enforcing quote currency separation (`BTC-USD` vs `BTC-USDT`).
+pub fn parse_coinbase_stream_message(
+    raw: &str,
+    instrument: &InstrumentId,
+    book_state: &mut LocalBookState,
+) -> Vec<LiveStreamEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(msg_type) = root.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let (_, expected_quote) = stream_crypto_base_quote(instrument);
+    if let Some(product_id) = root.get("product_id").and_then(Value::as_str)
+        && let Some((_, prod_quote)) = product_id.split_once('-')
+        && !prod_quote.trim().eq_ignore_ascii_case(&expected_quote)
+    {
+        return Vec::new();
+    }
+
+    let mut events = Vec::new();
+    match msg_type {
+        "snapshot" => {
+            book_state.clear();
+            if let Some(bids) = root.get("bids").and_then(Value::as_array) {
+                for row in bids {
+                    if let Some(arr) = row.as_array()
+                        && let (Some(px), Some(qty)) = (
+                            arr.first().and_then(json_f64),
+                            arr.get(1).and_then(json_f64),
+                        )
+                    {
+                        book_state.apply_bid(px, qty);
+                    }
+                }
+            }
+            if let Some(asks) = root.get("asks").and_then(Value::as_array) {
+                for row in asks {
+                    if let Some(arr) = row.as_array()
+                        && let (Some(px), Some(qty)) = (
+                            arr.first().and_then(json_f64),
+                            arr.get(1).and_then(json_f64),
+                        )
+                    {
+                        book_state.apply_ask(px, qty);
+                    }
+                }
+            }
+            let ts = root
+                .get("time")
+                .and_then(parse_rfc3339_or_epoch_ms)
+                .unwrap_or_else(now_ms);
+            if let Some(book) = book_state.to_venue_book(
+                StreamVenue::Coinbase,
+                instrument,
+                &expected_quote,
+                ts,
+                20,
+            ) {
+                events.push(LiveStreamEvent::Depth {
+                    instrument: instrument.clone(),
+                    book,
+                });
+            }
+        }
+        "l2update" => {
+            if let Some(changes) = root.get("changes").and_then(Value::as_array) {
+                for row in changes {
+                    if let Some(arr) = row.as_array()
+                        && let (Some(side), Some(px), Some(qty)) = (
+                            arr.first().and_then(Value::as_str),
+                            arr.get(1).and_then(json_f64),
+                            arr.get(2).and_then(json_f64),
+                        )
+                    {
+                        if side.eq_ignore_ascii_case("buy") {
+                            book_state.apply_bid(px, qty);
+                        } else if side.eq_ignore_ascii_case("sell") {
+                            book_state.apply_ask(px, qty);
+                        }
+                    }
+                }
+            }
+            let ts = root
+                .get("time")
+                .and_then(parse_rfc3339_or_epoch_ms)
+                .unwrap_or_else(now_ms);
+            if let Some(book) = book_state.to_venue_book(
+                StreamVenue::Coinbase,
+                instrument,
+                &expected_quote,
+                ts,
+                20,
+            ) {
+                events.push(LiveStreamEvent::Depth {
+                    instrument: instrument.clone(),
+                    book,
+                });
+            }
+        }
+        "match" | "last_match" => {
+            let Some(price) = root.get("price").and_then(json_f64).filter(|p| *p > 0.0) else {
+                return events;
+            };
+            let Some(quantity) = root.get("size").and_then(json_f64).filter(|q| *q > 0.0) else {
+                return events;
+            };
+            // On Coinbase Exchange `match`/`last_match`, `side` is the MAKER order side.
+            // Maker "buy" => taker sold into the bid => is_buyer_maker = true.
+            let side = root.get("side").and_then(Value::as_str).unwrap_or("sell");
+            let is_buyer_maker = side.eq_ignore_ascii_case("buy");
+            let timestamp_ms = root
+                .get("time")
+                .and_then(parse_rfc3339_or_epoch_ms)
+                .unwrap_or_else(now_ms);
+            let id = root
+                .get("trade_id")
+                .and_then(json_i64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| format!("coinbase-{timestamp_ms}"));
+            events.push(LiveStreamEvent::Trade {
+                instrument: instrument.clone(),
+                trade: LiveTradeTick {
+                    id,
+                    price,
+                    quantity,
+                    is_buyer_maker,
+                    timestamp_ms,
+                    venue: "coinbase".to_owned(),
+                },
+            });
+        }
+        "ticker" => {
+            let Some(price) = root.get("price").and_then(json_f64).filter(|p| *p > 0.0) else {
+                return events;
+            };
+            let ts_ms = root
+                .get("time")
+                .and_then(parse_rfc3339_or_epoch_ms)
+                .unwrap_or_else(now_ms);
+            let bid = root.get("best_bid").and_then(json_f64).filter(|v| *v > 0.0);
+            let bid_qty = root
+                .get("best_bid_size")
+                .and_then(json_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let ask = root.get("best_ask").and_then(json_f64).filter(|v| *v > 0.0);
+            let ask_qty = root
+                .get("best_ask_size")
+                .and_then(json_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let open_24h = root.get("open_24h").and_then(json_f64).filter(|v| *v > 0.0);
+            let change_24h_pct = open_24h.map(|o| ((price - o) / o) * 100.0);
+            let volume_24h = root
+                .get("volume_24h")
+                .and_then(json_f64)
+                .map(|v| v.max(0.0));
+
+            if let (Some(best_bid), Some(best_ask)) = (bid, ask) {
+                events.push(LiveStreamEvent::BookTicker {
+                    instrument: instrument.clone(),
+                    best_bid,
+                    best_bid_qty: bid_qty,
+                    best_ask,
+                    best_ask_qty: ask_qty,
+                    timestamp_ms: ts_ms,
+                });
+            }
+            events.push(LiveStreamEvent::LiveQuote {
+                instrument: instrument.clone(),
+                price,
+                bid,
+                ask,
+                change_24h_pct,
+                volume_24h,
+                session: MarketSession::Crypto24x7,
+                ts_ms,
+            });
+        }
+        _ => {}
+    }
+    events
+}
+
 fn spawn_secondary_venue_worker(
     venue: StreamVenue,
     instrument: InstrumentId,
@@ -1185,16 +1693,16 @@ fn spawn_secondary_venue_worker(
     telemetry: Arc<StreamTelemetry>,
     emit_connection_status: bool,
 ) -> bool {
-    let (_, quote) = crypto_base_quote(&instrument);
+    let (_, quote) = stream_crypto_base_quote(&instrument);
     let is_stablecoin = quote == "USDT" || quote == "USDC";
-    let (ws_url, subscribe_payloads, ping_text): (&'static str, Vec<String>, &'static str) =
+    let (ws_url, subscribe_payloads, ping_text): (&'static str, Vec<String>, Option<&'static str>) =
         match venue {
-            StreamVenue::Binance => return false,
+            StreamVenue::Binance | StreamVenue::BinancePerp | StreamVenue::Yahoo => return false,
             StreamVenue::Bybit => {
                 if !is_stablecoin {
                     return false;
                 }
-                let sym = normalize_binance_symbol(&instrument);
+                let sym = stream_normalize_binance_symbol(&instrument);
                 let sub = json!({
                     "op": "subscribe",
                     "args": [
@@ -1203,7 +1711,7 @@ fn spawn_secondary_venue_worker(
                     ]
                 })
                 .to_string();
-                (BYBIT_SPOT_WS_URL, vec![sub], r#"{"op":"ping"}"#)
+                (BYBIT_SPOT_WS_URL, vec![sub], Some(r#"{"op":"ping"}"#))
             }
             StreamVenue::Okx => {
                 if !is_stablecoin {
@@ -1218,7 +1726,7 @@ fn spawn_secondary_venue_worker(
                     ]
                 })
                 .to_string();
-                (OKX_PUBLIC_WS_URL, vec![sub], "ping")
+                (OKX_PUBLIC_WS_URL, vec![sub], Some("ping"))
             }
             StreamVenue::Kraken => {
                 let pair = kraken_v2_symbol(&instrument);
@@ -1232,7 +1740,24 @@ fn spawn_secondary_venue_worker(
                     "params": { "channel": "trade", "symbol": [pair] }
                 })
                 .to_string();
-                (KRAKEN_V2_WS_URL, vec![sub_book, sub_trade], r#"{"method":"ping"}"#)
+                (
+                    KRAKEN_V2_WS_URL,
+                    vec![sub_book, sub_trade],
+                    Some(r#"{"method":"ping"}"#),
+                )
+            }
+            StreamVenue::Coinbase => {
+                let Some(product_id) = coinbase_product_id(&instrument) else {
+                    return false;
+                };
+                // Use `level2_batch` (unauthenticated 50-level L2 book) alongside `ticker` and `matches`.
+                let sub = json!({
+                    "type": "subscribe",
+                    "product_ids": [product_id],
+                    "channels": ["ticker", "matches", "level2_batch"]
+                })
+                .to_string();
+                (COINBASE_EXCHANGE_WS_URL, vec![sub], None)
             }
         };
 
@@ -1242,8 +1767,13 @@ fn spawn_secondary_venue_worker(
         .spawn(move || {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
             while !stop.load(Ordering::Acquire) {
+                let connect_started = Instant::now();
                 if let Ok((mut socket, _)) = tungstenite::connect(ws_url) {
                     configure_low_latency_socket(socket.get_mut());
+                    let handshake_rtt = connect_started
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32;
                     backoff_ms = INITIAL_BACKOFF_MS;
                     let mut sub_ok = true;
                     for payload in &subscribe_payloads {
@@ -1257,7 +1787,7 @@ fn spawn_secondary_venue_worker(
                         continue;
                     }
                     if emit_connection_status {
-                        telemetry.set_connected(true, None);
+                        telemetry.set_connected(true, Some(handshake_rtt.max(1)));
                         let _ = tx.send(LiveStreamEvent::Connected(format!(
                             "WS · {} ({})",
                             venue.display_name(),
@@ -1266,10 +1796,18 @@ fn spawn_secondary_venue_worker(
                     }
                     let mut book_state = LocalBookState::default();
                     let mut last_ping = Instant::now();
+                    let mut ping_sent_at: Option<Instant> = None;
                     while !stop.load(Ordering::Acquire) {
                         if last_ping.elapsed() >= Duration::from_secs(18) {
                             last_ping = Instant::now();
-                            if socket.send(Message::Text(ping_text.into())).is_err() {
+                            let send_res = match ping_text {
+                                Some(txt) => socket.send(Message::Text(txt.into())),
+                                None => {
+                                    ping_sent_at = Some(Instant::now());
+                                    socket.send(Message::Ping(b"galer-cb".to_vec().into()))
+                                }
+                            };
+                            if send_res.is_err() {
                                 break;
                             }
                         }
@@ -1291,9 +1829,24 @@ fn spawn_secondary_venue_worker(
                                         &instrument,
                                         &mut book_state,
                                     ),
-                                    StreamVenue::Binance => Vec::new(),
+                                    StreamVenue::Coinbase => parse_coinbase_stream_message(
+                                        &txt,
+                                        &instrument,
+                                        &mut book_state,
+                                    ),
+                                    StreamVenue::Binance
+                                    | StreamVenue::BinancePerp
+                                    | StreamVenue::Yahoo => Vec::new(),
                                 };
-                                for ev in parsed {
+                                for mut ev in parsed {
+                                    // Keep primary Binance 0ms BookTicker authoritative when running
+                                    // Coinbase as a secondary L2/trade venue on USDT pairs.
+                                    if !emit_connection_status
+                                        && matches!(ev, LiveStreamEvent::BookTicker { .. })
+                                    {
+                                        continue;
+                                    }
+                                    stamp_local_reception_time(&mut ev);
                                     telemetry.record_message();
                                     if tx.send(ev).is_err() {
                                         stop.store(true, Ordering::Release);
@@ -1304,6 +1857,16 @@ fn spawn_secondary_venue_worker(
                             Ok(Message::Ping(p)) => {
                                 if socket.send(Message::Pong(p)).is_err() {
                                     break;
+                                }
+                            }
+                            Ok(Message::Pong(_)) => {
+                                if let Some(sent) = ping_sent_at.take() {
+                                    let rtt = sent
+                                        .elapsed()
+                                        .as_millis()
+                                        .min(u128::from(u32::MAX))
+                                        as u32;
+                                    telemetry.record_ping_rtt(rtt.max(1));
                                 }
                             }
                             Ok(Message::Close(_)) => break,
@@ -1340,16 +1903,35 @@ fn spawn_secondary_venue_worker(
         .is_ok()
 }
 
-/// Starts a single-venue live WebSocket stream (`Binance`, `Bybit`, `Okx`, or `Kraken` v2).
+/// Starts a single-venue live WebSocket stream (`Binance`, `BinancePerp`, `Bybit`, `Okx`, `Kraken`,
+/// `Coinbase`, or `Yahoo` Live Protobuf WS).
 pub fn start_venue_ws_stream(
     venue: StreamVenue,
     instrument: InstrumentId,
     timeframe: Timeframe,
 ) -> Option<LiveStreamHandle> {
-    if !is_crypto_instrument(&instrument) {
+    if venue == StreamVenue::Yahoo {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(StreamTelemetry::new());
+        if !crate::yahoo_ws::spawn_yahoo_stream_for_instrument(
+            instrument,
+            tx,
+            Arc::clone(&stop),
+            Arc::clone(&telemetry),
+        ) {
+            return None;
+        }
+        return Some(LiveStreamHandle {
+            stop,
+            rx,
+            telemetry,
+        });
+    }
+    if !is_crypto_or_perp_instrument(&instrument) {
         return None;
     }
-    if venue == StreamVenue::Binance {
+    if matches!(venue, StreamVenue::Binance | StreamVenue::BinancePerp) {
         return start_live_ws_stream(instrument, timeframe);
     }
     let (tx, rx) = mpsc::channel();
@@ -1372,19 +1954,54 @@ pub fn start_venue_ws_stream(
     })
 }
 
-/// Starts simultaneous real multi-venue live WebSocket streams across **Binance**, **Bybit**,
-/// **OKX**, and **Kraken v2** (respecting quote currency separation so fiat `USD` symbols stream
-/// Kraken `BTC/USD` without mixing `USDT` books). Dropping the returned handle stops all workers.
+/// Starts simultaneous real multi-venue live WebSocket streams across EVERY asset class:
+/// - **Spot Crypto (`USDT`/`USDC`)**: Binance + Bybit + OKX + Kraken v2 + Coinbase (where listed).
+/// - **Fiat `USD` Crypto (`COINBASE:BTCUSD`, `KRAKEN:BTCUSD`)**: Coinbase + Kraken v2 (strictly
+///   preserving USD vs USDT quote separation).
+/// - **Perpetual Futures (`BINANCE_PERP:*`, `*.P`, `*-PERP`)**: Binance USDM Futures (`wss://fstream.binance.com`).
+/// - **Non-Crypto (Stocks, ETFs, Indices, Forex, Commodities, Bonds)**: Yahoo Finance Live Protobuf
+///   WebSocket (`wss://streamer.finance.yahoo.com/`) streaming sub-second quotes into forming candles.
+///
+/// Dropping the returned handle cleanly stops all worker threads.
 pub fn start_multi_venue_ws_stream(
     instrument: InstrumentId,
     timeframe: Timeframe,
 ) -> Option<LiveStreamHandle> {
-    if !is_crypto_instrument(&instrument) {
-        return None;
+    if !is_crypto_or_perp_instrument(&instrument) {
+        return start_venue_ws_stream(StreamVenue::Yahoo, instrument, timeframe);
     }
-    let (_, quote) = crypto_base_quote(&instrument);
+    if is_binance_perp_instrument(&instrument) {
+        return start_live_ws_stream(instrument, timeframe);
+    }
+    let (_, quote) = stream_crypto_base_quote(&instrument);
     if quote == "USD" {
-        return start_venue_ws_stream(StreamVenue::Kraken, instrument, timeframe);
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(StreamTelemetry::new());
+        let cb_ok = spawn_secondary_venue_worker(
+            StreamVenue::Coinbase,
+            instrument.clone(),
+            tx.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&telemetry),
+            true,
+        );
+        let kr_ok = spawn_secondary_venue_worker(
+            StreamVenue::Kraken,
+            instrument,
+            tx,
+            Arc::clone(&stop),
+            Arc::clone(&telemetry),
+            !cb_ok,
+        );
+        if !cb_ok && !kr_ok {
+            return None;
+        }
+        return Some(LiveStreamHandle {
+            stop,
+            rx,
+            telemetry,
+        });
     }
 
     let (sym_upper, streams) = binance_stream_channels(&instrument, timeframe)?;
@@ -1401,6 +2018,12 @@ pub fn start_multi_venue_ws_stream(
     let b_stop = Arc::clone(&stop);
     let b_tel = Arc::clone(&telemetry);
     let b_inst = instrument.clone();
+    let has_coinbase = coinbase_product_id(&instrument).is_some();
+    let conn_label = if has_coinbase {
+        format!("WS · Binance + Bybit + OKX + Kraken + Coinbase ({sym_upper})")
+    } else {
+        format!("WS · Binance + Bybit + OKX + Kraken ({sym_upper})")
+    };
     let spawn_res = std::thread::Builder::new()
         .name("galer-ws-binance".to_owned())
         .spawn(move || {
@@ -1417,9 +2040,7 @@ pub fn start_multi_venue_ws_stream(
                         backoff_ms = INITIAL_BACKOFF_MS;
                         b_tel.set_connected(true, None);
                         if b_tx
-                            .send(LiveStreamEvent::Connected(format!(
-                                "WS · Binance + Bybit + OKX + Kraken ({sym_upper})"
-                            )))
+                            .send(LiveStreamEvent::Connected(conn_label.clone()))
                             .is_err()
                         {
                             break;
@@ -1477,8 +2098,13 @@ pub fn start_multi_venue_ws_stream(
         return None;
     }
 
-    // 2. Real Bybit, OKX, and Kraken v2 L2 depth + live trade streams on true venue tags
-    for sec_venue in [StreamVenue::Bybit, StreamVenue::Okx, StreamVenue::Kraken] {
+    // 2. Real Bybit, OKX, Kraken v2, and Coinbase L2 depth + live trade streams on true venue tags
+    for sec_venue in [
+        StreamVenue::Bybit,
+        StreamVenue::Okx,
+        StreamVenue::Kraken,
+        StreamVenue::Coinbase,
+    ] {
         let _ = spawn_secondary_venue_worker(
             sec_venue,
             instrument.clone(),
@@ -1881,6 +2507,272 @@ mod tests {
             assert_eq!(trade.id, "445566");
         } else {
             panic!("expected Kraken v2 trade");
+        }
+    }
+
+    #[test]
+    fn parses_real_coinbase_exchange_ws_frames_with_quote_separation() {
+        let cb_usd = InstrumentId::new("COINBASE:BTCUSD").unwrap();
+        let bin_usdt = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let bin_usdc = InstrumentId::new("BINANCE:BTCUSDC").unwrap();
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+
+        assert_eq!(coinbase_product_id(&cb_usd).as_deref(), Some("BTC-USD"));
+        assert_eq!(coinbase_product_id(&bin_usdt).as_deref(), Some("BTC-USDT"));
+        assert!(coinbase_product_id(&bin_usdc).is_none());
+        assert!(coinbase_product_id(&nvda).is_none());
+
+        let mut cb_book = LocalBookState::default();
+
+        // Real snapshot frame from wss://ws-feed.exchange.coinbase.com (level2_batch)
+        let snap = r#"{
+            "type": "snapshot",
+            "product_id": "BTC-USD",
+            "bids": [["47173.17", "0.500"], ["47172.00", "1.250"]],
+            "asks": [["47173.18", "0.14532674"], ["47174.00", "2.100"]]
+        }"#;
+        // Must reject BTC-USD frame when instrument is USDT-quoted!
+        assert!(
+            parse_coinbase_stream_message(snap, &bin_usdt, &mut cb_book).is_empty(),
+            "Coinbase BTC-USD must be rejected on BINANCE:BTCUSDT"
+        );
+
+        let snap_evs = parse_coinbase_stream_message(snap, &cb_usd, &mut cb_book);
+        assert_eq!(snap_evs.len(), 1);
+        if let Some(LiveStreamEvent::Depth { book, .. }) = snap_evs.first() {
+            assert_eq!(book.venue.as_str(), "coinbase");
+            assert_eq!(book.quote_currency.as_deref(), Some("USD"));
+            assert!((book.best_bid().unwrap().price - 47_173.17).abs() < 1e-6);
+            assert!((book.best_ask().unwrap().price - 47_173.18).abs() < 1e-6);
+        } else {
+            panic!("expected Coinbase depth snapshot");
+        }
+
+        // Real l2update frame removing old best bid and inserting new best bid
+        let l2_upd = r#"{
+            "type": "l2update",
+            "product_id": "BTC-USD",
+            "changes": [["buy", "47173.17", "0.00000000"], ["buy", "47173.10", "0.850"]],
+            "time": "2026-12-19T13:41:40.432181Z"
+        }"#;
+        let upd_evs = parse_coinbase_stream_message(l2_upd, &cb_usd, &mut cb_book);
+        if let Some(LiveStreamEvent::Depth { book, .. }) = upd_evs.first() {
+            assert!((book.best_bid().unwrap().price - 47_173.10).abs() < 1e-6);
+            assert_eq!(book.bids.len(), 2);
+        } else {
+            panic!("expected Coinbase l2update depth");
+        }
+
+        // Real last_match frame from Coinbase Exchange WS
+        let match_msg = r#"{
+            "type": "last_match",
+            "trade_id": 1194443711,
+            "side": "buy",
+            "size": "0.125",
+            "price": "47173.17",
+            "product_id": "BTC-USD",
+            "time": "2026-12-19T13:41:39.695593Z"
+        }"#;
+        let trade_evs = parse_coinbase_stream_message(match_msg, &cb_usd, &mut cb_book);
+        assert_eq!(trade_evs.len(), 1);
+        if let Some(LiveStreamEvent::Trade { trade, .. }) = trade_evs.first() {
+            assert_eq!(trade.venue, "coinbase");
+            assert_eq!(trade.id, "1194443711");
+            assert!(trade.is_buyer_maker);
+            assert!((trade.price - 47_173.17).abs() < 1e-6);
+            assert!((trade.quantity - 0.125).abs() < 1e-6);
+        } else {
+            panic!("expected Coinbase trade");
+        }
+
+        // Real ticker frame emitting BookTicker + LiveQuote
+        let ticker_msg = r#"{
+            "type": "ticker",
+            "product_id": "BTC-USD",
+            "price": "47173.17",
+            "open_24h": "44052.92",
+            "volume_24h": "12982.0675",
+            "best_bid": "47173.17",
+            "best_bid_size": "0.25",
+            "best_ask": "47173.18",
+            "best_ask_size": "0.50",
+            "time": "2026-12-19T13:41:40.000000Z"
+        }"#;
+        let tick_evs = parse_coinbase_stream_message(ticker_msg, &cb_usd, &mut cb_book);
+        assert_eq!(tick_evs.len(), 2);
+        assert!(matches!(tick_evs.first(), Some(LiveStreamEvent::BookTicker { .. })));
+        if let Some(StreamEvent::LiveQuote {
+            price,
+            bid,
+            ask,
+            change_24h_pct,
+            volume_24h,
+            session,
+            ..
+        }) = tick_evs.get(1)
+        {
+            assert!((*price - 47_173.17).abs() < 1e-4);
+            assert_eq!(*bid, Some(47_173.17));
+            assert_eq!(*ask, Some(47_173.18));
+            assert!((change_24h_pct.unwrap() - 7.082_958).abs() < 1e-3);
+            assert!((volume_24h.unwrap() - 12_982.067_5).abs() < 1e-3);
+            assert_eq!(*session, MarketSession::Crypto24x7);
+        } else {
+            panic!("expected Coinbase LiveQuote");
+        }
+    }
+
+    #[test]
+    fn routes_binance_usdm_perps_to_fstream_and_decodes_real_perp_frames() {
+        let perp1 = InstrumentId::new("BINANCE_PERP:BTCUSDT").unwrap();
+        let perp2 = InstrumentId::new("BINANCE:ETHUSDT.P").unwrap();
+        let spot = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+
+        assert!(is_binance_perp_instrument(&perp1));
+        assert!(is_binance_perp_instrument(&perp2));
+        assert!(!is_binance_perp_instrument(&spot));
+
+        let (sym1, url1) = binance_combined_stream_url(&perp1, Timeframe::M15).unwrap();
+        assert_eq!(sym1, "BTCUSDT");
+        assert!(url1.starts_with("wss://fstream.binance.com/stream?streams=btcusdt@bookTicker/"));
+
+        let (sym2, url2) = binance_combined_stream_url(&perp2, Timeframe::H1).unwrap();
+        assert_eq!(sym2, "ETHUSDT");
+        assert!(url2.starts_with("wss://fstream.binance.com/stream?streams=ethusdt@bookTicker/"));
+
+        // Real captured fstream depth20@100ms frame (uses `b`/`a` and `e: "depthUpdate"`)
+        let perp_depth = r#"{
+            "stream": "btcusdt@depth20@100ms",
+            "data": {
+                "e": "depthUpdate",
+                "E": 1797687699627,
+                "T": 1797687699626,
+                "s": "BTCUSDT",
+                "b": [["47184.20", "5.068"], ["47184.10", "0.004"]],
+                "a": [["47184.30", "7.738"], ["47184.50", "1.200"]]
+            }
+        }"#;
+        let ev = parse_binance_stream_message(perp_depth, &perp1, Timeframe::M15).unwrap();
+        if let LiveStreamEvent::Depth { book, .. } = ev {
+            assert_eq!(book.venue.as_str(), "binance");
+            assert!((book.best_bid().unwrap().price - 47_184.20).abs() < 1e-6);
+            assert!((book.best_ask().unwrap().price - 47_184.30).abs() < 1e-6);
+        } else {
+            panic!("expected Binance Perp depth");
+        }
+    }
+
+    #[test]
+    fn coalesces_tradfi_live_quote_into_latest_quote_and_forming_candle_summary() {
+        let nvda = InstrumentId::new("NASDAQ:NVDA").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(StreamTelemetry::new());
+        telemetry.set_session(MarketSession::Regular);
+        let handle = LiveStreamHandle {
+            stop,
+            rx,
+            telemetry,
+        };
+
+        tx.send(StreamEvent::LiveQuote {
+            instrument: nvda.clone(),
+            price: 148.20,
+            bid: Some(148.19),
+            ask: Some(148.21),
+            change_24h_pct: Some(1.85),
+            volume_24h: Some(12_000_000.0),
+            session: MarketSession::Regular,
+            ts_ms: 1_797_687_700_000,
+        })
+        .unwrap();
+        tx.send(StreamEvent::LiveQuote {
+            instrument: nvda,
+            price: 149.10,
+            bid: Some(149.09),
+            ask: Some(149.11),
+            change_24h_pct: Some(2.47),
+            volume_24h: Some(12_050_000.0),
+            session: MarketSession::PostMarket,
+            ts_ms: 1_797_687_705_000,
+        })
+        .unwrap();
+
+        let batch = handle.drain_coalesced();
+        assert_eq!(batch.drained_count, 2);
+        let q = batch.latest_live_quote.expect("latest_live_quote");
+        assert!((q.price - 149.10).abs() < 1e-6);
+        assert_eq!(q.session, MarketSession::PostMarket);
+        let summary = batch.trade_summary.expect("forming candle trade_summary");
+        assert!((summary.low - 148.20).abs() < 1e-6);
+        assert!((summary.high - 149.10).abs() < 1e-6);
+        assert!((summary.close - 149.10).abs() < 1e-6);
+        assert_eq!(summary.trade_count, 2);
+        assert_eq!(handle.session(), MarketSession::Regular);
+    }
+
+    #[test]
+    fn local_reception_stamping_prevents_host_clock_skew_eviction_across_all_5_venues() {
+        use galer_liquidity::LiquidityAggregator;
+
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let host_now = now_ms();
+        // Simulate a host clock lagging exchange UTC by +6,000ms (> 1,500ms staleness window)
+        let skewed_exchange_ts = host_now + 6_000;
+
+        let make_depth = |venue: &str, bid: f64, ask: f64, ts: i64| -> LiveStreamEvent {
+            let book = VenueBook::new(
+                VenueId::new(venue).unwrap(),
+                btc.clone(),
+                vec![PriceLevel::new(bid, 1.0).unwrap()],
+                vec![PriceLevel::new(ask, 1.0).unwrap()],
+                2.0,
+                10,
+                ts,
+            )
+            .unwrap()
+            .with_quote_currency("USDT");
+            LiveStreamEvent::Depth {
+                instrument: btc.clone(),
+                book,
+            }
+        };
+
+        let mut events = [
+            make_depth("binance", 47_100.0, 47_100.5, host_now),
+            make_depth("bybit", 47_100.1, 47_100.6, skewed_exchange_ts),
+            make_depth("okx", 47_100.2, 47_100.7, skewed_exchange_ts),
+            make_depth("kraken", 47_100.0, 47_100.8, skewed_exchange_ts),
+            make_depth("coinbase", 47_099.9, 47_100.9, skewed_exchange_ts),
+        ];
+
+        // Without local reception stamping, Binance (lagging by 6s) would be evicted by fresh_books_for.
+        let mut agg = LiquidityAggregator::new();
+        for ev in &mut events {
+            stamp_local_reception_time(ev);
+            if let LiveStreamEvent::Depth { book, .. } = ev.clone() {
+                agg.upsert_book(book);
+            }
+        }
+
+        let fresh = agg.fresh_books_for(&btc);
+        assert_eq!(fresh.len(), 5, "all 5 live WS venues must remain fresh under clock skew");
+        assert!(fresh.iter().any(|b| b.venue.as_str() == "binance"));
+
+        // BookTicker also adopts local host clock while Kline open timestamps remain untouched.
+        let mut bt = LiveStreamEvent::BookTicker {
+            instrument: btc.clone(),
+            best_bid: 47_100.0,
+            best_bid_qty: 1.0,
+            best_ask: 47_100.5,
+            best_ask_qty: 1.0,
+            timestamp_ms: skewed_exchange_ts,
+        };
+        stamp_local_reception_time(&mut bt);
+        if let LiveStreamEvent::BookTicker { timestamp_ms, .. } = bt {
+            assert!((timestamp_ms - now_ms()).abs() < 1_000);
+        } else {
+            panic!("expected BookTicker");
         }
     }
 }
