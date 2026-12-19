@@ -8,8 +8,9 @@ pub use stream::{
 };
 pub use updater::{
     AvailableRelease, DEFAULT_RELEASE_REPO, Sha256Hasher, UpdateStatus, check_github_release,
-    default_updates_dir, download_and_verify_update, is_version_newer, launch_windows_installer,
-    parse_github_release_json, parse_sha256sums, sha256_file_hex, sha256_hex,
+    default_updates_dir, download_and_verify_update, is_version_newer, launch_macos_update,
+    launch_update_installer, launch_windows_installer, parse_github_release_json,
+    parse_github_release_json_for_target, parse_sha256sums, sha256_file_hex, sha256_hex,
 };
 
 use galer_liquidity::{LiquidityAggregator, PriceLevel, VenueBook};
@@ -1090,6 +1091,315 @@ fn filter_and_resample_older_bars(
         older.drain(0..skip);
     }
     Ok(older)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a UTC civil date `(year, month, day)` to days since Unix epoch (`1970-01-01`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parses an ISO UTC date/datetime string (`"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM"`,
+/// `"YYYY-MM-DD HH:MM:SS"`, `"YYYY-MM-DDTHH:MM(:SS)(Z)"`) or numeric epoch milliseconds
+/// into UTC epoch milliseconds.
+pub fn parse_iso_timestamp_ms(input: &str) -> GalerResult<i64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(GalerError::InvalidInput(
+            "date/timestamp cannot be empty".to_owned(),
+        ));
+    }
+    // Pure integer epoch timestamp (ms, or 10-digit seconds)
+    if let Ok(raw_num) = trimmed.parse::<i64>() {
+        return Ok(raw_num);
+    }
+
+    let cleaned = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .unwrap_or(trimmed);
+
+    let (date_part, time_part) = if let Some((d, t)) = cleaned.split_once('T') {
+        (d.trim(), Some(t.trim()))
+    } else if let Some((d, t)) = cleaned.split_once('t') {
+        (d.trim(), Some(t.trim()))
+    } else if let Some((d, t)) = cleaned.split_once(' ') {
+        (d.trim(), Some(t.trim()))
+    } else {
+        (cleaned, None)
+    };
+
+    let mut d_parts = date_part.split('-');
+    let year_str = d_parts
+        .next()
+        .ok_or_else(|| GalerError::InvalidInput(format!("invalid date: {input}")))?;
+    let month_str = d_parts
+        .next()
+        .ok_or_else(|| GalerError::InvalidInput(format!("invalid date: {input}")))?;
+    let day_str = d_parts
+        .next()
+        .ok_or_else(|| GalerError::InvalidInput(format!("invalid date: {input}")))?;
+    if d_parts.next().is_some() {
+        return Err(GalerError::InvalidInput(format!("invalid date: {input}")));
+    }
+
+    let year = year_str
+        .parse::<i64>()
+        .map_err(|_| GalerError::InvalidInput(format!("invalid year in date: {input}")))?;
+    let month = month_str
+        .parse::<u32>()
+        .map_err(|_| GalerError::InvalidInput(format!("invalid month in date: {input}")))?;
+    let day = day_str
+        .parse::<u32>()
+        .map_err(|_| GalerError::InvalidInput(format!("invalid day in date: {input}")))?;
+
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(GalerError::InvalidInput(format!(
+            "date out of range: {input}"
+        )));
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return Err(GalerError::InvalidInput(format!(
+            "day out of range for {year:04}-{month:02}: {input}"
+        )));
+    }
+
+    let (hour, minute, second) = if let Some(tp) = time_part
+        && !tp.is_empty()
+    {
+        let mut t_parts = tp.split(':');
+        let h_str = t_parts
+            .next()
+            .ok_or_else(|| GalerError::InvalidInput(format!("invalid time: {input}")))?;
+        let m_str = t_parts
+            .next()
+            .ok_or_else(|| GalerError::InvalidInput(format!("invalid time: {input}")))?;
+        let s_str = t_parts.next();
+        if t_parts.next().is_some() {
+            return Err(GalerError::InvalidInput(format!("invalid time: {input}")));
+        }
+        let h = h_str
+            .parse::<u32>()
+            .map_err(|_| GalerError::InvalidInput(format!("invalid hour: {input}")))?;
+        let m = m_str
+            .parse::<u32>()
+            .map_err(|_| GalerError::InvalidInput(format!("invalid minute: {input}")))?;
+        let s = match s_str {
+            Some(raw_s) => {
+                let sec_int = raw_s.split('.').next().unwrap_or(raw_s);
+                sec_int
+                    .parse::<u32>()
+                    .map_err(|_| GalerError::InvalidInput(format!("invalid second: {input}")))?
+            }
+            None => 0,
+        };
+        if h > 23 || m > 59 || s > 59 {
+            return Err(GalerError::InvalidInput(format!(
+                "time out of range: {input}"
+            )));
+        }
+        (h, m, s)
+    } else {
+        (0, 0, 0)
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add(i64::from(hour) * 3_600)
+        .saturating_add(i64::from(minute) * 60)
+        .saturating_add(i64::from(second));
+    Ok(secs.saturating_mul(1_000))
+}
+
+fn select_bars_around_target(
+    base_series: &BarSeries,
+    target_timeframe: Timeframe,
+    target_ms: i64,
+    limit: usize,
+) -> GalerResult<Vec<Bar>> {
+    let resampled = if base_series.timeframe != target_timeframe {
+        resample_bar_series(base_series, target_timeframe)?
+    } else {
+        base_series.clone()
+    };
+    let mut bars: Vec<Bar> = resampled.iter().collect();
+    bars.sort_by_key(|b| b.time_ms);
+    bars.dedup_by_key(|b| b.time_ms);
+    let keep = limit.clamp(1, 1_000);
+    if bars.len() <= keep {
+        return Ok(bars);
+    }
+    let nearest_idx = bars
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, b)| b.time_ms.abs_diff(target_ms))
+        .map_or(0, |(idx, _)| idx);
+    let half = keep / 2;
+    let max_start = bars.len().saturating_sub(keep);
+    let start = nearest_idx.saturating_sub(half).min(max_start);
+    let end = start.saturating_add(keep).min(bars.len());
+    Ok(bars.get(start..end).unwrap_or(&bars).to_vec())
+}
+
+/// Fetches historical OHLCV candles centered around `target_ms` for TradingView Go-To Date
+/// navigation (`chart:goTo`), supporting custom timeframe resampling and multi-venue crypto/TradFi
+/// fallback.
+pub fn fetch_candles_around(
+    instrument: &InstrumentId,
+    timeframe: Timeframe,
+    target_ms: i64,
+    limit: usize,
+) -> GalerResult<Vec<Bar>> {
+    if target_ms <= 0 {
+        return Err(GalerError::InvalidInput(
+            "target_ms must be a positive epoch millisecond timestamp".to_owned(),
+        ));
+    }
+    let agent = http_agent(5);
+    let target_limit = limit.clamp(10, 500);
+    let step_ms = i64::from(timeframe.seconds).saturating_mul(1_000).max(1_000);
+    let half_bars = (target_limit / 2).max(5) as i64;
+    let now = now_ms();
+    let window_start_ms = target_ms
+        .saturating_sub(step_ms.saturating_mul(half_bars))
+        .max(0);
+    let raw_end_ms = target_ms.saturating_add(step_ms.saturating_mul(half_bars));
+    let window_end_ms = if now > 0 && raw_end_ms > now {
+        now.max(window_start_ms.saturating_add(step_ms))
+    } else {
+        raw_end_ms.max(window_start_ms.saturating_add(step_ms))
+    };
+
+    if is_crypto_instrument(instrument) {
+        let (base_tf, factor) = select_base_timeframe(timeframe);
+        let fetch_limit = if factor > 1 {
+            target_limit
+                .saturating_mul(factor as usize)
+                .saturating_add(factor as usize)
+                .clamp(10, 1_000)
+        } else {
+            target_limit
+        };
+        let binance_sym = normalize_binance_symbol(instrument);
+        let binance_iv = binance_interval(base_tf);
+        let binance_url = format!(
+            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&startTime={window_start_ms}&endTime={window_end_ms}&limit={fetch_limit}"
+        );
+        let binance_err = match get_json_with_agent(&agent, &binance_url, "binance around klines")
+            .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
+            .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => return Ok(bars),
+            Ok(_) => GalerError::Network("binance returned zero candles around target".to_owned()),
+            Err(e) => e,
+        };
+
+        // Fallback to endTime-only Binance query in case startTime predated listing date
+        let binance_end_url = format!(
+            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={window_end_ms}&limit={fetch_limit}"
+        );
+        if let Ok(bars) = get_json_with_agent(&agent, &binance_end_url, "binance around fallback")
+            .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
+            .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
+            && !bars.is_empty()
+        {
+            return Ok(bars);
+        }
+
+        let okx_inst = normalize_okx_inst_id(instrument);
+        let okx_iv = okx_interval(base_tf);
+        let okx_limit = fetch_limit.min(300);
+        let okx_after = window_end_ms.saturating_add(1);
+        let okx_url = format!(
+            "https://www.okx.com/api/v5/market/history-candles?instId={okx_inst}&bar={okx_iv}&after={okx_after}&limit={okx_limit}"
+        );
+        let okx_err = match get_json_with_agent(&agent, &okx_url, "okx around candles")
+            .and_then(|v| parse_okx_candles_json(instrument, base_tf, &v))
+            .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => return Ok(bars),
+            Ok(_) => GalerError::Network("okx returned zero candles around target".to_owned()),
+            Err(e) => e,
+        };
+
+        let bybit_iv = bybit_interval(base_tf);
+        let bybit_url = format!(
+            "https://api.bybit.com/v5/market/kline?category=spot&symbol={binance_sym}&interval={bybit_iv}&start={window_start_ms}&end={window_end_ms}&limit={fetch_limit}"
+        );
+        match get_json_with_agent(&agent, &bybit_url, "bybit around klines")
+            .and_then(|v| parse_bybit_klines_json(instrument, base_tf, &v))
+            .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
+        {
+            Ok(bars) if !bars.is_empty() => Ok(bars),
+            Ok(_) => Err(GalerError::Network(format!(
+                "no candles available around {target_ms} for {instrument}"
+            ))),
+            Err(bybit_err) => Err(GalerError::Network(format!(
+                "around klines failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err})"
+            ))),
+        }
+    } else {
+        let yf_sym = normalize_yahoo_symbol(instrument);
+        let (base_tf, factor) = select_yahoo_base_timeframe(timeframe);
+        let (yf_iv, _) = yahoo_interval_and_range(base_tf, factor);
+        let target_sec = (target_ms / 1_000).max(60);
+        // Half-span includes 2.5x weekend/holiday margin, bounded to Yahoo retention windows
+        let desired_half_secs = i64::from(timeframe.seconds)
+            .saturating_mul(half_bars)
+            .saturating_mul(5)
+            / 2;
+        let max_half_secs: i64 = match base_tf.seconds {
+            0..=60 => 3 * 86_400,
+            61..=1_800 => 28 * 86_400,
+            1_801..=3_600 => 350 * 86_400,
+            _ => 1_825 * 86_400,
+        };
+        let half_secs =
+            desired_half_secs.clamp(i64::from(timeframe.seconds).max(3_600), max_half_secs);
+        let period1 = target_sec.saturating_sub(half_secs).max(0);
+        let now_sec = (now / 1_000).max(period1.saturating_add(60));
+        let period2 = target_sec
+            .saturating_add(half_secs)
+            .min(now_sec)
+            .max(period1.saturating_add(60));
+        let url = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{yf_sym}?interval={yf_iv}&period1={period1}&period2={period2}"
+        );
+        let payload = get_json_with_agent(&agent, &url, "yahoo finance around chart")?;
+        let parse_limit = target_limit
+            .saturating_mul(factor.max(1) as usize)
+            .saturating_add(factor.max(1) as usize)
+            .clamp(10, 5_000);
+        let base_series = parse_yahoo_chart_json(instrument, base_tf, &payload, parse_limit)?;
+        select_bars_around_target(&base_series, timeframe, target_ms, target_limit)
+    }
 }
 
 /// Fetches historical OHLCV candles strictly older than `before_ms` for seamless chart left-pan
@@ -5112,5 +5422,50 @@ mod tests {
         assert_eq!(fng.classification, "Greed");
         assert_eq!(fng.previous_value, Some(66));
         assert_eq!(fng.timestamp_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn parses_iso_dates_and_selects_bars_around_target() {
+        assert_eq!(parse_iso_timestamp_ms("1970-01-01").unwrap(), 0);
+        assert_eq!(
+            parse_iso_timestamp_ms("2025-12-18 09:34:44").unwrap(),
+            1_766_050_484_000
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2025-12-18T09:34Z").unwrap(),
+            1_766_050_440_000
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2024-02-29").unwrap(),
+            1_709_164_800_000
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("1766050484000").unwrap(),
+            1_766_050_484_000
+        );
+        // Invalid calendar dates must error cleanly
+        assert!(parse_iso_timestamp_ms("2025-02-29").is_err());
+        assert!(parse_iso_timestamp_ms("2025-13-01").is_err());
+        assert!(parse_iso_timestamp_ms("not-a-date").is_err());
+        assert!(parse_iso_timestamp_ms("").is_err());
+
+        // `select_bars_around_target` centers cleanly around the target bar
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let mut s = BarSeries::new(btc.clone(), Timeframe::H1);
+        let origin = 1_700_000_000_000_i64;
+        for i in 0..100_i64 {
+            let t = origin + i * 3_600_000;
+            s.push(Bar::new(t, 100.0, 105.0, 95.0, 102.0, 50.0).unwrap())
+                .unwrap();
+        }
+        let target = origin + 50 * 3_600_000;
+        let centered = select_bars_around_target(&s, Timeframe::H1, target, 20).unwrap();
+        assert_eq!(centered.len(), 20);
+        assert_eq!(centered.first().unwrap().time_ms, origin + 40 * 3_600_000);
+        assert_eq!(centered.last().unwrap().time_ms, origin + 59 * 3_600_000);
+
+        // `fetch_candles_around` rejects non-positive target_ms without network I/O
+        assert!(fetch_candles_around(&btc, Timeframe::H1, 0, 50).is_err());
+        assert!(fetch_candles_around(&btc, Timeframe::H1, -1000, 50).is_err());
     }
 }

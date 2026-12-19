@@ -323,13 +323,37 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
     )
 }
 
+fn escape_applescript_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds a safe macOS AppleScript `display notification` snippet with backslash/quote escaping.
+pub fn build_macos_notification_script(title: &str, body: &str) -> String {
+    let safe_title = escape_applescript_string(title);
+    let safe_body = escape_applescript_string(body);
+    format!(
+        "display notification \"{safe_body}\" with title \"GALER\" subtitle \"{safe_title}\""
+    )
+}
+
 /// Fires a non-blocking OS Toast notification on Windows (using `CREATE_NO_WINDOW` so zero console
-/// window ever flashes). Set `GALER_DISABLE_TOASTS=1` to suppress in headless/automated runs.
+/// window ever flashes) or native notification banner on macOS (`osascript`).
+/// Set `GALER_DISABLE_TOASTS=1` to suppress in headless/automated runs.
 pub fn notify_alert_toast_nonblocking(title: &str, body: &str) {
     if std::env::var("GALER_DISABLE_TOASTS").is_ok() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -353,7 +377,21 @@ pub fn notify_alert_toast_nonblocking(title: &str, body: &str) {
                     .status();
             });
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let script = build_macos_notification_script(title, body);
+        let _ = std::thread::Builder::new()
+            .name("galer-toast".to_owned())
+            .spawn(move || {
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (title, body);
     }
@@ -561,9 +599,17 @@ mod tests {
         assert_eq!(f_exp.first().unwrap().bar_time_ms, 100_000);
         assert!(!store.rules.first().unwrap().active);
 
-        // Verify Toast XML escaping
+        // Verify Toast XML escaping and macOS AppleScript escaping
         let script = build_windows_toast_script("BTC <100k> & 'Alert'", "Price > \"95k\"");
         assert!(script.contains("&lt;100k&gt; &amp; ''Alert''"));
         assert!(script.contains("&gt; &quot;95k&quot;"));
+
+        let mac_script =
+            build_macos_notification_script("BTC \"Breakout\"\nNow", r#"Crossed $100k \ live"#);
+        assert!(mac_script.contains("display notification"));
+        assert!(mac_script.contains(r#"with title "GALER""#));
+        assert!(mac_script.contains(r#"subtitle "BTC \"Breakout\" Now""#));
+        assert!(mac_script.contains(r#"Crossed $100k \\ live"#));
+        assert!(!mac_script.contains('\n'));
     }
 }

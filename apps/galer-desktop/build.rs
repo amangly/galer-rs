@@ -1,7 +1,7 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../../assets/galer-icon.ico");
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
+        println!("cargo:rerun-if-changed=../../assets/galer-icon.ico");
         let icon_path = std::path::Path::new("../../assets/galer-icon.ico");
         if icon_path.exists() {
             let mut res = winresource::WindowsResource::new();

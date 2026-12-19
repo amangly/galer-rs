@@ -1,5 +1,6 @@
 use galer_types::{Bar, InstrumentId, SnapMode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Metadata descriptor for each drawing tool exposed in the left rail & command bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,9 +511,25 @@ pub fn snap_price_to_bar(price: f64, bar: Option<Bar>, mode: SnapMode) -> f64 {
 pub struct DrawingStore {
     pub objects: Vec<DrawingObject>,
     next_id: u64,
+    #[serde(default)]
+    pub all_hidden: bool,
+    #[serde(default)]
+    pub hidden_ids: BTreeSet<String>,
 }
 
 impl DrawingStore {
+    fn sync_next_id_from_objects(&mut self) {
+        let mut max_num = self.next_id.max(self.objects.len() as u64);
+        for obj in &self.objects {
+            if let Some(suffix) = obj.id.strip_prefix("drw-")
+                && let Ok(parsed) = suffix.parse::<u64>()
+            {
+                max_num = max_num.max(parsed);
+            }
+        }
+        self.next_id = max_num;
+    }
+
     pub fn add(
         &mut self,
         instrument: InstrumentId,
@@ -558,6 +575,7 @@ impl DrawingStore {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.objects.len();
         self.objects.retain(|o| o.id != id);
+        self.hidden_ids.remove(id);
         self.objects.len() != before
     }
 
@@ -565,6 +583,17 @@ impl DrawingStore {
         self.objects
             .iter()
             .filter(|o| o.instrument == *instrument)
+            .collect()
+    }
+
+    /// Returns visible (non-hidden) drawings for `instrument`.
+    pub fn visible_for_instrument(&self, instrument: &InstrumentId) -> Vec<&DrawingObject> {
+        if self.all_hidden {
+            return Vec::new();
+        }
+        self.objects
+            .iter()
+            .filter(|o| o.instrument == *instrument && !self.hidden_ids.contains(&o.id))
             .collect()
     }
 
@@ -620,6 +649,112 @@ impl DrawingStore {
         true
     }
 
+    /// Locks or unlocks every drawing currently stored in the workspace.
+    pub fn set_all_locked(&mut self, locked: bool) {
+        for obj in &mut self.objects {
+            obj.locked = locked;
+        }
+    }
+
+    /// Returns `true` if there is at least one drawing and all drawings are locked.
+    pub fn are_all_locked(&self) -> bool {
+        !self.objects.is_empty() && self.objects.iter().all(|o| o.locked)
+    }
+
+    /// Hides or reveals all drawings on the chart without deleting them.
+    pub fn set_all_hidden(&mut self, hidden: bool) {
+        self.all_hidden = hidden;
+        if !hidden {
+            self.hidden_ids.clear();
+        }
+    }
+
+    /// Returns `true` when global Hide All Drawings mode is active.
+    pub const fn are_all_hidden(&self) -> bool {
+        self.all_hidden
+    }
+
+    /// Sets per-drawing visibility (`hidden == true` hides `id`; `hidden == false` reveals `id`).
+    pub fn set_hidden(&mut self, id: &str, hidden: bool) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        if hidden {
+            self.hidden_ids.insert(id.to_owned());
+        } else {
+            if self.all_hidden {
+                for obj in &self.objects {
+                    if obj.id != id {
+                        self.hidden_ids.insert(obj.id.clone());
+                    }
+                }
+                self.all_hidden = false;
+            }
+            self.hidden_ids.remove(id);
+        }
+        true
+    }
+
+    /// Returns `true` if drawing `id` is currently hidden (either globally or individually).
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.all_hidden || self.hidden_ids.contains(id)
+    }
+
+    /// Clones drawing `id` with an optional vertical `price_offset`, returning the new drawing ID.
+    pub fn duplicate_drawing(&mut self, id: &str, price_offset: f64) -> Option<String> {
+        let orig = self.get(id)?.clone();
+        self.sync_next_id_from_objects();
+        self.next_id = self.next_id.saturating_add(1);
+        let new_id = format!("drw-{:05}", self.next_id);
+        let delta_p = if price_offset.is_finite() {
+            price_offset
+        } else {
+            0.0
+        };
+        let points = orig
+            .points
+            .into_iter()
+            .map(|mut pt| {
+                if delta_p != 0.0 {
+                    let next = pt.price + delta_p;
+                    if next.is_finite() {
+                        pt.price = if pt.price > 0.0 {
+                            next.max(1e-9)
+                        } else {
+                            next
+                        };
+                    }
+                }
+                pt
+            })
+            .collect();
+        let copy = DrawingObject {
+            id: new_id.clone(),
+            instrument: orig.instrument,
+            kind: orig.kind,
+            points,
+            label: orig.label,
+            color_hex: orig.color_hex,
+            locked: false,
+            style: orig.style,
+        };
+        self.objects.push(copy);
+        Some(new_id)
+    }
+
+    /// Returns an owned snapshot of all drawings for Undo/Redo history stacks.
+    pub fn snapshot_objects(&self) -> Vec<DrawingObject> {
+        self.objects.clone()
+    }
+
+    /// Restores drawings from an Undo/Redo snapshot while preserving monotonic ID generation.
+    pub fn restore_objects(&mut self, objects: Vec<DrawingObject>) {
+        self.objects = objects;
+        let valid_ids: BTreeSet<&str> = self.objects.iter().map(|o| o.id.as_str()).collect();
+        self.hidden_ids.retain(|id| valid_ids.contains(id.as_str()));
+        self.sync_next_id_from_objects();
+    }
+
     pub fn set_color(&mut self, id: &str, color_hex: u32) -> bool {
         let Some(obj) = self.get_mut(id) else {
             return false;
@@ -655,10 +790,12 @@ impl DrawingStore {
     pub fn remove_for_instrument(&mut self, instrument: &InstrumentId) -> usize {
         let before = self.objects.len();
         self.objects.retain(|o| o.instrument != *instrument);
+        let valid_ids: BTreeSet<&str> = self.objects.iter().map(|o| o.id.as_str()).collect();
+        self.hidden_ids.retain(|id| valid_ids.contains(id.as_str()));
         before.saturating_sub(self.objects.len())
     }
 
-    /// Hit-tests editable anchor handles for drawings on `instrument` in normalized `[0, 1]` viewport space.
+    /// Hit-tests editable anchor handles for visible drawings on `instrument` in normalized `[0, 1]` viewport space.
     pub fn hit_test_anchor(
         &self,
         instrument: &InstrumentId,
@@ -667,11 +804,11 @@ impl DrawingStore {
         norm_y: f64,
         tolerance: f64,
     ) -> Option<DrawingAnchorHit> {
-        let objs = self.for_instrument(instrument);
+        let objs = self.visible_for_instrument(instrument);
         hit_test_anchor(&objs, viewport, norm_x, norm_y, tolerance)
     }
 
-    /// Hit-tests drawing bodies on `instrument` in normalized `[0, 1]` viewport space (topmost first).
+    /// Hit-tests visible drawing bodies on `instrument` in normalized `[0, 1]` viewport space (topmost first).
     pub fn hit_test_drawing(
         &self,
         instrument: &InstrumentId,
@@ -680,7 +817,7 @@ impl DrawingStore {
         norm_y: f64,
         tolerance: f64,
     ) -> Option<String> {
-        let objs = self.for_instrument(instrument);
+        let objs = self.visible_for_instrument(instrument);
         hit_test_drawing(&objs, viewport, norm_x, norm_y, tolerance)
     }
 }
@@ -1169,5 +1306,93 @@ mod tests {
         assert!((st.line_width - 3.0).abs() < 1e-6);
         assert_eq!(st.line_style, LineStyle::Dashed);
         assert!((st.fill_opacity - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lock_all_hide_all_duplicate_and_undo_snapshot_restore_work() {
+        let mut store = DrawingStore::default();
+        let inst = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let vp = DrawingViewport {
+            min_time_ms: 0,
+            max_time_ms: 100_000,
+            min_price: 0.0,
+            max_price: 200.0,
+            invert_scale: false,
+        };
+
+        let d1 = store.add(
+            inst.clone(),
+            DrawingKind::HorizontalLine,
+            vec![ChartPoint { time_ms: 10_000, price: 100.0 }],
+            Some("Support".to_owned()),
+            0x0022_AB94,
+        );
+        let d2 = store.add(
+            inst.clone(),
+            DrawingKind::Trendline,
+            vec![
+                ChartPoint { time_ms: 20_000, price: 80.0 },
+                ChartPoint { time_ms: 60_000, price: 140.0 },
+            ],
+            None,
+            0x0038_BDF8,
+        );
+
+        // Snapshot before mutation
+        let snap_before = store.snapshot_objects();
+        assert_eq!(snap_before.len(), 2);
+
+        // Lock All blocks movement & hit-testing; Unlock All restores it
+        store.set_all_locked(true);
+        assert!(store.are_all_locked());
+        assert!(!store.move_by_delta(&d1.id, 1_000, 5.0));
+        assert!(!store.move_by_delta(&d2.id, 1_000, 5.0));
+        store.set_all_locked(false);
+        assert!(!store.are_all_locked());
+
+        // Hide All hides from visible_for_instrument and hit_test_drawing without deleting
+        store.set_all_hidden(true);
+        assert!(store.are_all_hidden());
+        assert!(store.is_hidden(&d1.id));
+        assert_eq!(store.for_instrument(&inst).len(), 2);
+        assert!(store.visible_for_instrument(&inst).is_empty());
+        assert_eq!(store.hit_test_drawing(&inst, &vp, 0.10, 0.50, 0.05), None);
+        store.set_all_hidden(false);
+        assert!(!store.are_all_hidden());
+        assert_eq!(store.visible_for_instrument(&inst).len(), 2);
+        assert_eq!(
+            store.hit_test_drawing(&inst, &vp, 0.10, 0.50, 0.05).as_deref(),
+            Some(d1.id.as_str())
+        );
+
+        // Duplicate offsets price cleanly, starts unlocked, and produces unique ID
+        store.set_locked(&d1.id, true);
+        let dup_id = store
+            .duplicate_drawing(&d1.id, 12.5)
+            .expect("duplicate should succeed");
+        assert_ne!(dup_id, d1.id);
+        let dup = store.get(&dup_id).unwrap();
+        assert!(!dup.locked);
+        assert!((dup.points.first().unwrap().price - 112.5).abs() < 1e-9);
+        assert_eq!(dup.label.as_deref(), Some("Support"));
+        assert_eq!(store.objects.len(), 3);
+
+        // Restore undo snapshot returns exact prior objects and keeps next_id collision-free
+        store.restore_objects(snap_before);
+        assert_eq!(store.objects.len(), 2);
+        assert!(store.get(&dup_id).is_none());
+        let d3 = store.add(
+            inst.clone(),
+            DrawingKind::HorizontalLine,
+            vec![ChartPoint { time_ms: 30_000, price: 150.0 }],
+            None,
+            0x00FF_9800,
+        );
+        assert_ne!(d3.id, d1.id);
+        assert_ne!(d3.id, d2.id);
+
+        let default_store = DrawingStore::default();
+        assert!(!default_store.all_hidden);
+        assert!(default_store.hidden_ids.is_empty());
     }
 }

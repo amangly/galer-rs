@@ -23,29 +23,32 @@ pub mod popovers;
 pub mod state;
 
 use crate::chart::{
-    CanvasPaintData, ChartPaintOptions, ChartTradeOverlayLine, OscillatorLine, PriceScaleMode,
-    SubpaneSpec, TradeOverlayKind, compute_measure_badge, format_price,
-    hit_test_anchor_for_selection, hit_test_drawing_with_scale, hit_test_trade_overlay_line,
-    paint_gpui_chart_with_options, paint_stacked_subpanes, to_gpui_rgba,
+    CanvasPaintData, ChartPaintOptions, ChartTradeOverlayLine, IndicatorCloud, MagnetMode,
+    MeasureBox, OscillatorLine, PriceScaleMode, SubpaneSpec, TradeOverlayKind,
+    compute_measure_badge, extract_indicator_clouds, format_price, hit_test_anchor_with_options,
+    hit_test_drawing_with_options, hit_test_trade_overlay_line_with_options,
+    paint_gpui_chart_with_options, paint_stacked_subpanes, resolve_price_range, to_gpui_rgba,
+    zoom_price_range_around_center,
 };
 use crate::icons::{IconKind, drawing_tool_icon, galer_logo, icon};
 use crate::state::{
     AgentSetupTab, AlertConditionKind, CanvasDrawing, CaptureRect, CompareOverlay, ConnectAgentTab,
     ContextMenuState, DrawingDragMode, IndicatorCategoryTab, InputStore, InputTarget,
     MeasureOverlay, OrderTicketState, PendingDrawing, PopoverKind, QuantPanelView, SettingsTab,
-    StrategyTesterTab, SymbolClassTab, WorkflowsScopeTab,
+    StrategyTesterTab, SymbolClassTab, WorkflowsScopeTab, ZoomBoxRect,
 };
 use galer_acp::{
-    AcpAgent, AcpChatEntry, AgentOrchestrator, AgentProviderInfo, AsyncPromptPrep, BgPromptJob,
-    JsonRpcRequest, McpClientKind, McpClientStatus, McpInstallPreview, TurnCancelHandle,
-    TurnStreamEvent, detect_mcp_clients, discover_subscription_agents, fetch_live_acp_registry,
+    AcpAgent, AcpChatEntry, AgentOrchestrator, AgentProviderInfo, AsyncPromptPrep, AsyncSwarmJob,
+    BgPromptJob, JsonRpcRequest, McpClientKind, McpClientStatus, McpInstallPreview,
+    TurnCancelHandle, TurnStreamEvent, detect_mcp_clients, discover_provider_instances,
+    discover_subscription_agents, fetch_live_acp_registry, install_mcp_config, preview_mcp_install,
 };
 use galer_data::{
     AvailableRelease, DEFAULT_RELEASE_REPO, LiveStreamHandle, UpdateStatus, check_github_release,
-    default_updates_dir, download_and_verify_update, fetch_live_24h_quotes,
+    default_updates_dir, download_and_verify_update, fetch_candles_around, fetch_live_24h_quotes,
     fetch_live_instrument_snapshot, fetch_live_klines, fetch_live_secondary_venue_books,
     fetch_live_symbol_search, fetch_live_ticker_news, fetch_older_candles,
-    launch_windows_installer, start_multi_venue_ws_stream,
+    launch_update_installer, start_multi_venue_ws_stream,
 };
 use galer_drawings::{ChartPoint, DrawingKind, DrawingStyle, LineStyle, catalog as drawing_catalog};
 use galer_engine::{FeedStatus, GalerEngine};
@@ -70,6 +73,29 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Cross-platform monospace font family (`SF Mono` on macOS, `Consolas` on Windows).
+#[cfg(target_os = "macos")]
+pub(crate) const MONO_FONT: &str = "SF Mono";
+/// Cross-platform monospace font family (`SF Mono` on macOS, `Consolas` on Windows).
+#[cfg(target_os = "windows")]
+pub(crate) const MONO_FONT: &str = "Consolas";
+/// Cross-platform monospace font family (`SF Mono` on macOS, `Consolas` on Windows).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) const MONO_FONT: &str = "monospace";
+
+/// Returns `true` when the platform primary shortcut modifier (`Cmd` on macOS, `Ctrl` on Windows/Linux)
+/// is active (accepting either `platform` or `control` ergonomically across desktop environments).
+pub(crate) const fn is_primary_modifier(m: &gpui::Modifiers) -> bool {
+    m.platform || m.control
+}
+
+/// Returns `true` when the keystroke represents Redo (`Cmd+Shift+Z`, `Ctrl+Shift+Z`, `Cmd+Y`, or `Ctrl+Y`).
+pub(crate) fn is_redo_shortcut(key: &str, m: &gpui::Modifiers) -> bool {
+    is_primary_modifier(m)
+        && !m.alt
+        && ((key.eq_ignore_ascii_case("z") && m.shift) || key.eq_ignore_ascii_case("y"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IndicatorCacheKey {
@@ -98,6 +124,7 @@ struct CachedOscLine {
 struct CachedCellIndicators {
     key: IndicatorCacheKey,
     overlay_lines: Vec<(u32, Vec<Option<f64>>)>,
+    raw_overlay_plots: Vec<galer_indicators::IndicatorPlot>,
     osc_lines: Vec<CachedOscLine>,
 }
 
@@ -412,6 +439,28 @@ pub struct GalerWorkstationView {
     pub show_tray_popover: bool,
     pub show_symbol_modal: bool,
     pub show_indicators_modal: bool,
+    /// Highlighted keyboard cursor index in the Symbol Search modal.
+    pub symbol_search_cursor: usize,
+    /// TradingView Magnifier Zoom-In mode (drag box on chart to zoom into bar range).
+    pub zoom_in_mode: bool,
+    /// Live drag rectangle for Magnifier Zoom-In mode.
+    pub zoom_box_rect: Option<ZoomBoxRect>,
+    /// TradingView Bar Replay "Pick Bar" mode (click any bar on chart to cut replay there).
+    pub replay_pick_bar_mode: bool,
+    /// Global Lock All Drawings rail toggle state.
+    pub drawings_locked_all: bool,
+    /// Global Hide All Drawings rail toggle state.
+    pub drawings_hidden_all: bool,
+    /// Pending price-axis hover `+` menu anchor `(cell_idx, price, y_frac)`.
+    pub price_axis_action: Option<(usize, f64, f32)>,
+    /// Selected TradingView chart display timezone offset in minutes from UTC (`0`, `-300`, `480`, `540`, etc.).
+    pub timezone_offset_mins: i32,
+    /// Short label for the active timezone pill (`"UTC"`, `"UTC-5 NY"`, `"UTC+8 SGP"`, etc.).
+    pub timezone_label: String,
+    /// Per-cell TradingView Auto-Scale flag (`true` = auto-fit price range, `false` = manual vertical scale).
+    pub auto_scale_by_cell: BTreeMap<usize, bool>,
+    /// Per-cell manual vertical price range override `(min_price, max_price)` when `auto_scale` is off.
+    pub manual_y_range_by_cell: BTreeMap<usize, (f64, f64)>,
     pub status_banner: String,
 }
 
@@ -477,6 +526,12 @@ impl GalerWorkstationView {
             .and_then(|v| serde_json::from_value::<AgentOrchestrator>(v).ok())
             .map(|mut hydrated| {
                 hydrated.refresh_local_providers();
+                for t in &mut hydrated.threads {
+                    if t.status == galer_acp::ThreadStatus::Working {
+                        t.status = galer_acp::ThreadStatus::Idle;
+                        t.active_subagent_status = None;
+                    }
+                }
                 hydrated
             })
             .unwrap_or_else(|| AgentOrchestrator::new_clean(&mut engine));
@@ -657,6 +712,17 @@ impl GalerWorkstationView {
             show_tray_popover: false,
             show_symbol_modal: false,
             show_indicators_modal: false,
+            symbol_search_cursor: 0,
+            zoom_in_mode: false,
+            zoom_box_rect: None,
+            replay_pick_bar_mode: false,
+            drawings_locked_all: false,
+            drawings_hidden_all: false,
+            price_axis_action: None,
+            timezone_offset_mins: 0,
+            timezone_label: "UTC".to_owned(),
+            auto_scale_by_cell: BTreeMap::new(),
+            manual_y_range_by_cell: BTreeMap::new(),
             status_banner: "GALER Pure-Rust GPUI + ACP Ready".to_owned(),
         }
     }
@@ -664,6 +730,267 @@ impl GalerWorkstationView {
     /// Invalidates any cached Order Panel smart-route plan so stale side/qty/symbol plans can never execute.
     pub(crate) fn clear_cached_route_plan(&mut self) {
         self.last_route_plan = None;
+    }
+
+    /// Returns `true` when any large modal dialog is open.
+    pub fn is_modal_open(&self) -> bool {
+        self.active_popover.as_ref().is_some_and(PopoverKind::is_modal)
+            || self.show_settings_modal
+            || self.show_palette_modal
+            || self.show_symbol_modal
+            || self.show_indicators_modal
+    }
+
+    /// Returns `true` when ANY modal, floating popover, or right-click context menu is open and
+    /// must isolate mouse-wheel scroll, pan, drag, and crosshair events from the chart behind it.
+    pub fn is_any_overlay_blocking_chart(&self) -> bool {
+        self.active_popover.is_some()
+            || self.context_menu.is_some()
+            || self.show_settings_modal
+            || self.show_palette_modal
+            || self.show_tray_popover
+            || self.show_symbol_modal
+            || self.show_indicators_modal
+    }
+
+    /// Resets the target chart cell's time/price viewport cleanly back to TradingView Auto-Scale.
+    pub(crate) fn reset_chart_view(&mut self, cell_idx: usize, cx: &mut Context<Self>) {
+        self.drag_time_axis = None;
+        self.drag_y_scale = None;
+        self.smooth_zoom = None;
+        self.pan_inertia = None;
+        self.cell_scale_modes.insert(cell_idx, PriceScaleMode::Linear);
+        self.auto_scale_by_cell.insert(cell_idx, true);
+        self.manual_y_range_by_cell.remove(&cell_idx);
+        if let Some(tab) = self.engine.workspace.active_tab_mut()
+            && let Some(c) = tab.cells.get_mut(cell_idx)
+        {
+            c.right_offset = 0;
+            c.visible_bars = 120;
+            c.y_scale_zoom = 1.0;
+        }
+        self.dispatch_command(
+            "chart:updateSettings",
+            json!({ "key": "autoScale", "value": true }),
+            cx,
+        );
+        self.status_banner = "Reset chart time & price view (Auto-Scale)".to_owned();
+        cx.notify();
+    }
+
+    /// Updates active TradingView display timezone offset and label, persisting to workspace storage.
+    pub(crate) fn set_timezone_offset(
+        &mut self,
+        offset_mins: i32,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.timezone_offset_mins = offset_mins;
+        self.timezone_label = label.to_owned();
+        self.dispatch_command(
+            "chart:updateSettings",
+            json!({ "key": "timezoneOffsetMins", "value": offset_mins }),
+            cx,
+        );
+        self.status_banner = format!("Chart timezone: {label}");
+        cx.notify();
+    }
+
+    /// Resolves `self.measure_overlay` (when active on `cell_idx`) into a canvas [`MeasureBox`].
+    fn build_measure_box_for_cell(&self, cell_idx: usize, bars: &[Bar]) -> Option<MeasureBox> {
+        let m = self
+            .measure_overlay
+            .as_ref()
+            .filter(|m| m.cell_idx == cell_idx)?;
+        if bars.is_empty() {
+            return None;
+        }
+        let nearest_idx = |target_ms: i64| -> usize {
+            bars.iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.time_ms.abs_diff(target_ms))
+                .map_or(0, |(i, _)| i)
+        };
+        Some(MeasureBox {
+            start_bar_idx: nearest_idx(m.anchor.time_ms),
+            end_bar_idx: nearest_idx(m.cursor.time_ms),
+            start_price: m.anchor.price,
+            end_price: m.cursor.price,
+        })
+    }
+
+    /// Builds the unified [`ChartPaintOptions`] used identically by canvas rendering,
+    /// axis ticks, crosshair coordinate conversion, and drawing/trade hit-testing.
+    fn build_cell_paint_options(
+        &self,
+        cell_idx: usize,
+        cell_data: &CanvasPaintData,
+        drawing_styles: BTreeMap<String, DrawingStyle>,
+        trade_overlays: Vec<ChartTradeOverlayLine>,
+        indicator_clouds: Vec<IndicatorCloud>,
+        synced_crosshair_time_ms: Option<i64>,
+    ) -> ChartPaintOptions {
+        let cs = &self.engine.workspace.chart_settings;
+        let app = &cs.appearance;
+        let scale_mode = self.cell_scale_mode(cell_idx);
+        let (pending_brush_points, pending_brush_color) = self
+            .pending_brush
+            .as_ref()
+            .filter(|(c, _, _)| *c == cell_idx)
+            .map_or_else(|| (Vec::new(), 0x0038_C0FD), |(_, pts, col)| (pts.clone(), *col));
+        let (pending_multi_kind, pending_multi_points, pending_multi_color) = self
+            .pending_multi_points
+            .as_ref()
+            .filter(|(c, _, _, _)| *c == cell_idx)
+            .map_or_else(
+                || (None, Vec::new(), 0x0038_C0FD),
+                |(_, k, pts, col)| (Some(*k), pts.clone(), *col),
+            );
+        let cell_sym = self
+            .engine
+            .workspace
+            .active_tab()
+            .and_then(|t| t.cells.get(cell_idx))
+            .map(|c| c.symbol.as_str())
+            .or_else(|| {
+                self.engine
+                    .workspace
+                    .active_cell()
+                    .map(|c| c.symbol.as_str())
+            });
+        let bid_ask = cell_sym
+            .and_then(|sym_s| self.engine.quotes.get(sym_s))
+            .and_then(|q| {
+                (q.bid.is_finite() && q.ask.is_finite() && q.bid > 0.0 && q.ask > 0.0)
+                    .then_some((q.bid, q.ask))
+            });
+        let manual_price_range = self.manual_y_range_by_cell.get(&cell_idx).copied();
+        let synced_ts = if self.hover_state.is_some_and(|(hc, _, _)| hc == cell_idx) {
+            None
+        } else {
+            synced_crosshair_time_ms
+        };
+        let measure_box = self.build_measure_box_for_cell(cell_idx, &cell_data.bars);
+        ChartPaintOptions {
+            scale_mode,
+            selected_drawing_id: self.selected_drawing_id.clone(),
+            hovered_anchor: self.hovered_anchor.clone(),
+            pending_brush_points,
+            pending_brush_color,
+            pending_multi_kind,
+            pending_multi_points,
+            pending_multi_color,
+            drawing_styles,
+            trade_overlays,
+            manual_price_range,
+            y_zoom_factor: cell_data.y_scale_zoom,
+            y_pan_offset: 0.0,
+            magnet_mode: Some(MagnetMode::from_snap_mode(self.engine.workspace.snap)),
+            synced_crosshair_time_ms: synced_ts,
+            show_session_breaks: app.show_session_breaks,
+            show_high_low_markers: app.show_high_low_markers,
+            show_bid_ask_lines: cs.show_bid_ask || app.show_bid_ask_lines,
+            show_vpvr: app.show_vpvr,
+            bid_ask,
+            timezone_offset_mins: app.timezone_offset_mins,
+            measure_box,
+            indicator_clouds,
+            ..ChartPaintOptions::default()
+        }
+    }
+
+    /// Resolves the hovered cell's crosshair timestamp for TradingView multi-pane crosshair sync.
+    fn compute_synced_crosshair_time_ms(&mut self) -> Option<i64> {
+        let sync_on = self.engine.workspace.chart_settings.appearance.sync_crosshair
+            || self.engine.workspace.layout_sync.crosshair;
+        if !sync_on {
+            return None;
+        }
+        let (h_cell, rx, ry) = self.hover_state?;
+        let (pd, _, ds, clouds) = self.collect_cell_paint_data(h_cell);
+        let opts = self.build_cell_paint_options(h_cell, &pd, ds, Vec::new(), clouds, None);
+        pd.price_and_time_at_with_options(rx, ry, &opts)
+            .map(|(_, ts)| ts)
+    }
+
+    /// Fetches historical candles centered around `target_ms` off-thread for `chart:goTo`
+    /// when the requested date lies outside the currently cached series window.
+    fn trigger_go_to_historical_fetch(&mut self, target_ms: i64, cx: &mut Context<Self>) {
+        if self.offline_mode {
+            return;
+        }
+        let Some(sym) = self.engine.active_symbol() else {
+            return;
+        };
+        let tf = self.engine.active_timeframe();
+        self.status_banner = format!("Loading historical {} {} bars…", sym.symbol_part(), tf.label());
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let sym_bg = sym.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_candles_around(&sym_bg, tf, target_ms, 240) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(bars) if !bars.is_empty() => {
+                    if let Ok(added) = this.engine.merge_historical_bars(&sym, tf, bars) {
+                        this.indicator_cache.borrow_mut().clear();
+                        let _ = this.engine.center_viewport_on_timestamp(target_ms);
+                        this.status_banner = format!(
+                            "Jumped to date (+{added} historical {} {} bars)",
+                            sym.symbol_part(),
+                            tf.label()
+                        );
+                        cx.notify();
+                    }
+                }
+                Ok(_) => {
+                    this.status_banner = "No additional historical bars returned for date".to_owned();
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.status_banner = format!("Historical jump fetch failed: {err}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Moves the Symbol Search keyboard highlight cursor and syncs the right-hand preview card.
+    pub(crate) fn move_symbol_search_cursor(&mut self, delta: isize) {
+        let ids = crate::popovers::filtered_symbol_search_ids(self);
+        if ids.is_empty() {
+            self.symbol_search_cursor = 0;
+            return;
+        }
+        let len = ids.len() as isize;
+        let cur = (self.symbol_search_cursor as isize).clamp(0, len.saturating_sub(1));
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.symbol_search_cursor = next;
+        if let Some(sym) = ids.get(next) {
+            self.selected_symbol_preview = sym.clone();
+        }
+    }
+
+    /// Confirms the highlighted Symbol Search instrument and switches the active chart cleanly.
+    pub(crate) fn confirm_symbol_search_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let ids = crate::popovers::filtered_symbol_search_ids(self);
+        let picked = ids
+            .get(self.symbol_search_cursor)
+            .cloned()
+            .or_else(|| ids.first().cloned());
+        let Some(sym) = picked else {
+            return false;
+        };
+        self.selected_symbol_preview = sym.clone();
+        self.active_popover = None;
+        self.show_symbol_modal = false;
+        self.focused_input = None;
+        self.inputs.clear(InputTarget::SymbolSearch);
+        self.symbol_search_cursor = 0;
+        self.dispatch_command("chart:setSymbol", json!({ "symbol": sym }), cx);
+        true
     }
 
     /// Returns the cached Order Panel [`RoutePlan`] ONLY if its instrument, side, and quantity
@@ -1467,7 +1794,7 @@ impl GalerWorkstationView {
         .detach();
     }
 
-    /// Launches the verified Inno Setup installer detached and exits GALER cleanly.
+    /// Launches the verified platform update installer detached and exits GALER cleanly.
     pub(crate) fn install_ready_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let installer_path = match &self.update_status {
             UpdateStatus::ReadyToInstall { installer_path, .. } => installer_path.clone(),
@@ -1481,7 +1808,7 @@ impl GalerWorkstationView {
                 let _ = storage.save_orchestrator_json(&val);
             }
         }
-        match launch_windows_installer(&installer_path) {
+        match launch_update_installer(&installer_path) {
             Ok(()) => {
                 window.remove_window();
                 cx.quit();
@@ -1686,8 +2013,15 @@ impl GalerWorkstationView {
             .bg(to_gpui_rgba(pal.surface_elev))
             .border_1()
             .border_color(to_gpui_rgba(pal.border_strong))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
             .child(
@@ -1721,7 +2055,7 @@ impl GalerWorkstationView {
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            let _ = this.engine.drawings.set_color(&did, hex);
+                            let _ = this.engine.set_drawing_color(&did, hex);
                             this.flush_storage_async(cx);
                             cx.notify();
                         }),
@@ -1743,7 +2077,7 @@ impl GalerWorkstationView {
                     .rounded(px(4.0))
                     .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
                     .text_size(px(9.5))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1752,7 +2086,7 @@ impl GalerWorkstationView {
                             cx.stop_propagation();
                             let mut next = cur_style;
                             next.line_width = lw;
-                            let _ = this.engine.drawings.set_style(&did, next);
+                            let _ = this.engine.set_drawing_style(&did, next);
                             this.flush_storage_async(cx);
                             cx.notify();
                         }),
@@ -1778,7 +2112,7 @@ impl GalerWorkstationView {
                     .rounded(px(4.0))
                     .bg(to_gpui_rgba(if active { pal.fg_bright } else { pal.bg }))
                     .text_size(px(9.5))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_muted }))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1787,7 +2121,7 @@ impl GalerWorkstationView {
                             cx.stop_propagation();
                             let mut next = cur_style;
                             next.line_style = ls;
-                            let _ = this.engine.drawings.set_style(&did, next);
+                            let _ = this.engine.set_drawing_style(&did, next);
                             this.flush_storage_async(cx);
                             cx.notify();
                         }),
@@ -1827,7 +2161,7 @@ impl GalerWorkstationView {
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let _ = this.engine.drawings.set_locked(&did_lock, !locked);
+                        let _ = this.engine.set_drawing_locked(&did_lock, !locked);
                         this.flush_storage_async(cx);
                         cx.notify();
                     }),
@@ -1835,8 +2169,8 @@ impl GalerWorkstationView {
                 .child(if locked { "Locked" } else { "Lock" }),
         );
 
-        // Clone drawing
-        let drw_clone = drw.clone();
+        // Clone / Duplicate drawing (undoable via `drawings:duplicate`)
+        let did_clone = drw.id.clone();
         bar = bar.child(
             div()
                 .id("drw-tb-clone")
@@ -1851,28 +2185,9 @@ impl GalerWorkstationView {
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let pts: Vec<Value> = drw_clone
-                            .points
-                            .iter()
-                            .map(|pt| {
-                                json!({
-                                    "time_ms": pt.time_ms,
-                                    "price": pt.price * 1.004
-                                })
-                            })
-                            .collect();
-                        let tid = drawing_catalog()
-                            .into_iter()
-                            .find(|s| DrawingKind::from_tool_id(&s.id) == Some(drw_clone.kind))
-                            .map_or_else(|| "trendline".to_owned(), |s| s.id);
                         this.dispatch_command(
-                            "chart:addDrawing",
-                            json!({
-                                "type": tid,
-                                "points": pts,
-                                "color": drw_clone.color_hex,
-                                "label": drw_clone.label
-                            }),
+                            "drawings:duplicate",
+                            json!({ "id": did_clone }),
                             cx,
                         );
                     }),
@@ -1996,8 +2311,15 @@ impl GalerWorkstationView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
                     .child(row_item(
@@ -2106,8 +2428,15 @@ impl GalerWorkstationView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
                     .child(row_item(
@@ -2181,9 +2510,13 @@ impl GalerWorkstationView {
                 .id("ctx-menu-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
                         this.context_menu = None;
                         cx.notify();
                     }),
@@ -2191,6 +2524,7 @@ impl GalerWorkstationView {
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
                         this.context_menu = None;
                         cx.notify();
                     }),
@@ -3058,20 +3392,30 @@ impl GalerWorkstationView {
                         this.flush_storage_async(cx);
                     }
 
-                    // 6. 1-second cadence (~60 × 16ms): Bar Replay, secondary-venue depth sync,
+                    // 5b. Smooth TradingView variable-cadence Bar Replay playback (`1x` / `2x` / `5x` / `10x`)
+                    if this.engine.workspace.replay.active
+                        && this.engine.workspace.replay.playing
+                    {
+                        let replay_interval: u64 = match this.engine.workspace.replay.speed_x {
+                            10.. => 6,
+                            5..=9 => 12,
+                            2..=4 => 30,
+                            _ => 60,
+                        };
+                        if frame_tick.is_multiple_of(replay_interval) {
+                            let _ = this.engine.dispatch(
+                                "replay:control",
+                                json!({ "action": "step", "bars": 1 }),
+                            );
+                            dirty = true;
+                        }
+                    }
+
+                    // 6. 1-second cadence (~60 × 16ms): secondary-venue depth sync,
                     //    Watchlist 24h refresh, live WS badge refresh, and offline fallback drift.
                     if frame_tick.is_multiple_of(60) {
                         let sec = frame_tick / 60;
-                        if this.engine.workspace.replay.active
-                            && this.engine.workspace.replay.playing
-                        {
-                            let step = this.engine.workspace.replay.speed_x.max(1);
-                            let _ = this.engine.dispatch(
-                                "replay:control",
-                                json!({ "action": "step", "bars": step }),
-                            );
-                            dirty = true;
-                        } else if this.live_streaming && !this.engine.workspace.replay.active {
+                        if this.live_streaming && !this.engine.workspace.replay.active {
                             if !this.offline_mode {
                                 if ws_connected {
                                     // WebSocket already drives Binance candles + 100ms depth + 0ms NBBO:
@@ -3157,7 +3501,7 @@ impl GalerWorkstationView {
                     self.model_picker_tab = "favorites".to_owned();
                 }
             } else if kind == PopoverKind::ConnectAgentModal {
-                self.mcp_clients_cache = detect_mcp_clients();
+                self.refresh_mcp_clients_async(false, cx);
             }
             self.active_popover = Some(kind);
             self.focused_input = focus;
@@ -3165,13 +3509,15 @@ impl GalerWorkstationView {
         cx.notify();
     }
 
-    /// Resolves window coordinates `(mx, my)` on `cell_idx` into `(rx, ry, ChartPoint, CanvasPaintData)`.
+    /// Resolves window coordinates `(mx, my)` on `cell_idx` into
+    /// `(rx, ry, ChartPoint, CanvasPaintData, ChartPaintOptions)` honoring manual Y-range,
+    /// scale mode, and TradingView OHLC Magnet snapping.
     fn canvas_point_at(
         &mut self,
         cell_idx: usize,
         mx: f32,
         my: f32,
-    ) -> Option<(f32, f32, ChartPoint, CanvasPaintData)> {
+    ) -> Option<(f32, f32, ChartPoint, CanvasPaintData, ChartPaintOptions)> {
         let b = self.cell_bounds.borrow().get(&cell_idx).copied()?;
         let bx = f32::from(b.origin.x);
         let by = f32::from(b.origin.y);
@@ -3179,10 +3525,17 @@ impl GalerWorkstationView {
         let bh = f32::from(b.size.height).max(1.0);
         let rx = ((mx - bx) / bw).clamp(0.0, 1.0);
         let ry = ((my - by) / bh).clamp(0.0, 1.0);
-        let scale_mode = self.cell_scale_mode(cell_idx);
-        let (paint_data, _, _) = self.collect_cell_paint_data(cell_idx);
-        let (price, time_ms) = paint_data.price_and_time_at_with_scale(rx, ry, scale_mode)?;
-        Some((rx, ry, ChartPoint { time_ms, price }, paint_data))
+        let (paint_data, _, drawing_styles, clouds) = self.collect_cell_paint_data(cell_idx);
+        let paint_opts = self.build_cell_paint_options(
+            cell_idx,
+            &paint_data,
+            drawing_styles,
+            Vec::new(),
+            clouds,
+            None,
+        );
+        let (price, time_ms) = paint_data.price_and_time_at_with_options(rx, ry, &paint_opts)?;
+        Some((rx, ry, ChartPoint { time_ms, price }, paint_data, paint_opts))
     }
 
     /// Handles global workstation keyboard shortcuts (when no editable text input captures the key).
@@ -3192,7 +3545,7 @@ impl GalerWorkstationView {
         }
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
-        let ctrl = mods.control || mods.platform;
+        let primary = is_primary_modifier(mods);
 
         if key == "escape" {
             self.active_popover = None;
@@ -3216,6 +3569,10 @@ impl GalerWorkstationView {
             self.measure_overlay = None;
             self.capture_rect = None;
             self.capture_dragging = false;
+            self.zoom_in_mode = false;
+            self.zoom_box_rect = None;
+            self.replay_pick_bar_mode = false;
+            self.price_axis_action = None;
             if self.engine.workspace.armed_tool.is_some() {
                 self.dispatch_command("chart:setTool", json!({ "type": null }), cx);
             }
@@ -3227,7 +3584,7 @@ impl GalerWorkstationView {
         }
 
         if (key == "delete" || key == "backspace")
-            && !ctrl
+            && !primary
             && !mods.alt
             && let Some(sel_id) = self.selected_drawing_id.take()
         {
@@ -3237,7 +3594,7 @@ impl GalerWorkstationView {
             return;
         }
 
-        if ctrl && key.eq_ignore_ascii_case("k") {
+        if primary && !mods.alt && key.eq_ignore_ascii_case("k") {
             self.open_popover(
                 PopoverKind::CommandPalette,
                 Some(InputTarget::CommandPaletteSearch),
@@ -3245,48 +3602,119 @@ impl GalerWorkstationView {
             );
             return;
         }
-        if ctrl && key == "," {
+        if primary && !mods.alt && key == "," {
             self.open_popover(PopoverKind::ChartSettingsModal, None, cx);
             return;
         }
-        if ctrl && mods.shift && key.eq_ignore_ascii_case("w") {
+        if primary && !mods.alt && key.eq_ignore_ascii_case("s") {
+            self.flush_storage_async(cx);
+            self.persist_orchestrator();
+            self.status_banner = "Workspace & Quant state saved".to_owned();
+            cx.notify();
+            return;
+        }
+        if primary && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("t") {
+            self.dispatch_command("workspace:newTab", json!({}), cx);
+            return;
+        }
+        if primary && !mods.alt && mods.shift && key.eq_ignore_ascii_case("w") {
             self.open_popover(PopoverKind::WorkflowsModal, None, cx);
             return;
         }
-        if ctrl && mods.shift && key.eq_ignore_ascii_case("a") {
+        if primary && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("w") {
+            if self.engine.workspace.tabs.len() > 1 {
+                let close_id = self.engine.workspace.active_tab_id.clone();
+                self.dispatch_command(
+                    "workspace:closeTab",
+                    json!({ "workspaceId": close_id }),
+                    cx,
+                );
+            }
+            return;
+        }
+        if primary && !mods.alt && mods.shift && key.eq_ignore_ascii_case("a") {
             self.open_popover(PopoverKind::ConnectAgentModal, None, cx);
             return;
         }
-        if ctrl && ((key.eq_ignore_ascii_case("z") && mods.shift) || key.eq_ignore_ascii_case("y"))
-        {
-            self.dispatch_command("chart:redo", json!({}), cx);
+        if is_redo_shortcut(key, mods) {
+            if self.engine.can_redo_drawing() {
+                self.dispatch_command("drawings:redo", json!({}), cx);
+            } else {
+                self.dispatch_command("chart:redo", json!({}), cx);
+            }
             return;
         }
-        if ctrl && key.eq_ignore_ascii_case("z") {
-            self.dispatch_command("chart:undo", json!({}), cx);
+        if primary && !mods.alt && key.eq_ignore_ascii_case("z") {
+            if self.engine.can_undo_drawing() {
+                self.dispatch_command("drawings:undo", json!({}), cx);
+            } else {
+                self.dispatch_command("chart:undo", json!({}), cx);
+            }
             return;
         }
-        if mods.alt && !ctrl {
+        if primary && !mods.alt {
+            match key {
+                "+" | "=" => {
+                    self.dispatch_command("chart:zoom", json!({ "delta": -14 }), cx);
+                    return;
+                }
+                "-" => {
+                    self.dispatch_command("chart:zoom", json!({ "delta": 14 }), cx);
+                    return;
+                }
+                "0" => {
+                    let active_idx = self
+                        .engine
+                        .workspace
+                        .active_tab()
+                        .map_or(0, |t| t.active_cell);
+                    self.reset_chart_view(active_idx, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if mods.alt && !primary {
+            if key.eq_ignore_ascii_case("r") {
+                let active_idx = self
+                    .engine
+                    .workspace
+                    .active_tab()
+                    .map_or(0, |t| t.active_cell);
+                self.reset_chart_view(active_idx, cx);
+                return;
+            }
+            if key.eq_ignore_ascii_case("g") {
+                self.open_popover(
+                    PopoverKind::GoToDateModal,
+                    Some(InputTarget::GoToDate),
+                    cx,
+                );
+                return;
+            }
             let tool = match key.to_ascii_lowercase().as_str() {
                 "t" => Some("trendline"),
                 "h" => Some("hline"),
                 "v" => Some("vline"),
                 "f" => Some("fib-retracement"),
-                "r" => Some("rect"),
                 _ => None,
             };
             if let Some(tid) = tool {
                 self.pending_drawing = None;
+                self.zoom_in_mode = false;
+                self.zoom_box_rect = None;
                 self.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
                 self.dispatch_command("chart:setTool", json!({ "type": tid }), cx);
                 return;
             }
             if key.eq_ignore_ascii_case("m") {
+                self.zoom_in_mode = false;
+                self.zoom_box_rect = None;
                 self.dispatch_command("chart:setMode", json!({ "mode": "measure" }), cx);
                 return;
             }
         }
-        if !ctrl && !mods.alt {
+        if !primary && !mods.alt {
             match key {
                 "/" => {
                     self.open_popover(
@@ -3310,8 +3738,12 @@ impl GalerWorkstationView {
                     self.dispatch_command("chart:zoom", json!({ "delta": 14 }), cx);
                 }
                 "0" => {
-                    self.dispatch_command("chart:setYZoom", json!({ "zoom": 1.0 }), cx);
-                    self.dispatch_command("chart:setRange", json!({ "range": "1M" }), cx);
+                    let active_idx = self
+                        .engine
+                        .workspace
+                        .active_tab()
+                        .map_or(0, |t| t.active_cell);
+                    self.reset_chart_view(active_idx, cx);
                 }
                 "home" => {
                     self.dispatch_command("chart:pan", json!({ "bars": 80 }), cx);
@@ -3385,13 +3817,33 @@ impl GalerWorkstationView {
                 let new_tf = self.engine.active_timeframe();
                 let sym_changed = new_sym != prev_sym
                     || matches!(command_id, "chart:setSymbol" | "tray:openSymbol");
-                let tf_changed = new_tf != prev_tf || command_id == "chart:setTimeframe";
+                let tf_changed = new_tf != prev_tf
+                    || command_id == "chart:setTimeframe"
+                    || (command_id == "chart:setRange"
+                        && val
+                            .get("timeframeChanged")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false));
                 let sync_all_visible = matches!(
                     command_id,
                     "workspace:open" | "workspace:newTab" | "workspace:closeTab" | "chart:setLayout"
                 );
                 if sym_changed || tf_changed || sync_all_visible {
                     self.on_active_instrument_changed(sym_changed, tf_changed, sync_all_visible, cx);
+                }
+                if command_id == "chart:goTo"
+                    && val
+                        .get("needsHistoricalFetch")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    && let Some(target_ms) = val.get("targetMs").and_then(Value::as_i64)
+                {
+                    self.trigger_go_to_historical_fetch(target_ms, cx);
+                }
+                if command_id == "drawings:lockAll" {
+                    self.drawings_locked_all = self.engine.are_all_drawings_locked();
+                } else if command_id == "drawings:hideAll" {
+                    self.drawings_hidden_all = self.engine.are_drawings_hidden();
                 }
                 if command_id == "chart:addCompare"
                     && !self.offline_mode
@@ -3410,7 +3862,11 @@ impl GalerWorkstationView {
                         titlebar: Some(gpui::TitlebarOptions {
                             title: Some("GALER — Detached Workspace".into()),
                             appears_transparent: true,
-                            traffic_light_position: None,
+                            traffic_light_position: if cfg!(target_os = "macos") {
+                                Some(gpui::point(px(12.0), px(12.0)))
+                            } else {
+                                None
+                            },
                         }),
                         ..gpui::WindowOptions::default()
                     };
@@ -3600,7 +4056,9 @@ impl GalerWorkstationView {
         if !self.offline_mode
             && perm != galer_acp::RuntimePermissionMode::PlanOnly
             && !trimmed.starts_with("/cmd ")
-            && !trimmed.starts_with("/swarm")
+            && !trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("/swarm"))
             && let Some(req_tf_str) = galer_acp::detect_requested_timeframe(trimmed)
             && let Ok(target_tf) = Timeframe::parse(req_tf_str)
             && let Some(sym) = self.engine.active_symbol()
@@ -3717,11 +4175,6 @@ impl GalerWorkstationView {
                 self.trigger_news_sync(cx);
             }
         }
-        if let Some(first_run) = self.orchestrator.runs.first()
-            && text.trim().starts_with("/swarm")
-        {
-            self.selected_workflow_run_id = first_run.run_id.clone();
-        }
         self.chat_pinned_bottom = true;
         self.chat_autoscroll_frames = 6;
         self.flush_storage_async(cx);
@@ -3746,6 +4199,9 @@ impl GalerWorkstationView {
                 self.chat_pinned_bottom = true;
                 self.chat_autoscroll_frames = 6;
                 cx.notify();
+            }
+            AsyncPromptPrep::BackgroundSwarm(job) => {
+                self.spawn_bg_swarm_job(*job, preallocated_turn, cx);
             }
             AsyncPromptPrep::Background(mut job) => {
                 let turn_thread_id = job.thread_id.clone();
@@ -3920,6 +4376,305 @@ impl GalerWorkstationView {
         .detach();
     }
 
+    /// Launches a 4-worker parallel `TradingAgents` swarm 100% asynchronously off the GPUI UI
+    /// thread with immediate working shimmer, live streamed specialist progress, and working Stop
+    /// (`■`) cancellation. Used by `+ Swarm`, `InputTarget::SwarmGoal`, and Workflows `Run swarm`.
+    pub(crate) fn launch_async_swarm(&mut self, goal: &str, cx: &mut Context<Self>) {
+        let job = self.orchestrator.begin_async_swarm(
+            &mut self.acp,
+            &mut self.engine,
+            &self.acp_session_id,
+            goal,
+        );
+        self.sync_thread_activity_timestamps();
+        let active_tid_now = self.orchestrator.active_thread_id.clone();
+        self.record_thread_activity(&active_tid_now);
+        self.chat_pinned_bottom = true;
+        self.chat_autoscroll_frames = 6;
+        self.flush_storage_async(cx);
+        self.spawn_bg_swarm_job(job, None, cx);
+    }
+
+    fn spawn_bg_swarm_job(
+        &mut self,
+        job: AsyncSwarmJob,
+        preallocated_turn: Option<(String, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let turn_thread_id = job.thread_id.clone();
+        let orch_turn_id = job.turn_id;
+        let cancel_handle = job.cancel_handle.clone();
+        let sym_short = job.symbol_short.clone();
+        let ui_turn_id = match preallocated_turn {
+            Some((tid, id)) if tid == turn_thread_id => id,
+            _ => self.allocate_turn_id(&turn_thread_id),
+        };
+        if let Some(prev_handle) = self
+            .active_cancel_handles
+            .insert(turn_thread_id.clone(), cancel_handle.clone())
+        {
+            prev_handle.cancel();
+        }
+        self.working_started_at = Some(std::time::Instant::now());
+        self.shimmer_tick = self.shimmer_tick.wrapping_add(1);
+        self.chat_pinned_bottom = true;
+        self.chat_autoscroll_frames = 6;
+        self.clear_streaming_turn_state();
+        let (stream_tx, stream_rx) = std::sync::mpsc::channel();
+        self.active_stream_rx = Some((turn_thread_id.clone(), ui_turn_id, stream_rx));
+        let start_status = format!("Running 4 TradingAgents specialists on {sym_short}…");
+        self.streaming_status = Some(start_status.clone());
+        self.status_banner = start_status;
+        self.persist_orchestrator();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    AgentOrchestrator::run_background_swarm_job_streaming(job, stream_tx)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let was_cancelled = outcome.is_cancelled()
+                    || cancel_handle.is_cancelled()
+                    || this.orchestrator.is_turn_cancelled(orch_turn_id)
+                    || this.is_turn_cancelled(&turn_thread_id, ui_turn_id);
+                if this
+                    .active_cancel_handles
+                    .get(&turn_thread_id)
+                    .is_some_and(|h| h.turn_id() == orch_turn_id)
+                {
+                    this.active_cancel_handles.remove(&turn_thread_id);
+                }
+                if was_cancelled {
+                    this.cancelled_turn_ids.remove(&ui_turn_id);
+                    this.clear_streaming_turn_state();
+                    let _ = this
+                        .orchestrator
+                        .finish_async_swarm_with_engine(&mut this.engine, outcome);
+                    let any_still_working = this
+                        .orchestrator
+                        .threads
+                        .iter()
+                        .any(|t| t.status == galer_acp::ThreadStatus::Working);
+                    if !any_still_working {
+                        this.working_started_at = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                if this.active_turn_by_thread.get(&turn_thread_id) == Some(&ui_turn_id) {
+                    this.active_turn_by_thread.remove(&turn_thread_id);
+                }
+                this.clear_streaming_turn_state();
+                let status = this
+                    .orchestrator
+                    .finish_async_swarm_with_engine(&mut this.engine, outcome);
+                if let Some(first_run) = this.orchestrator.runs.first() {
+                    this.selected_workflow_run_id = first_run.run_id.clone();
+                }
+                this.record_thread_activity(&turn_thread_id);
+                this.sync_thread_activity_timestamps();
+                let any_still_working = this
+                    .orchestrator
+                    .threads
+                    .iter()
+                    .any(|t| t.status == galer_acp::ThreadStatus::Working);
+                if !any_still_working {
+                    this.working_started_at = None;
+                }
+                this.materialize_pending_snapshots();
+                this.status_banner = status;
+                this.flush_storage_async(cx);
+                this.persist_orchestrator();
+                if this.chat_pinned_bottom {
+                    this.chat_autoscroll_frames = 6;
+                }
+                // Auto-drain next queued prompt on the active thread if one was queued while working
+                let next_queued = if this.orchestrator.active_thread_id == turn_thread_id {
+                    this.orchestrator.active_thread_mut().and_then(|t| {
+                        if t.status != galer_acp::ThreadStatus::Working
+                            && !t.queued_prompts.is_empty()
+                        {
+                            Some(t.queued_prompts.remove(0))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(next_prompt) = next_queued {
+                    this.persist_orchestrator();
+                    this.send_acp_prompt(&next_prompt, cx);
+                    return;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Detects external MCP clients (`Claude Code`, `Codex`, `Cursor`) off-thread so opening
+    /// Provider Settings or clicking `Detect` never scans PATH/disk synchronously on the UI thread.
+    pub(crate) fn refresh_mcp_clients_async(
+        &mut self,
+        notify_banner: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if notify_banner {
+            self.status_banner = "Scanning local MCP client configs…".to_owned();
+            cx.notify();
+        }
+        cx.spawn(async move |weak, cx| {
+            let clients = cx
+                .background_executor()
+                .spawn(async move { detect_mcp_clients() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.mcp_clients_cache = clients;
+                if notify_banner {
+                    this.status_banner = "Refreshed MCP client detection".to_owned();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles and loads an MCP client install preview snippet off-thread.
+    pub(crate) fn preview_mcp_client_async(
+        &mut self,
+        client: McpClientKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp_preview_client == Some(client) {
+            self.mcp_preview_client = None;
+            self.mcp_preview_data = None;
+            cx.notify();
+            return;
+        }
+        self.mcp_preview_client = Some(client);
+        self.mcp_preview_data = None;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(async move { preview_mcp_install(client) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.mcp_preview_client == Some(client) {
+                    this.mcp_preview_data = Some(preview);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Installs `galer-cli mcp` into `client`'s config file off-thread and refreshes the MCP cache.
+    pub(crate) fn install_mcp_client_async(
+        &mut self,
+        client: McpClientKind,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_banner = format!("Installing GALER MCP into {label}…");
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match install_mcp_config(client) {
+                        Ok(updated) => {
+                            let clients = detect_mcp_clients();
+                            let preview = preview_mcp_install(client);
+                            Ok((updated, clients, preview))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match result {
+                    Ok((updated, clients, preview)) => {
+                        this.mcp_clients_cache = clients;
+                        if this.mcp_preview_client == Some(client) {
+                            this.mcp_preview_data = Some(preview);
+                        }
+                        this.status_banner = format!(
+                            "Installed GALER MCP into {label} ({})",
+                            updated.config_path
+                        );
+                    }
+                    Err(err) => {
+                        this.status_banner = format!("MCP install for {label} failed: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Launches a provider's interactive CLI OAuth sign-in flow off-thread so spawning `cmd.exe`
+    /// never hitches the GPUI main UI thread.
+    pub(crate) fn launch_provider_signin_async(
+        &mut self,
+        prov: galer_acp::ProviderInstance,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_banner = format!("Launching {} sign-in…", prov.label);
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { galer_acp::launch_provider_signin(&prov) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.status_banner = match outcome {
+                    Ok(msg) => msg,
+                    Err(e) => e,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens an external HTTP(S) URL in the default browser off-thread (using `CREATE_NO_WINDOW`
+    /// on Windows, `open` on macOS, and `xdg-open` on Linux) so links never block the UI thread.
+    pub(crate) fn open_external_url_async(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+        self.status_banner = format!("Opened release URL: {url}");
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let mut cmd = std::process::Command::new("cmd");
+                    cmd.args(["/C", "start", "", &url])
+                        .creation_flags(0x0800_0000);
+                    let _ = cmd.spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                }
+                #[cfg(not(any(target_os = "windows", unix)))]
+                {
+                    let _ = url;
+                }
+            })
+            .detach();
+    }
+
     /// Probes one local BYOS provider's real authentication / quota / ACP status off-thread
     /// (`claude auth status`, `codex login status`, `agy usage`, `opencode auth list`, or ACP `initialize`).
     pub(crate) fn probe_provider_async(
@@ -3974,34 +4729,50 @@ impl GalerWorkstationView {
         if self.offline_mode {
             return;
         }
-        self.orchestrator.refresh_local_providers();
-        let installed: Vec<galer_acp::ProviderInstance> = self
-            .orchestrator
-            .providers
-            .iter()
-            .filter(|p| p.resolved_path.is_some())
-            .cloned()
-            .collect();
-        if installed.is_empty() {
-            return;
-        }
+        let existing_providers = self.orchestrator.providers.clone();
         cx.spawn(async move |weak, cx| {
-            let results: Vec<galer_acp::LiveProviderAuthProbe> = cx
+            let (discovered, results): (
+                Vec<galer_acp::ProviderInstance>,
+                Vec<galer_acp::LiveProviderAuthProbe>,
+            ) = cx
                 .background_executor()
                 .spawn(async move {
+                    let discovered = discover_provider_instances();
+                    let mut to_probe: Vec<galer_acp::ProviderInstance> = Vec::new();
+                    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+                    for existing in &existing_providers {
+                        let mut merged = existing.clone();
+                        if let Some(fresh) = discovered.iter().find(|d| d.id == existing.id)
+                            && merged.binary_path_override.is_none()
+                        {
+                            merged.resolved_path = fresh.resolved_path.clone();
+                        }
+                        if merged.effective_binary().is_some()
+                            && seen_ids.insert(merged.id.clone())
+                        {
+                            to_probe.push(merged);
+                        }
+                    }
+                    for fresh in &discovered {
+                        if fresh.resolved_path.is_some() && seen_ids.insert(fresh.id.clone()) {
+                            to_probe.push(fresh.clone());
+                        }
+                    }
                     let mut handles = Vec::new();
-                    for p in installed {
+                    for p in to_probe {
                         handles.push(std::thread::spawn(move || {
                             galer_acp::probe_provider_auth_live(&p)
                         }));
                     }
-                    handles
+                    let probes = handles
                         .into_iter()
                         .filter_map(|h| h.join().ok())
-                        .collect()
+                        .collect();
+                    (discovered, probes)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                this.orchestrator.apply_discovered_local_providers(discovered);
                 let sid = this.acp_session_id.clone();
                 for live in results {
                     let _ = this.orchestrator.apply_live_auth_probe(live, &sid);
@@ -4055,7 +4826,12 @@ impl GalerWorkstationView {
     fn collect_cell_paint_data(
         &mut self,
         cell_idx: usize,
-    ) -> (CanvasPaintData, Vec<SubpaneSpec>, BTreeMap<String, DrawingStyle>) {
+    ) -> (
+        CanvasPaintData,
+        Vec<SubpaneSpec>,
+        BTreeMap<String, DrawingStyle>,
+        Vec<IndicatorCloud>,
+    ) {
         let scheme = self.engine.workspace.settings.color_scheme;
         let palette = palette_for(scheme);
         let cell_opt = self
@@ -4156,6 +4932,7 @@ impl GalerWorkstationView {
         }
 
         let mut indicator_lines = Vec::new();
+        let mut indicator_clouds: Vec<IndicatorCloud> = Vec::new();
         let mut subpanes: Vec<SubpaneSpec> = Vec::new();
         if let Some(ref s) = series {
             let last_b = s.last();
@@ -4177,6 +4954,7 @@ impl GalerWorkstationView {
             let hit = cache.get(&cell_idx).is_some_and(|c| c.key == cache_key);
             if !hit {
                 let mut cached_overlays = Vec::new();
+                let mut cached_raw_overlays = Vec::new();
                 let mut cached_oscs = Vec::new();
                 for slug in &indicators {
                     if hidden_inds.iter().any(|h| h == slug) {
@@ -4191,7 +4969,8 @@ impl GalerWorkstationView {
                     };
                     for plot in eval_plots {
                         if plot.overlay {
-                            cached_overlays.push((plot.color_hex, plot.values));
+                            cached_overlays.push((plot.color_hex, plot.values.clone()));
+                            cached_raw_overlays.push(plot);
                         } else {
                             let is_hist = plot.name.to_lowercase().contains("hist");
                             cached_oscs.push(CachedOscLine {
@@ -4210,6 +4989,7 @@ impl GalerWorkstationView {
                     CachedCellIndicators {
                         key: cache_key,
                         overlay_lines: cached_overlays,
+                        raw_overlay_plots: cached_raw_overlays,
                         osc_lines: cached_oscs,
                     },
                 );
@@ -4219,6 +4999,8 @@ impl GalerWorkstationView {
                     let slice = vals.get(start_idx..end_idx).unwrap_or(vals).to_vec();
                     indicator_lines.push((*color_hex, slice));
                 }
+                indicator_clouds =
+                    extract_indicator_clouds(&entry.raw_overlay_plots, start_idx, end_idx);
                 // Group oscillator lines by indicator slug so RSI, MACD, ATR stack independently!
                 let mut slug_order: Vec<String> = Vec::new();
                 let mut grouped: BTreeMap<String, (bool, Vec<OscillatorLine>)> = BTreeMap::new();
@@ -4300,7 +5082,7 @@ impl GalerWorkstationView {
             }
         }
 
-        let drawing_objs = self.engine.drawings.for_instrument(&sym);
+        let drawing_objs = self.engine.visible_drawings_for_instrument(&sym);
         let drawing_prices: Vec<(u32, f64)> = drawing_objs
             .iter()
             .filter_map(|d| d.points.first().map(|pt| (d.color_hex, pt.price)))
@@ -4367,10 +5149,9 @@ impl GalerWorkstationView {
             .collect();
 
         let depth = self.engine.liquidity.consolidated_depth(&sym, 10).ok();
-        let sync_crosshair = self.engine.workspace.layout_sync.crosshair;
         let crosshair_norm = self
             .hover_state
-            .and_then(|(h_cell, rx, ry)| (h_cell == cell_idx || sync_crosshair).then_some((rx, ry)));
+            .and_then(|(h_cell, rx, ry)| (h_cell == cell_idx).then_some((rx, ry)));
 
         (
             CanvasPaintData {
@@ -4394,6 +5175,7 @@ impl GalerWorkstationView {
             },
             subpanes,
             drawing_styles,
+            indicator_clouds,
         )
     }
 
@@ -4417,7 +5199,7 @@ impl GalerWorkstationView {
             .flex_shrink_0()
             .w_full()
             .h(px(38.0))
-            .pl(px(12.0))
+            .pl(px(if cfg!(target_os = "macos") { 76.0 } else { 12.0 }))
             .pr(px(8.0))
             .gap(px(8.0))
             .overflow_hidden()
@@ -4537,7 +5319,7 @@ impl GalerWorkstationView {
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(MONO_FONT)
                                     .text_size(px(10.5))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
                                     .child(format!("{}", counts.needs_you)),
@@ -4663,7 +5445,7 @@ impl GalerWorkstationView {
                 .py(px(3.0))
                 .rounded(px(5.0))
                 .text_size(px(11.0))
-                .font_family("Consolas")
+                .font_family(MONO_FONT)
                 .text_color(to_gpui_rgba(badge_col))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -4813,7 +5595,7 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(to_gpui_rgba(fg_c))
@@ -4829,89 +5611,91 @@ impl GalerWorkstationView {
                     .child(lbl)
             })
         })
-        .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
-        // Native top-right window controls (Minimize, Maximize, Close)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
+        .when(!cfg!(target_os = "macos"), |el| {
+            el.child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.border_faint)))
+                // Native top-right window controls (Minimize, Maximize, Close — Windows/Linux)
                 .child(
                     div()
-                        .id("win-ctrl-min")
-                        .w(px(28.0))
-                        .h(px(26.0))
-                        .rounded(px(5.0))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .text_color(to_gpui_rgba(pal.fg_muted))
-                        .hover(move |s| {
-                            s.bg(to_gpui_rgba(pal.surface_elev))
-                                .text_color(to_gpui_rgba(pal.fg_bright))
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|_this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.minimize_window();
-                            }),
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("win-ctrl-min")
+                                .w(px(28.0))
+                                .h(px(26.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .hover(move |s| {
+                                    s.bg(to_gpui_rgba(pal.surface_elev))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|_this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.minimize_window();
+                                    }),
+                                )
+                                .child("−"),
                         )
-                        .child("−"),
+                        .child(
+                            div()
+                                .id("win-ctrl-max")
+                                .w(px(28.0))
+                                .h(px(26.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .hover(move |s| {
+                                    s.bg(to_gpui_rgba(pal.surface_elev))
+                                        .text_color(to_gpui_rgba(pal.fg_bright))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|_this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.zoom_window();
+                                    }),
+                                )
+                                .child("□"),
+                        )
+                        .child(
+                            div()
+                                .id("win-ctrl-close")
+                                .w(px(28.0))
+                                .h(px(26.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.0))
+                                .text_color(to_gpui_rgba(pal.fg_muted))
+                                .hover(|s| {
+                                    s.bg(to_gpui_rgba(Rgba8::from_hex(0xE5484D)))
+                                        .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|_this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.remove_window();
+                                    }),
+                                )
+                                .child("×"),
+                        ),
                 )
-                .child(
-                    div()
-                        .id("win-ctrl-max")
-                        .w(px(28.0))
-                        .h(px(26.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.5))
-                        .text_color(to_gpui_rgba(pal.fg_muted))
-                        .hover(move |s| {
-                            s.bg(to_gpui_rgba(pal.surface_elev))
-                                .text_color(to_gpui_rgba(pal.fg_bright))
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|_this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.zoom_window();
-                            }),
-                        )
-                        .child("□"),
-                )
-                .child(
-                    div()
-                        .id("win-ctrl-close")
-                        .w(px(28.0))
-                        .h(px(26.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.0))
-                        .text_color(to_gpui_rgba(pal.fg_muted))
-                        .hover(|s| {
-                            s.bg(to_gpui_rgba(Rgba8::from_hex(0xE5484D)))
-                                .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|_this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.remove_window();
-                            }),
-                        )
-                        .child("×"),
-                ),
-        )
+        })
     }
 
     /// Chart `39px` Top Toolbar matching exact left-to-right controls & popovers in Vela.
@@ -5652,6 +6436,8 @@ impl GalerWorkstationView {
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     this.pending_drawing = None;
+                    this.zoom_in_mode = false;
+                    this.zoom_box_rect = None;
                     if mode == Some(DrawingMode::Measure) {
                         this.measure_overlay = None;
                     }
@@ -5662,6 +6448,48 @@ impl GalerWorkstationView {
                     IconKind::Measure,
                     16.0,
                     to_gpui_rgba(if mode == Some(DrawingMode::Measure) {
+                        pal.bg
+                    } else {
+                        pal.fg_muted
+                    }),
+                )),
+        )
+        .child(
+            // TradingView Magnifier Zoom-In (drag selection box on chart to zoom into bar range)
+            div()
+                .id("tool-zoom-in")
+                .w(px(34.0))
+                .h(px(27.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(to_gpui_rgba(if self.zoom_in_mode {
+                    pal.fg_bright
+                } else {
+                    pal.bg
+                }))
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    let next = !this.zoom_in_mode;
+                    this.zoom_in_mode = next;
+                    this.zoom_box_rect = None;
+                    this.pending_drawing = None;
+                    if next {
+                        this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
+                        this.dispatch_command("chart:setMode", json!({ "mode": null }), cx);
+                        this.status_banner =
+                            "Zoom In: drag a box on the chart to zoom into that range".to_owned();
+                    } else {
+                        this.status_banner = "Exited Zoom In mode".to_owned();
+                    }
+                    cx.notify();
+                }))
+                .child(icon(
+                    IconKind::Search,
+                    14.5,
+                    to_gpui_rgba(if self.zoom_in_mode {
                         pal.bg
                     } else {
                         pal.fg_muted
@@ -5685,6 +6513,8 @@ impl GalerWorkstationView {
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     this.pending_drawing = None;
+                    this.zoom_in_mode = false;
+                    this.zoom_box_rect = None;
                     this.dispatch_command("chart:setTool", json!({ "type": null }), cx);
                     this.dispatch_command("chart:setMode", json!({ "mode": next_erase }), cx);
                 }))
@@ -5699,9 +6529,10 @@ impl GalerWorkstationView {
                 )),
         )
         .child(
-            // Magnet snap submenu (`Off | Weak | Strong`)
+            // TradingView Magnet Mode: Left-click cycles Off -> Weak -> Strong -> Off; Right-click opens submenu
             div()
                 .id("tool-snap")
+                .relative()
                 .w(px(34.0))
                 .h(px(27.0))
                 .flex()
@@ -5709,7 +6540,9 @@ impl GalerWorkstationView {
                 .justify_center()
                 .rounded(px(7.0))
                 .bg(to_gpui_rgba(
-                    if snap != SnapMode::Off
+                    if snap == SnapMode::Strong {
+                        Rgba8::rgba(255, 192, 96, 44)
+                    } else if snap == SnapMode::Weak
                         || self.active_popover == Some(PopoverKind::MagnetMenu)
                     {
                         pal.surface_elev
@@ -5718,18 +6551,44 @@ impl GalerWorkstationView {
                     },
                 ))
                 .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let next_mode = match snap {
+                        SnapMode::Off => "weak",
+                        SnapMode::Weak => "strong",
+                        SnapMode::Strong => "off",
+                    };
+                    this.dispatch_command("chart:setSnap", json!({ "mode": next_mode }), cx);
+                }))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.open_popover(PopoverKind::MagnetMenu, None, cx);
                 }))
                 .child(icon(
                     IconKind::Magnet,
                     16.0,
-                    to_gpui_rgba(if snap != SnapMode::Off {
-                        pal.accent_bright
-                    } else {
-                        pal.fg_muted
+                    to_gpui_rgba(match snap {
+                        SnapMode::Strong => pal.flare_warm,
+                        SnapMode::Weak => pal.accent_bright,
+                        SnapMode::Off => pal.fg_muted,
                     }),
-                )),
+                ))
+                .when(snap != SnapMode::Off, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(3.0))
+                            .bottom(px(2.0))
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .rounded(px(99.0))
+                            .bg(to_gpui_rgba(if snap == SnapMode::Strong {
+                                pal.flare_warm
+                            } else {
+                                pal.accent_bright
+                            })),
+                    )
+                }),
         )
         .child(
             div()
@@ -5751,6 +6610,86 @@ impl GalerWorkstationView {
                     to_gpui_rgba(if stay { pal.fg_bright } else { pal.fg_muted }),
                 )),
         )
+        .child({
+            // Lock All Drawings toggle on active chart (`drawings:lockAll`)
+            let locked_all = self.engine.are_all_drawings_locked();
+            div()
+                .id("tool-lock-all")
+                .w(px(34.0))
+                .h(px(27.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(to_gpui_rgba(if locked_all {
+                    pal.surface_elev
+                } else {
+                    pal.bg
+                }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dispatch_command(
+                            "drawings:lockAll",
+                            json!({ "locked": !locked_all }),
+                            cx,
+                        );
+                    }),
+                )
+                .child(icon(
+                    IconKind::Lock,
+                    14.5,
+                    to_gpui_rgba(if locked_all {
+                        pal.flare_warm
+                    } else {
+                        pal.fg_muted
+                    }),
+                ))
+        })
+        .child({
+            // Hide All Drawings toggle on active chart (`drawings:hideAll`)
+            let hidden_all = self.engine.are_drawings_hidden();
+            div()
+                .id("tool-hide-all")
+                .w(px(34.0))
+                .h(px(27.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(to_gpui_rgba(if hidden_all {
+                    pal.surface_elev
+                } else {
+                    pal.bg
+                }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dispatch_command(
+                            "drawings:hideAll",
+                            json!({ "hidden": !hidden_all }),
+                            cx,
+                        );
+                    }),
+                )
+                .child(icon(
+                    if hidden_all {
+                        IconKind::EyeOff
+                    } else {
+                        IconKind::Eye
+                    },
+                    14.5,
+                    to_gpui_rgba(if hidden_all {
+                        pal.accent_bright
+                    } else {
+                        pal.fg_muted
+                    }),
+                ))
+        })
         .child(
             // Sync drawings across all charts
             div()
@@ -5843,8 +6782,14 @@ impl GalerWorkstationView {
             .borrow_mut()
             .retain(|k, _| *k < total_cells);
 
-        let (active_cell_data, active_subpanes, _) = self.collect_cell_paint_data(active_cell_idx);
+        let (active_cell_data, active_subpanes, _, _) =
+            self.collect_cell_paint_data(active_cell_idx);
         let active_right_margin_frac = active_cell_data.right_margin_frac();
+        let synced_crosshair_time_ms = if total_cells > 1 {
+            self.compute_synced_crosshair_time_ms()
+        } else {
+            None
+        };
         let cs = self.engine.workspace.chart_settings.clone();
 
         let mut grid_rows = div()
@@ -5870,14 +6815,10 @@ impl GalerWorkstationView {
             for _c in 0..row_cols {
                 let idx = cell_cursor;
                 cell_cursor = cell_cursor.saturating_add(1);
-                let (cell_data, _, drawing_styles) = self.collect_cell_paint_data(idx);
-                let scale_mode = self.cell_scale_mode(idx);
-                let axis = cell_data.compute_axis_summary_with_scale(scale_mode);
-                let measure_badge = cell_data
-                    .measure_overlay
-                    .as_ref()
-                    .and_then(|m| compute_measure_badge(&cell_data, m));
+                let (cell_data, _, drawing_styles, indicator_clouds) =
+                    self.collect_cell_paint_data(idx);
                 let last_bar = cell_data.bars.last().copied();
+                let last_close_hint = last_bar.map_or(0.0, |b| b.close);
                 let cell_meta = self
                     .engine
                     .workspace
@@ -5897,7 +6838,8 @@ impl GalerWorkstationView {
                     },
                     |c| c.symbol.clone(),
                 );
-                let mut trade_overlays = self.build_cell_trade_overlays(&cell_sym, axis.last_price);
+                let mut trade_overlays =
+                    self.build_cell_trade_overlays(&cell_sym, last_close_hint);
                 if let Some((d_cell, ref d_sym, is_tp, live_px)) = self.trade_overlay_drag
                     && d_cell == idx
                     && d_sym == cell_sym.as_str()
@@ -5918,6 +6860,23 @@ impl GalerWorkstationView {
                         }
                     }
                 }
+                let paint_opts = self.build_cell_paint_options(
+                    idx,
+                    &cell_data,
+                    drawing_styles,
+                    trade_overlays,
+                    indicator_clouds,
+                    synced_crosshair_time_ms,
+                );
+                let axis = cell_data.compute_axis_summary_with_options(&paint_opts);
+                let measure_badge = if paint_opts.measure_box.is_none() {
+                    cell_data
+                        .measure_overlay
+                        .as_ref()
+                        .and_then(|m| compute_measure_badge(&cell_data, m))
+                } else {
+                    None
+                };
                 let (sym_short, exch, tf_lbl, inds, hidden_inds, compares) = match cell_meta {
                     Some(c) => (
                         c.symbol.symbol_part().to_owned(),
@@ -5957,31 +6916,6 @@ impl GalerWorkstationView {
                 };
 
                 let focused = idx == active_cell_idx;
-                let (pending_brush_points, pending_brush_color) = self
-                    .pending_brush
-                    .as_ref()
-                    .filter(|(c, _, _)| *c == idx)
-                    .map_or_else(|| (Vec::new(), 0x0038_C0FD), |(_, pts, col)| (pts.clone(), *col));
-                let (pending_multi_kind, pending_multi_points, pending_multi_color) = self
-                    .pending_multi_points
-                    .as_ref()
-                    .filter(|(c, _, _, _)| *c == idx)
-                    .map_or_else(
-                        || (None, Vec::new(), 0x0038_C0FD),
-                        |(_, k, pts, col)| (Some(*k), pts.clone(), *col),
-                    );
-                let paint_opts = ChartPaintOptions {
-                    scale_mode,
-                    selected_drawing_id: self.selected_drawing_id.clone(),
-                    hovered_anchor: self.hovered_anchor.clone(),
-                    pending_brush_points,
-                    pending_brush_color,
-                    pending_multi_kind,
-                    pending_multi_points,
-                    pending_multi_color,
-                    drawing_styles,
-                    trade_overlays,
-                };
                 let bounds_rc = Rc::clone(&self.cell_bounds);
                 let cell_canvas = canvas(
                     move |bounds, _window, _cx| {
@@ -6003,21 +6937,33 @@ impl GalerWorkstationView {
                     .bg(to_gpui_rgba(pal.bg))
                     .border_l_1()
                     .border_color(to_gpui_rgba(pal.chrome_line))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .cursor(CursorStyle::ResizeUpDown)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.is_any_overlay_blocking_chart() {
+                                return;
+                            }
                             cx.stop_propagation();
                             this.set_active_cell(idx, cx);
                             if ev.click_count >= 2 {
                                 this.drag_y_scale = None;
+                                this.auto_scale_by_cell.insert(idx, true);
+                                this.manual_y_range_by_cell.remove(&idx);
+                                this.dispatch_command(
+                                    "chart:updateSettings",
+                                    json!({ "key": "autoScale", "value": true }),
+                                    cx,
+                                );
                                 this.dispatch_command(
                                     "chart:setYZoom",
                                     json!({ "zoom": 1.0 }),
                                     cx,
                                 );
                             } else {
+                                this.auto_scale_by_cell.insert(idx, false);
+                                this.engine.workspace.chart_settings.appearance.auto_scale = false;
                                 this.drag_y_scale = Some((f32::from(ev.position.y), idx));
                             }
                         }),
@@ -6081,7 +7027,7 @@ impl GalerWorkstationView {
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
-                                .child(format_price(axis.last_price)),
+                                .child(axis.last_price_label.clone()),
                         );
                     if cs.show_countdown {
                         pill = pill.child(
@@ -6094,28 +7040,87 @@ impl GalerWorkstationView {
                     price_axis = price_axis.child(pill);
                 }
 
-                // TradingView interactive crosshair price badge pixel-locked to exact cursor Y
-                if let Some(ch) = &axis.crosshair {
+                // Compare overlay `%` last-price pills on right Y-axis
+                for cmp_tag in &axis.compare_tags {
+                    let tag_bg = Rgba8::from_hex(cmp_tag.color_hex);
                     price_axis = price_axis.child(
                         div()
                             .absolute()
                             .left(px(0.0))
                             .right(px(3.0))
-                            .top(relative(ch.y_frac.clamp(0.015, 0.985)))
-                            .mt(px(-9.0))
-                            .h(px(18.0))
-                            .px(px(6.0))
+                            .top(relative(cmp_tag.y_frac.clamp(0.04, 0.94)))
+                            .mt(px(-8.0))
+                            .px(px(5.0))
+                            .py(px(1.5))
                             .rounded(px(3.0))
-                            .bg(to_gpui_rgba(pal.border_strong))
-                            .flex()
-                            .items_center()
-                            .justify_end()
+                            .bg(to_gpui_rgba(tag_bg))
                             .whitespace_nowrap()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_gpui_rgba(pal.fg_bright))
-                            .child(ch.price_label.clone()),
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
+                            .child(format!("{} {}", cmp_tag.label, cmp_tag.formatted)),
                     );
+                }
+
+                // TradingView interactive crosshair price badge + hover `+` quick-action button
+                // (click `+` to Add Alert, Buy Limit, or Sell Limit at the exact crosshair price!)
+                if let Some(ch) = &axis.crosshair {
+                    let ch_price = ch.price;
+                    let ch_y_frac = ch.y_frac.clamp(0.02, 0.96);
+                    price_axis = price_axis
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("price-axis-plus-{idx}")))
+                                .absolute()
+                                .left(px(-17.0))
+                                .top(relative(ch_y_frac))
+                                .mt(px(-9.0))
+                                .w(px(17.0))
+                                .h(px(18.0))
+                                .rounded_l(px(3.0))
+                                .bg(to_gpui_rgba(pal.accent_bright))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_active_cell(idx, cx);
+                                        this.price_axis_action = Some((idx, ch_price, ch_y_frac));
+                                        this.open_popover(
+                                            PopoverKind::PriceAxisActionMenu,
+                                            None,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .right(px(3.0))
+                                .top(relative(ch_y_frac))
+                                .mt(px(-9.0))
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(to_gpui_rgba(pal.border_strong))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_gpui_rgba(pal.fg_bright))
+                                .child(ch.price_label.clone()),
+                        );
                 }
 
                 // Bottom numeric time axis (`22px` tall, TradingView priority-weighted marks,
@@ -6129,25 +7134,18 @@ impl GalerWorkstationView {
                     .bg(to_gpui_rgba(pal.bg))
                     .border_t_1()
                     .border_color(to_gpui_rgba(pal.border_faint))
-                    .font_family("Consolas")
+                    .font_family(MONO_FONT)
                     .cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.is_any_overlay_blocking_chart() {
+                                return;
+                            }
                             cx.stop_propagation();
                             this.set_active_cell(idx, cx);
                             if ev.click_count >= 2 {
-                                this.drag_time_axis = None;
-                                this.cell_scale_modes.insert(idx, PriceScaleMode::Linear);
-                                if let Some(tab) = this.engine.workspace.active_tab_mut()
-                                    && let Some(c) = tab.cells.get_mut(idx)
-                                {
-                                    c.right_offset = 0;
-                                    c.visible_bars = 120;
-                                    c.y_scale_zoom = 1.0;
-                                }
-                                this.status_banner = "Reset chart time & price view".to_owned();
-                                cx.notify();
+                                this.reset_chart_view(idx, cx);
                             } else {
                                 this.drag_time_axis = Some((f32::from(ev.position.x), idx));
                             }
@@ -6277,7 +7275,7 @@ impl GalerWorkstationView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .font_family("Consolas")
+                        .font_family(MONO_FONT)
                         .text_size(px(11.0));
                     if cs.show_ohlc
                         && let Some((o, h, l, c)) = ohlc_vals
@@ -6300,7 +7298,7 @@ impl GalerWorkstationView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .font_family("Consolas")
+                        .font_family(MONO_FONT)
                         .text_size(px(10.5))
                         .child(div().text_color(to_gpui_rgba(pal.fg_muted)).child(vol_str));
 
@@ -6474,7 +7472,7 @@ impl GalerWorkstationView {
                     );
                 }
 
-                // Live Measure Ruler floating summary pill (`+1,240.50 (+1.32%) · 18 bars · 4h 30m`)
+                // Fallback measure badge only when canvas `paint_measure_box` is not active
                 if let Some(mb) = measure_badge {
                     let pill_bg = if mb.is_up {
                         Rgba8::rgb(41, 98, 255)
@@ -6491,12 +7489,31 @@ impl GalerWorkstationView {
                             .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(to_gpui_rgba(pill_bg))
-                            .font_family("Consolas")
+                            .font_family(MONO_FONT)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_gpui_rgba(Rgba8::rgb(255, 255, 255)))
                             .whitespace_nowrap()
                             .child(mb.text),
+                    );
+                }
+
+                // TradingView Magnifier Zoom-In selection box overlay
+                if let Some(zb) = self.zoom_box_rect.filter(|r| r.cell_idx == idx) {
+                    let x_lo = zb.x0.min(zb.x1).clamp(0.0, 1.0);
+                    let x_hi = zb.x0.max(zb.x1).clamp(0.0, 1.0);
+                    let y_lo = zb.y0.min(zb.y1).clamp(0.0, 1.0);
+                    let y_hi = zb.y0.max(zb.y1).clamp(0.0, 1.0);
+                    plot_wrap = plot_wrap.child(
+                        div()
+                            .absolute()
+                            .left(relative(x_lo))
+                            .top(relative(y_lo))
+                            .w(relative((x_hi - x_lo).max(0.005)))
+                            .h(relative((y_hi - y_lo).max(0.005)))
+                            .bg(to_gpui_rgba(Rgba8::rgba(56, 192, 253, 42)))
+                            .border_1()
+                            .border_color(to_gpui_rgba(pal.accent_bright)),
                     );
                 }
 
@@ -6518,6 +7535,9 @@ impl GalerWorkstationView {
                         pal.bg
                     }))
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                        if this.is_any_overlay_blocking_chart() {
+                            return;
+                        }
                         this.set_active_cell(idx, cx);
                         let dy = match ev.delta {
                             ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -6571,12 +7591,18 @@ impl GalerWorkstationView {
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.is_any_overlay_blocking_chart() {
+                                return;
+                            }
                             cx.stop_propagation();
                             let had_active_tool = this.pending_drawing.is_some()
                                 || this.pending_brush.is_some()
                                 || this.pending_multi_points.is_some()
                                 || this.measure_overlay.is_some()
                                 || this.capture_rect.is_some()
+                                || this.zoom_in_mode
+                                || this.zoom_box_rect.is_some()
+                                || this.replay_pick_bar_mode
                                 || this.engine.workspace.armed_tool.is_some()
                                 || this.engine.workspace.drawing_mode.is_some();
                             if had_active_tool {
@@ -6586,6 +7612,9 @@ impl GalerWorkstationView {
                                 this.measure_overlay = None;
                                 this.capture_rect = None;
                                 this.capture_dragging = false;
+                                this.zoom_in_mode = false;
+                                this.zoom_box_rect = None;
+                                this.replay_pick_bar_mode = false;
                                 if this.engine.workspace.armed_tool.is_some() {
                                     this.dispatch_command(
                                         "chart:setTool",
@@ -6606,7 +7635,7 @@ impl GalerWorkstationView {
                             this.set_active_cell(idx, cx);
                             let mx = f32::from(ev.position.x);
                             let my = f32::from(ev.position.y);
-                            if let Some((_, _, pt, _)) = this.canvas_point_at(idx, mx, my) {
+                            if let Some((_, _, pt, _, _)) = this.canvas_point_at(idx, mx, my) {
                                 this.context_menu = Some(ContextMenuState::ChartCanvas {
                                     x: mx,
                                     y: my,
@@ -6619,16 +7648,48 @@ impl GalerWorkstationView {
                         }),
                     )
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        if this.is_any_overlay_blocking_chart() {
+                            return;
+                        }
                         this.focused_input = None;
                         this.context_menu = None;
                         this.set_active_cell(idx, cx);
                         let mx = f32::from(ev.position.x);
                         let my = f32::from(ev.position.y);
                         let mode = this.engine.workspace.drawing_mode;
-                        let scale_mode = this.cell_scale_mode(idx);
+
+                        // TradingView Bar Replay "Pick Bar" mode: click any bar to start replay (`replay:startAt`)
+                        if this.replay_pick_bar_mode {
+                            if let Some((_, _, pt, _, _)) = this.canvas_point_at(idx, mx, my) {
+                                this.replay_pick_bar_mode = false;
+                                this.dispatch_command(
+                                    "replay:startAt",
+                                    json!({ "timestampMs": pt.time_ms }),
+                                    cx,
+                                );
+                                this.status_banner = "Bar Replay anchored at clicked bar".to_owned();
+                                cx.notify();
+                            }
+                            return;
+                        }
+
+                        // TradingView Magnifier Zoom-In mode: drag box to zoom into dragged bar range
+                        if this.zoom_in_mode {
+                            if let Some((rx, ry, _, _, _)) = this.canvas_point_at(idx, mx, my) {
+                                this.zoom_box_rect = Some(ZoomBoxRect {
+                                    cell_idx: idx,
+                                    x0: rx,
+                                    y0: ry,
+                                    x1: rx,
+                                    y1: ry,
+                                });
+                                cx.notify();
+                            }
+                            return;
+                        }
 
                         if mode == Some(DrawingMode::Capture) {
-                            if let Some((rx, ry, _, _)) = this.canvas_point_at(idx, mx, my) {
+                            if let Some((rx, ry, _, _, _)) = this.canvas_point_at(idx, mx, my) {
                                 this.capture_rect = Some(CaptureRect {
                                     cell_idx: idx,
                                     x0: rx,
@@ -6643,7 +7704,9 @@ impl GalerWorkstationView {
                         }
 
                         if mode == Some(DrawingMode::Measure) {
-                            if let Some((_, _, pt, paint_data)) = this.canvas_point_at(idx, mx, my) {
+                            if let Some((_, _, pt, paint_data, _)) =
+                                this.canvas_point_at(idx, mx, my)
+                            {
                                 if let Some(ref mut m) = this.measure_overlay
                                     && m.cell_idx == idx
                                     && !m.locked
@@ -6667,9 +7730,10 @@ impl GalerWorkstationView {
                         }
 
                         if mode == Some(DrawingMode::Eraser) {
-                            if let Some((rx, ry, _, paint_data)) = this.canvas_point_at(idx, mx, my)
+                            if let Some((rx, ry, _, paint_data, paint_opts)) =
+                                this.canvas_point_at(idx, mx, my)
                                 && let Some(hit_id) =
-                                    hit_test_drawing_with_scale(&paint_data, rx, ry, scale_mode)
+                                    hit_test_drawing_with_options(&paint_data, rx, ry, &paint_opts)
                             {
                                 if this.selected_drawing_id.as_deref() == Some(hit_id.as_str()) {
                                     this.selected_drawing_id = None;
@@ -6684,7 +7748,7 @@ impl GalerWorkstationView {
                         }
 
                         if let Some(armed) = this.engine.workspace.armed_tool.clone() {
-                            if let Some((_, _, pt, _)) = this.canvas_point_at(idx, mx, my) {
+                            if let Some((_, _, pt, _, _)) = this.canvas_point_at(idx, mx, my) {
                                 if armed == "brush" {
                                     this.pending_brush = Some((idx, vec![pt], 0x0038_C0FD));
                                     this.status_banner =
@@ -6774,9 +7838,34 @@ impl GalerWorkstationView {
                                     }
                                 }
                             }
+                        } else if ev.modifiers.shift {
+                            // TradingView Shift+Click quick Ruler Measure box
+                            if let Some((_, _, pt, paint_data, _)) =
+                                this.canvas_point_at(idx, mx, my)
+                            {
+                                if let Some(ref mut m) = this.measure_overlay
+                                    && m.cell_idx == idx
+                                    && !m.locked
+                                {
+                                    m.cursor = pt;
+                                    m.locked = true;
+                                } else {
+                                    let tf_ms = i64::from(paint_data.timeframe.seconds)
+                                        .saturating_mul(1_000);
+                                    this.measure_overlay = Some(MeasureOverlay {
+                                        cell_idx: idx,
+                                        anchor: pt,
+                                        cursor: pt,
+                                        locked: false,
+                                        timeframe_ms: tf_ms,
+                                    });
+                                }
+                                cx.notify();
+                            }
                         } else {
                             // Pointer mode: 1) Draggable SL/TP trade overlay lines -> 2) Drawing anchor resize -> 3) Drawing select/move -> 4) Chart pan
-                            if let Some((rx, ry, pt, paint_data)) = this.canvas_point_at(idx, mx, my)
+                            if let Some((rx, ry, pt, paint_data, paint_opts)) =
+                                this.canvas_point_at(idx, mx, my)
                             {
                                 if let Some(bounds) = this.cell_bounds.borrow().get(&idx).copied()
                                     && let Some(sym_now) = this.engine.active_symbol()
@@ -6786,14 +7875,16 @@ impl GalerWorkstationView {
                                         .last()
                                         .map_or(0.0, |b| b.close);
                                     let ovs = this.build_cell_trade_overlays(&sym_now, last_px);
-                                    if let Some(hit_ov_id) = hit_test_trade_overlay_line(
-                                        ev.position,
-                                        bounds,
-                                        &paint_data,
-                                        &ovs,
-                                        scale_mode,
-                                        8.0,
-                                    ) {
+                                    if let Some(hit_ov_id) =
+                                        hit_test_trade_overlay_line_with_options(
+                                            ev.position,
+                                            bounds,
+                                            &paint_data,
+                                            &ovs,
+                                            &paint_opts,
+                                            8.0,
+                                        )
+                                    {
                                         let sym_k = sym_now.as_str().to_owned();
                                         if hit_ov_id.starts_with("sl-") {
                                             this.trade_overlay_drag =
@@ -6818,13 +7909,13 @@ impl GalerWorkstationView {
                                     }
                                 }
 
-                                if let Some(anchor_hit) = hit_test_anchor_for_selection(
+                                if let Some(anchor_hit) = hit_test_anchor_with_options(
                                     &paint_data,
-                                    this.selected_drawing_id.as_deref(),
                                     rx,
                                     ry,
-                                    scale_mode,
+                                    &paint_opts,
                                 ) {
+                                    this.engine.record_drawing_undo_snapshot();
                                     this.selected_drawing_id = Some(anchor_hit.drawing_id.clone());
                                     if let Some(d) = this.engine.drawings.get(&anchor_hit.drawing_id)
                                     {
@@ -6843,8 +7934,9 @@ impl GalerWorkstationView {
                                 }
 
                                 if let Some(hit_id) =
-                                    hit_test_drawing_with_scale(&paint_data, rx, ry, scale_mode)
+                                    hit_test_drawing_with_options(&paint_data, rx, ry, &paint_opts)
                                 {
+                                    this.engine.record_drawing_undo_snapshot();
                                     this.selected_drawing_id = Some(hit_id.clone());
                                     if let Some(d) = this.engine.drawings.get(&hit_id) {
                                         this.inputs.set(
@@ -6865,6 +7957,10 @@ impl GalerWorkstationView {
                             this.selected_drawing_id = None;
                             this.hovered_anchor = None;
                             this.pan_inertia = None;
+                            if ev.click_count >= 2 {
+                                this.reset_chart_view(idx, cx);
+                                return;
+                            }
                             this.drag_pan = Some(DragPanState {
                                 last_x: mx,
                                 cell_idx: idx,
@@ -7182,6 +8278,23 @@ impl Render for GalerWorkstationView {
                 }
                 this.drag_y_scale = None;
                 this.drag_time_axis = None;
+                if let Some(zb) = this.zoom_box_rect.take() {
+                    this.zoom_in_mode = false;
+                    let x_lo = zb.x0.min(zb.x1).clamp(0.0, 1.0);
+                    let x_hi = zb.x0.max(zb.x1).clamp(0.0, 1.0);
+                    if (x_hi - x_lo) >= 0.03
+                        && let Some(tab) = this.engine.workspace.active_tab_mut()
+                        && let Some(cell) = tab.cells.get_mut(zb.cell_idx)
+                    {
+                        let old_vis = cell.visible_bars.max(20) as f32;
+                        let new_vis = ((x_hi - x_lo) * old_vis).round().clamp(20.0, 400.0) as usize;
+                        let shift_from_right = ((1.0 - x_hi) * old_vis).round() as i32;
+                        cell.right_offset = cell.right_offset.saturating_sub(shift_from_right);
+                        cell.visible_bars = new_vis;
+                        this.status_banner = format!("Zoomed into {new_vis}-bar window");
+                    }
+                    cx.notify();
+                }
                 if this.capture_dragging {
                     this.capture_dragging = false;
                     if let Some(rect) = this.capture_rect.take() {
@@ -7190,10 +8303,18 @@ impl Render for GalerWorkstationView {
                             .active_symbol()
                             .map_or_else(|| "BTCUSDT".to_owned(), |s| s.symbol_part().to_owned());
                         let tf = this.engine.active_timeframe().label();
-                        let sm = this.cell_scale_mode(rect.cell_idx);
-                        let (paint_data, _, _) = this.collect_cell_paint_data(rect.cell_idx);
-                        let p0 = paint_data.price_and_time_at_with_scale(rect.x0, rect.y0, sm);
-                        let p1 = paint_data.price_and_time_at_with_scale(rect.x1, rect.y1, sm);
+                        let (paint_data, _, ds, clouds) =
+                            this.collect_cell_paint_data(rect.cell_idx);
+                        let opts = this.build_cell_paint_options(
+                            rect.cell_idx,
+                            &paint_data,
+                            ds,
+                            Vec::new(),
+                            clouds,
+                            None,
+                        );
+                        let p0 = paint_data.price_and_time_at_with_options(rect.x0, rect.y0, &opts);
+                        let p1 = paint_data.price_and_time_at_with_options(rect.x1, rect.y1, &opts);
                         let summary = if let (Some((pr0, _)), Some((pr1, _))) = (p0, p1) {
                             let lo = pr0.min(pr1);
                             let hi = pr0.max(pr1);
@@ -7214,6 +8335,9 @@ impl Render for GalerWorkstationView {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.is_any_overlay_blocking_chart() {
+                    return;
+                }
                 let mx = f32::from(ev.position.x);
                 let my = f32::from(ev.position.y);
 
@@ -7230,24 +8354,36 @@ impl Render for GalerWorkstationView {
                     }
                 }
 
-                // Vertical price-axis drag scaling
+                // Vertical price-axis drag scaling (TradingView manual Y-axis zoom)
                 if let Some((last_y, y_cell)) = this.drag_y_scale {
                     let dy = my - last_y;
-                    if dy.abs() >= 3.0 {
+                    if dy.abs() >= 2.5 {
                         this.drag_y_scale = Some((my, y_cell));
-                        let cur_zoom = this
-                            .engine
-                            .workspace
-                            .active_cell()
-                            .map_or(1.0, |c| c.y_scale_zoom);
-                        let next_zoom = (cur_zoom * (1.0 - f64::from(dy) * 0.008)).clamp(0.35, 3.5);
-                        this.dispatch_command("chart:setYZoom", json!({ "zoom": next_zoom }), cx);
+                        let (pd, _, ds, clouds) = this.collect_cell_paint_data(y_cell);
+                        let opts = this.build_cell_paint_options(
+                            y_cell,
+                            &pd,
+                            ds,
+                            Vec::new(),
+                            clouds,
+                            None,
+                        );
+                        if let Some(cur_range) = resolve_price_range(&pd, &opts) {
+                            let scale_factor = (1.0 + f64::from(dy) * 0.008).clamp(0.6, 1.6);
+                            let is_log = this.cell_scale_mode(y_cell) == PriceScaleMode::Logarithmic;
+                            let next_range =
+                                zoom_price_range_around_center(cur_range, scale_factor, is_log);
+                            this.manual_y_range_by_cell.insert(y_cell, next_range);
+                            this.auto_scale_by_cell.insert(y_cell, false);
+                            this.engine.workspace.chart_settings.appearance.auto_scale = false;
+                            cx.notify();
+                        }
                     }
                 }
 
                 // Active SL/TP trade overlay vertical drag
                 if let Some((t_cell, ref sym_k, is_tp, _)) = this.trade_overlay_drag.clone()
-                    && let Some((_, _, pt, _)) = this.canvas_point_at(t_cell, mx, my)
+                    && let Some((_, _, pt, _, _)) = this.canvas_point_at(t_cell, mx, my)
                     && pt.price.is_finite()
                     && pt.price > 0.0
                 {
@@ -7270,7 +8406,7 @@ impl Render for GalerWorkstationView {
                             last_time_ms,
                             last_price,
                         } => {
-                            if let Some((_, _, pt, _)) = this.canvas_point_at(cell_idx, mx, my) {
+                            if let Some((_, _, pt, _, _)) = this.canvas_point_at(cell_idx, mx, my) {
                                 let dt = pt.time_ms.saturating_sub(last_time_ms);
                                 let dp = pt.price - last_price;
                                 if dt != 0 || dp.abs() > 1e-9 {
@@ -7293,7 +8429,7 @@ impl Render for GalerWorkstationView {
                             cell_idx,
                             anchor_index,
                         } => {
-                            if let Some((_, _, pt, _)) = this.canvas_point_at(cell_idx, mx, my) {
+                            if let Some((_, _, pt, _, _)) = this.canvas_point_at(cell_idx, mx, my) {
                                 let _ = this.engine.drawings.resize_anchor(
                                     &drawing_id,
                                     anchor_index,
@@ -7310,7 +8446,7 @@ impl Render for GalerWorkstationView {
 
                 // Active freehand brush drag
                 if let Some((b_cell, _, _)) = this.pending_brush
-                    && let Some((_, _, pt, _)) = this.canvas_point_at(b_cell, mx, my)
+                    && let Some((_, _, pt, _, _)) = this.canvas_point_at(b_cell, mx, my)
                 {
                     if let Some((_, ref mut pts, _)) = this.pending_brush {
                         let should_push = pts.last().is_none_or(|prev| {
@@ -7398,7 +8534,13 @@ impl Render for GalerWorkstationView {
                 }
 
                 if let Some((h_cell, rx, ry)) = hit {
-                    let sm = this.cell_scale_mode(h_cell);
+                    if let Some(ref mut zb) = this.zoom_box_rect
+                        && zb.cell_idx == h_cell
+                    {
+                        zb.x1 = rx;
+                        zb.y1 = ry;
+                        need_notify = true;
+                    }
                     if this.capture_dragging
                         && let Some(ref mut rect) = this.capture_rect
                         && rect.cell_idx == h_cell
@@ -7412,8 +8554,17 @@ impl Render for GalerWorkstationView {
                         .as_ref()
                         .is_some_and(|p| p.cell_idx == h_cell)
                     {
-                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
-                        if let Some((price, time_ms)) = pd.price_and_time_at_with_scale(rx, ry, sm)
+                        let (pd, _, ds, clouds) = this.collect_cell_paint_data(h_cell);
+                        let opts = this.build_cell_paint_options(
+                            h_cell,
+                            &pd,
+                            ds,
+                            Vec::new(),
+                            clouds,
+                            None,
+                        );
+                        if let Some((price, time_ms)) =
+                            pd.price_and_time_at_with_options(rx, ry, &opts)
                             && let Some(ref mut pending) = this.pending_drawing
                         {
                             pending.cursor = ChartPoint { time_ms, price };
@@ -7425,8 +8576,17 @@ impl Render for GalerWorkstationView {
                         .as_ref()
                         .is_some_and(|m| m.cell_idx == h_cell && !m.locked)
                     {
-                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
-                        if let Some((price, time_ms)) = pd.price_and_time_at_with_scale(rx, ry, sm)
+                        let (pd, _, ds, clouds) = this.collect_cell_paint_data(h_cell);
+                        let opts = this.build_cell_paint_options(
+                            h_cell,
+                            &pd,
+                            ds,
+                            Vec::new(),
+                            clouds,
+                            None,
+                        );
+                        if let Some((price, time_ms)) =
+                            pd.price_and_time_at_with_options(rx, ry, &opts)
                             && let Some(ref mut m) = this.measure_overlay
                         {
                             m.cursor = ChartPoint { time_ms, price };
@@ -7434,15 +8594,17 @@ impl Render for GalerWorkstationView {
                         }
                     }
                     if this.selected_drawing_id.is_some() {
-                        let (pd, _, _) = this.collect_cell_paint_data(h_cell);
-                        let next_anchor = hit_test_anchor_for_selection(
+                        let (pd, _, ds, clouds) = this.collect_cell_paint_data(h_cell);
+                        let opts = this.build_cell_paint_options(
+                            h_cell,
                             &pd,
-                            this.selected_drawing_id.as_deref(),
-                            rx,
-                            ry,
-                            sm,
-                        )
-                        .map(|h| (h.drawing_id, h.anchor_index));
+                            ds,
+                            Vec::new(),
+                            clouds,
+                            None,
+                        );
+                        let next_anchor = hit_test_anchor_with_options(&pd, rx, ry, &opts)
+                            .map(|h| (h.drawing_id, h.anchor_index));
                         if this.hovered_anchor != next_anchor {
                             this.hovered_anchor = next_anchor;
                             need_notify = true;
@@ -7577,5 +8739,207 @@ mod tests {
         );
         assert_eq!(tone_exch, LiveBadgeTone::Live);
         assert_eq!(lbl_exch, "LIVE · EXCH");
+    }
+
+    #[test]
+    fn modal_and_overlay_guards_isolate_chart_from_scroll_and_pointer_events() {
+        let engine = galer_engine::GalerEngine::new_seeded().unwrap();
+        let mut view = super::GalerWorkstationView::new(engine);
+        assert!(!view.is_modal_open());
+        assert!(!view.is_any_overlay_blocking_chart());
+
+        // Large modals block chart AND count as modal
+        for modal in [
+            crate::state::PopoverKind::SymbolSearch,
+            crate::state::PopoverKind::CompareSymbol,
+            crate::state::PopoverKind::IndicatorsModal,
+            crate::state::PopoverKind::ChartSettingsModal,
+            crate::state::PopoverKind::ConnectAgentModal,
+            crate::state::PopoverKind::WorkflowsModal,
+            crate::state::PopoverKind::CommandPalette,
+            crate::state::PopoverKind::GoToDateModal,
+        ] {
+            assert!(modal.is_modal(), "{modal:?} must be classified as modal");
+            view.active_popover = Some(modal);
+            assert!(view.is_modal_open());
+            assert!(view.is_any_overlay_blocking_chart());
+        }
+
+        // Dropdown popovers & flyouts ALSO isolate scroll/pointer from the chart
+        for pop in [
+            crate::state::PopoverKind::QuantModelMenu,
+            crate::state::PopoverKind::DrawingGroupFlyout("Lines".to_owned()),
+            crate::state::PopoverKind::UpdatePopover,
+            crate::state::PopoverKind::TimezoneMenu,
+            crate::state::PopoverKind::PriceAxisActionMenu,
+        ] {
+            assert!(!pop.is_modal(), "{pop:?} is a dropdown/popover, not a full modal");
+            view.active_popover = Some(pop);
+            assert!(!view.is_modal_open());
+            assert!(view.is_any_overlay_blocking_chart());
+        }
+
+        // Context menu isolates chart too
+        view.active_popover = None;
+        assert!(!view.is_any_overlay_blocking_chart());
+        view.context_menu = Some(crate::state::ContextMenuState::ChartCanvas {
+            x: 100.0,
+            y: 100.0,
+            cell_idx: 0,
+            price: 95_000.0,
+            time_ms: 1_700_000_000_000,
+        });
+        assert!(view.is_any_overlay_blocking_chart());
+    }
+
+    #[test]
+    fn symbol_search_keyboard_navigation_cycles_without_row_cap() {
+        let engine = galer_engine::GalerEngine::new_seeded().unwrap();
+        let mut view = super::GalerWorkstationView::new(engine);
+        let all_ids = crate::popovers::filtered_symbol_search_ids(&view);
+        assert!(
+            all_ids.len() > 11,
+            "Symbol Search must expose full scrollable list without 11-row cap (got {})",
+            all_ids.len()
+        );
+        assert_eq!(view.symbol_search_cursor, 0);
+        view.move_symbol_search_cursor(1);
+        assert_eq!(view.symbol_search_cursor, 1);
+        assert_eq!(
+            Some(view.selected_symbol_preview.as_str()),
+            all_ids.get(1).map(String::as_str)
+        );
+        view.move_symbol_search_cursor(-2);
+        assert_eq!(view.symbol_search_cursor, all_ids.len() - 1);
+        assert_eq!(
+            Some(view.selected_symbol_preview.as_str()),
+            all_ids.last().map(String::as_str)
+        );
+    }
+
+    #[test]
+    fn chart_paint_options_reflect_appearance_settings_manual_range_and_measure_box() {
+        let mut engine = galer_engine::GalerEngine::new_seeded().unwrap();
+        engine
+            .dispatch(
+                "chart:updateSettings",
+                serde_json::json!({ "key": "showSessionBreaks", "value": true }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "chart:updateSettings",
+                serde_json::json!({ "key": "showHighLowMarkers", "value": true }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "chart:updateSettings",
+                serde_json::json!({ "key": "showBidAskLines", "value": true }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "chart:updateSettings",
+                serde_json::json!({ "key": "showVpvr", "value": true }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "chart:updateSettings",
+                serde_json::json!({ "key": "timezoneOffsetMins", "value": -300 }),
+            )
+            .unwrap();
+        engine
+            .dispatch("chart:setSnap", serde_json::json!({ "mode": "strong" }))
+            .unwrap();
+
+        let mut view = super::GalerWorkstationView::new(engine);
+        view.manual_y_range_by_cell.insert(0, (88_000.0, 99_000.0));
+        let (pd, _, ds, clouds) = view.collect_cell_paint_data(0);
+        assert!(pd.bars.len() >= 10);
+        let b0 = *pd.bars.get(2).expect("bar 2");
+        let b1 = *pd.bars.get(8).expect("bar 8");
+        view.measure_overlay = Some(crate::state::MeasureOverlay {
+            cell_idx: 0,
+            anchor: galer_drawings::ChartPoint {
+                time_ms: b0.time_ms,
+                price: b0.low,
+            },
+            cursor: galer_drawings::ChartPoint {
+                time_ms: b1.time_ms,
+                price: b1.high,
+            },
+            locked: true,
+            timeframe_ms: 900_000,
+        });
+
+        let opts = view.build_cell_paint_options(0, &pd, ds, Vec::new(), clouds, Some(b1.time_ms));
+        assert_eq!(opts.manual_price_range, Some((88_000.0, 99_000.0)));
+        assert_eq!(opts.magnet_mode, Some(crate::chart::MagnetMode::Strong));
+        assert!(opts.show_session_breaks);
+        assert!(opts.show_high_low_markers);
+        assert!(opts.show_bid_ask_lines);
+        assert!(opts.show_vpvr);
+        assert_eq!(opts.timezone_offset_mins, -300);
+        assert_eq!(opts.synced_crosshair_time_ms, Some(b1.time_ms));
+        let mb = opts.measure_box.expect("measure_box should resolve from measure_overlay");
+        assert_eq!(mb.start_bar_idx, 2);
+        assert_eq!(mb.end_bar_idx, 8);
+    }
+
+    #[test]
+    fn macos_primary_modifier_redo_shortcut_and_mono_font_work() {
+        assert!(!super::MONO_FONT.trim().is_empty());
+        let empty = gpui::Modifiers::default();
+        assert!(!super::is_primary_modifier(&empty));
+        assert!(!super::is_redo_shortcut("z", &empty));
+
+        let cmd_only = gpui::Modifiers {
+            platform: true,
+            ..gpui::Modifiers::default()
+        };
+        assert!(super::is_primary_modifier(&cmd_only));
+        assert!(!super::is_redo_shortcut("z", &cmd_only));
+        assert!(super::is_redo_shortcut("y", &cmd_only));
+
+        let cmd_shift = gpui::Modifiers {
+            platform: true,
+            shift: true,
+            ..gpui::Modifiers::default()
+        };
+        assert!(super::is_primary_modifier(&cmd_shift));
+        assert!(super::is_redo_shortcut("z", &cmd_shift));
+        assert!(super::is_redo_shortcut("Z", &cmd_shift));
+
+        let ctrl_only = gpui::Modifiers {
+            control: true,
+            ..gpui::Modifiers::default()
+        };
+        assert!(super::is_primary_modifier(&ctrl_only));
+        assert!(super::is_redo_shortcut("y", &ctrl_only));
+
+        let ctrl_alt_y = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..gpui::Modifiers::default()
+        };
+        assert!(!super::is_redo_shortcut("y", &ctrl_alt_y));
+
+        // InputStore undo + redo round-trip for Cmd+Z / Cmd+Shift+Z inside composers
+        let mut store = crate::state::InputStore::default();
+        store.insert_at_caret(crate::state::InputTarget::QuantPrompt, "hello");
+        store.insert_at_caret(crate::state::InputTarget::QuantPrompt, " macos");
+        assert_eq!(
+            store.get(crate::state::InputTarget::QuantPrompt),
+            "hello macos"
+        );
+        assert!(store.undo(crate::state::InputTarget::QuantPrompt));
+        assert_eq!(store.get(crate::state::InputTarget::QuantPrompt), "hello");
+        assert!(store.redo(crate::state::InputTarget::QuantPrompt));
+        assert_eq!(
+            store.get(crate::state::InputTarget::QuantPrompt),
+            "hello macos"
+        );
     }
 }

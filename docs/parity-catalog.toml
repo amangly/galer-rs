@@ -210,7 +210,7 @@ status = "implemented"
 [[commands]]
 id = "chart:setRange"
 category = "chart"
-label = "Apply bottom range bar preset (1D, 7D, 1M, 3M, 6M, YTD, 1Y, 5Y, ALL)"
+label = "Apply bottom range bar preset (1D, 5D, 7D, 1M, 3M, 6M, YTD, 1Y, 5Y, ALL)"
 status = "implemented"
 
 [[commands]]
@@ -229,6 +229,36 @@ status = "implemented"
 id = "drawings:toggleRail"
 category = "drawings"
 label = "Collapse or expand the left chart drawing toolbar"
+status = "implemented"
+
+[[commands]]
+id = "drawings:undo"
+category = "drawings"
+label = "Undo last chart drawing mutation"
+status = "implemented"
+
+[[commands]]
+id = "drawings:redo"
+category = "drawings"
+label = "Redo last undone chart drawing mutation"
+status = "implemented"
+
+[[commands]]
+id = "drawings:lockAll"
+category = "drawings"
+label = "Lock or unlock all chart drawings"
+status = "implemented"
+
+[[commands]]
+id = "drawings:hideAll"
+category = "drawings"
+label = "Hide or show all chart drawings"
+status = "implemented"
+
+[[commands]]
+id = "drawings:duplicate"
+category = "drawings"
+label = "Duplicate an existing chart drawing with optional price offset"
 status = "implemented"
 
 [[commands]]
@@ -455,6 +485,12 @@ status = "implemented"
 id = "replay:control"
 category = "chart"
 label = "Control interactive Bar Replay (start, play/pause, step, cut, speed, exit)"
+status = "implemented"
+
+[[commands]]
+id = "replay:startAt"
+category = "chart"
+label = "Start Bar Replay from a specific bar timestamp or index"
 status = "implemented"
 
 [[commands]]

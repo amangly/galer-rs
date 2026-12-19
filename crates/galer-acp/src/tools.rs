@@ -1162,11 +1162,678 @@ pub fn is_chart_drawing_tool(tool_name: &str) -> bool {
         tool_name,
         "draw_horizontal_line"
             | "draw_trendline"
+            | "draw_ray"
             | "draw_fib_retracement"
+            | "draw_fib_extension"
+            | "draw_parallel_channel"
             | "draw_zone"
+            | "draw_order_block"
+            | "draw_fvg"
             | "draw_position"
+            | "draw_long_position"
+            | "draw_short_position"
             | "draw_annotation"
+            | "draw_callout"
+            | "draw_price_label"
     )
+}
+
+/// Strict allowlist of safe chart-analysis tools that a `/swarm` specialist LLM may emit inside
+/// a ```` ```galer-tools ```` block. Order-execution (`router:*`, `place_order`, `close_position`),
+/// destructive (`clear_drawings`), workspace (`set_chart`), and script tools are strictly rejected.
+pub fn is_safe_swarm_chart_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim(),
+        "draw_trendline"
+            | "draw_horizontal_line"
+            | "draw_ray"
+            | "draw_fib_retracement"
+            | "draw_fib_extension"
+            | "draw_parallel_channel"
+            | "draw_order_block"
+            | "draw_fvg"
+            | "draw_long_position"
+            | "draw_short_position"
+            | "draw_callout"
+            | "draw_price_label"
+            | "add_indicator"
+    )
+}
+
+/// Normalizes common natural indicator slugs (e.g. `"bollinger-bands"`, `"ema20"`, `"rsi"`)
+/// into canonical GALER `galer-indicators` library slugs.
+pub fn normalize_indicator_slug(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "bollinger-bands" | "bollinger_bands" | "bollinger" | "bbands" | "bb" | "bb20" => {
+            "bb-20".to_owned()
+        }
+        "ema9" => "ema-9".to_owned(),
+        "ema20" => "ema-20".to_owned(),
+        "ema50" => "ema-50".to_owned(),
+        "ema200" => "ema-200".to_owned(),
+        "sma20" => "sma-20".to_owned(),
+        "sma50" => "sma-50".to_owned(),
+        "sma200" => "sma-200".to_owned(),
+        "wma20" => "wma-20".to_owned(),
+        "rsi" | "rsi14" => "rsi-14".to_owned(),
+        "atr" | "atr14" => "atr-14".to_owned(),
+        "adx" | "adx14" => "adx-14".to_owned(),
+        "cci" | "cci20" => "cci-20".to_owned(),
+        "mfi" | "mfi14" => "mfi-14".to_owned(),
+        "keltner" | "kc" | "kc20" => "kc-20".to_owned(),
+        "donchian" | "dc" | "dc20" => "dc-20".to_owned(),
+        "stoch" | "stochrsi" => "stoch-rsi".to_owned(),
+        "parabolic-sar" | "parabolic" => "psar".to_owned(),
+        "pivot-points" | "pivot" => "pivots".to_owned(),
+        _ => lower,
+    }
+}
+
+/// Removes ONLY prior auto-generated `"Swarm "`-prefixed drawings on the active instrument,
+/// preserving every manual user drawing and all drawings on other instruments.
+pub fn remove_stale_swarm_drawings(engine: &mut GalerEngine) -> usize {
+    let ids: Vec<String> = engine
+        .active_symbol()
+        .map(|sym| {
+            engine
+                .drawings
+                .for_instrument(&sym)
+                .into_iter()
+                .filter(|d| {
+                    d.label
+                        .as_deref()
+                        .is_some_and(|lbl| lbl.starts_with("Swarm "))
+                })
+                .map(|d| d.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut removed = 0_usize;
+    for id in ids {
+        if engine
+            .dispatch("chart:removeDrawing", json!({ "id": id }))
+            .is_ok()
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+/// Validates and sanitizes an external specialist LLM tool call against [`is_safe_swarm_chart_tool`].
+/// Returns `None` for any disallowed tool (such as `router:executePaper` or `place_order`), and
+/// ensures every allowed drawing carries the `"Swarm "` label prefix for clean future refreshes.
+pub fn sanitize_swarm_specialist_tool_call(call: &AgentToolCall) -> Option<AgentToolCall> {
+    let tool = call.tool.trim();
+    if !is_safe_swarm_chart_tool(tool) {
+        return None;
+    }
+    let mut args = match &call.args {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if tool == "add_indicator" {
+        let slug = args
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(normalize_indicator_slug)
+            .filter(|s| !s.is_empty())?;
+        args.insert("slug".to_owned(), json!(slug));
+    } else {
+        let raw_label = args
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prefixed = match raw_label {
+            Some(lbl) if lbl.starts_with("Swarm ") => lbl.to_owned(),
+            Some(lbl) => format!("Swarm {lbl}"),
+            None => "Swarm AI Overlay".to_owned(),
+        };
+        args.insert("label".to_owned(), json!(prefixed));
+    }
+    Some(AgentToolCall {
+        tool: tool.to_owned(),
+        args: Value::Object(args),
+    })
+}
+
+/// Finds the nearest unfilled 3-candle Fair Value Gap `(bar_index, high, low, is_bullish)` in `bars`.
+fn find_nearest_unfilled_fvg(
+    bars: &[Bar],
+    close: f64,
+    prefer_bullish: bool,
+) -> Option<(usize, f64, f64, bool)> {
+    let n = bars.len();
+    if n < 3 {
+        return None;
+    }
+    let start = n.saturating_sub(100).max(2);
+    let mut best_preferred: Option<(usize, f64, f64, bool, f64)> = None;
+    let mut best_any: Option<(usize, f64, f64, bool, f64)> = None;
+
+    for i in start..n {
+        let (Some(b0), Some(b2)) = (bars.get(i.saturating_sub(2)), bars.get(i)) else {
+            continue;
+        };
+        if b2.low > b0.high {
+            let hi = b2.low;
+            let lo = b0.high;
+            let mut filled = false;
+            for k in (i.saturating_add(1))..n {
+                if bars.get(k).is_some_and(|bk| bk.low <= lo) {
+                    filled = true;
+                    break;
+                }
+            }
+            if !filled {
+                let mid = (hi + lo) * 0.5;
+                let dist = (close - mid).abs();
+                let cand = (i.saturating_sub(1), hi, lo, true, dist);
+                if prefer_bullish
+                    && best_preferred.is_none_or(|cur| dist < cur.4)
+                {
+                    best_preferred = Some(cand);
+                }
+                if best_any.is_none_or(|cur| dist < cur.4) {
+                    best_any = Some(cand);
+                }
+            }
+        }
+        if b2.high < b0.low {
+            let hi = b0.low;
+            let lo = b2.high;
+            let mut filled = false;
+            for k in (i.saturating_add(1))..n {
+                if bars.get(k).is_some_and(|bk| bk.high >= hi) {
+                    filled = true;
+                    break;
+                }
+            }
+            if !filled {
+                let mid = (hi + lo) * 0.5;
+                let dist = (close - mid).abs();
+                let cand = (i.saturating_sub(1), hi, lo, false, dist);
+                if !prefer_bullish
+                    && best_preferred.is_none_or(|cur| dist < cur.4)
+                {
+                    best_preferred = Some(cand);
+                }
+                if best_any.is_none_or(|cur| dist < cur.4) {
+                    best_any = Some(cand);
+                }
+            }
+        }
+    }
+
+    best_preferred
+        .or(best_any)
+        .map(|(idx, hi, lo, bull, _)| (idx, hi, lo, bull))
+}
+
+/// Finds the strongest active Demand (`prefer_bullish == true`) or Supply (`false`) Order Block
+/// `(bar_index, high, low, is_bullish)` from real OHLCV candle displacement structure.
+fn find_active_order_block(
+    bars: &[Bar],
+    structure: &MarketStructureSnapshot,
+    prefer_bullish: bool,
+) -> Option<(usize, f64, f64, bool)> {
+    let n = bars.len();
+    if n < 4 {
+        return None;
+    }
+    let start = n.saturating_sub(90).max(1);
+    let mut best_preferred: Option<(usize, f64, f64, bool, f64)> = None;
+    let mut best_any: Option<(usize, f64, f64, bool, f64)> = None;
+    let atr_floor = structure.atr_14 * 0.70;
+
+    for i in start..(n.saturating_sub(1)) {
+        let (Some(origin), Some(imp)) = (bars.get(i), bars.get(i.saturating_add(1))) else {
+            continue;
+        };
+        let disp = (imp.close - imp.open).abs();
+        if disp < atr_floor {
+            continue;
+        }
+        // Check if zone stayed mostly active (not decisively broken through)
+        if !origin.is_bullish() && imp.is_bullish() {
+            let unmitigated = !bars
+                .get((i.saturating_add(2))..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|bk| bk.close < origin.low);
+            let score = disp * if unmitigated { 2.0 } else { 0.8 };
+            let cand = (i, origin.high, origin.low, true, score);
+            if prefer_bullish && best_preferred.is_none_or(|cur| score > cur.4) {
+                best_preferred = Some(cand);
+            }
+            if best_any.is_none_or(|cur| score > cur.4) {
+                best_any = Some(cand);
+            }
+        } else if origin.is_bullish() && !imp.is_bullish() {
+            let unmitigated = !bars
+                .get((i.saturating_add(2))..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|bk| bk.close > origin.high);
+            let score = disp * if unmitigated { 2.0 } else { 0.8 };
+            let cand = (i, origin.high, origin.low, false, score);
+            if !prefer_bullish && best_preferred.is_none_or(|cur| score > cur.4) {
+                best_preferred = Some(cand);
+            }
+            if best_any.is_none_or(|cur| score > cur.4) {
+                best_any = Some(cand);
+            }
+        }
+    }
+
+    if let Some((idx, hi, lo, bull, _)) = best_preferred.or(best_any) {
+        return Some((idx, hi, lo, bull));
+    }
+
+    if prefer_bullish {
+        structure
+            .bull_ob
+            .map(|(i, h, l)| (i, h, l, true))
+            .or_else(|| structure.bear_ob.map(|(i, h, l)| (i, h, l, false)))
+    } else {
+        structure
+            .bear_ob
+            .map(|(i, h, l)| (i, h, l, false))
+            .or_else(|| structure.bull_ob.map(|(i, h, l)| (i, h, l, true)))
+    }
+}
+
+/// Builds the full deterministic TradingView predictive auto-tooling suite for `/swarm` from live
+/// `BarSeries`, `TradingAgentsCommitteeReport`, SMC structure, and active cell indicators.
+///
+/// Every generated drawing is prefixed with `"Swarm "` so repeated `/swarm` runs replace only prior
+/// auto-generated overlays without touching user manual drawings.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_swarm_predictive_tools(
+    engine: &mut GalerEngine,
+    committee: &crate::trading_agents::TradingAgentsCommitteeReport,
+    tech: &crate::workflows::LiveQuantAnalysis,
+    goal: &str,
+    entry_price: f64,
+    planned_sl: Option<f64>,
+    planned_tp: Option<f64>,
+    order_side: Option<&str>,
+    is_veto: bool,
+) -> Vec<AgentToolCall> {
+    let mut plan = Vec::new();
+    let bars: Vec<Bar> = engine
+        .active_series()
+        .map(|s| s.iter().collect())
+        .unwrap_or_default();
+    let n = bars.len();
+    let structure = compute_market_structure(&bars);
+    let step_ms = estimate_bar_step_ms(&bars, engine.active_timeframe().seconds);
+    let close = if tech.close.is_finite() && tech.close > 0.0 {
+        tech.close
+    } else {
+        bars.last().map_or(0.0, |b| b.close)
+    };
+    let last_time_ms = bars.last().map_or(0_i64, |b| b.time_ms);
+
+    let is_bullish = match committee.rating {
+        crate::trading_agents::InstitutionalRating::Buy
+        | crate::trading_agents::InstitutionalRating::Overweight => true,
+        crate::trading_agents::InstitutionalRating::Sell
+        | crate::trading_agents::InstitutionalRating::Underweight => false,
+        crate::trading_agents::InstitutionalRating::Hold => {
+            tech.supertrend_bullish.unwrap_or(true)
+        }
+    };
+
+    // 1. Forward-Projected Swing Trendline (+12 bars into the future!)
+    if n >= 4 {
+        let win_start = n.saturating_sub(110);
+        let recent_pivots: Vec<PivotPoint> = if is_bullish {
+            structure
+                .swing_lows
+                .iter()
+                .copied()
+                .filter(|p| p.bar_index >= win_start)
+                .collect()
+        } else {
+            structure
+                .swing_highs
+                .iter()
+                .copied()
+                .filter(|p| p.bar_index >= win_start)
+                .collect()
+        };
+
+        let swing_pair: Option<(PivotPoint, PivotPoint)> = if recent_pivots.len() >= 2 {
+            let last_p = recent_pivots.last().copied();
+            let prev_p = last_p.and_then(|lp| {
+                recent_pivots
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find(|p| lp.bar_index.saturating_sub(p.bar_index) >= 4)
+                    .copied()
+                    .or_else(|| {
+                        recent_pivots
+                            .get(recent_pivots.len().saturating_sub(2))
+                            .copied()
+                    })
+            });
+            prev_p.zip(last_p)
+        } else {
+            // Clean fallback from two halves of the recent lookback window
+            let mid = win_start.saturating_add(n.saturating_sub(win_start) / 2);
+            let pick_ext = |lo_idx: usize, hi_idx: usize| -> Option<PivotPoint> {
+                let mut best: Option<PivotPoint> = None;
+                for idx in lo_idx..hi_idx {
+                    if let Some(b) = bars.get(idx) {
+                        let px = if is_bullish { b.low } else { b.high };
+                        let better = match best {
+                            None => true,
+                            Some(cur) => {
+                                if is_bullish {
+                                    px < cur.price
+                                } else {
+                                    px > cur.price
+                                }
+                            }
+                        };
+                        if better {
+                            best = Some(PivotPoint {
+                                bar_index: idx,
+                                bars_ago: n.saturating_sub(1).saturating_sub(idx),
+                                time_ms: b.time_ms,
+                                price: px,
+                                is_high: !is_bullish,
+                            });
+                        }
+                    }
+                }
+                best
+            };
+            pick_ext(win_start, mid.max(win_start.saturating_add(1)))
+                .zip(pick_ext(mid, n))
+        };
+
+        if let Some((a, b)) = swing_pair {
+            let (first, second) = if a.bar_index <= b.bar_index {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let dx_bars = second.bar_index.saturating_sub(first.bar_index).max(1) as f64;
+            let raw_slope = (second.price - first.price) / dx_bars;
+            let future_bars = 12_i64;
+            let total_dx = (n.saturating_sub(1).saturating_sub(first.bar_index) as f64)
+                + (future_bars as f64);
+            let max_delta = (structure.atr_14 * 12.0)
+                .max(close * 0.25)
+                .max(1e-6);
+            let delta = (raw_slope * total_dx).clamp(-max_delta, max_delta);
+            let projected_price = (first.price + delta).max(close * 0.15).max(0.01);
+            let projected_time_ms =
+                last_time_ms.saturating_add(step_ms.saturating_mul(future_bars));
+
+            plan.push(AgentToolCall {
+                tool: "draw_trendline".to_owned(),
+                args: json!({
+                    "fromTimeMs": first.time_ms,
+                    "fromPrice": first.price,
+                    "toTimeMs": projected_time_ms,
+                    "toPrice": projected_price,
+                    "kind": "trendline",
+                    "label": if is_bullish {
+                        "Swarm Support Trend (+12b)"
+                    } else {
+                        "Swarm Resistance Trend (+12b)"
+                    },
+                    "colorHex": if is_bullish { 0x0038_C0FD_u64 } else { 0x00F9_7316_u64 },
+                }),
+            });
+        }
+    }
+
+    // 2. Structural Resistance & Support Levels
+    let res_px = if committee.resistance_price.is_finite() && committee.resistance_price > 0.0 {
+        committee.resistance_price
+    } else {
+        structure
+            .period_high
+            .map_or(close * 1.02, |p| p.price)
+    };
+    let sup_px = if committee.support_price.is_finite() && committee.support_price > 0.0 {
+        committee.support_price
+    } else {
+        structure
+            .period_low
+            .map_or((close * 0.98).max(0.01), |p| p.price)
+    };
+    if res_px.is_finite() && res_px > 0.0 {
+        plan.push(AgentToolCall {
+            tool: "draw_horizontal_line".to_owned(),
+            args: json!({
+                "price": res_px,
+                "label": format!("Swarm Resistance (${})", format_order_px(res_px)),
+                "colorHex": 0x00F9_5F6B_u64,
+            }),
+        });
+    }
+    if sup_px.is_finite() && sup_px > 0.0 {
+        plan.push(AgentToolCall {
+            tool: "draw_horizontal_line".to_owned(),
+            args: json!({
+                "price": sup_px,
+                "label": format!("Swarm Support (${})", format_order_px(sup_px)),
+                "colorHex": 0x0022_AB94_u64,
+            }),
+        });
+    }
+
+    // 3. Auto Fibonacci Retracement (direction-aware: low->high in uptrend, high->low in downtrend)
+    if let (Some(lo), Some(hi)) = (structure.period_low, structure.period_high)
+        && (hi.price - lo.price).abs() > 1e-9
+    {
+        let (from_pt, to_pt, fib_label) = if is_bullish {
+            (lo, hi, "Swarm Fib Retracement (Bull)")
+        } else {
+            (hi, lo, "Swarm Fib Retracement (Bear)")
+        };
+        plan.push(AgentToolCall {
+            tool: "draw_fib_retracement".to_owned(),
+            args: json!({
+                "fromTimeMs": from_pt.time_ms,
+                "fromPrice": from_pt.price,
+                "toTimeMs": to_pt.time_ms,
+                "toPrice": to_pt.price,
+                "extension": false,
+                "label": fib_label,
+                "colorHex": 0x00F5_9E0B_u64,
+            }),
+        });
+    }
+
+    // 4. Smart Money Order Block & Nearest Unfilled Fair Value Gap
+    if let Some((ob_idx, ob_hi, ob_lo, ob_bull)) =
+        find_active_order_block(&bars, &structure, is_bullish)
+    {
+        let ob_ago = n.saturating_sub(1).saturating_sub(ob_idx) as i64;
+        plan.push(AgentToolCall {
+            tool: "draw_order_block".to_owned(),
+            args: json!({
+                "fromBarOffset": ob_ago,
+                "toBarOffset": -4,
+                "high": ob_hi,
+                "low": ob_lo,
+                "label": if ob_bull {
+                    "Swarm Demand OB"
+                } else {
+                    "Swarm Supply OB"
+                },
+                "colorHex": if ob_bull { 0x0022_AB94_u64 } else { 0x00F9_5F6B_u64 },
+            }),
+        });
+    }
+
+    let fvg_pick = find_nearest_unfilled_fvg(&bars, close, is_bullish).or_else(|| {
+        if is_bullish {
+            structure
+                .bull_fvg
+                .map(|(i, h, l)| (i, h, l, true))
+                .or_else(|| structure.bear_fvg.map(|(i, h, l)| (i, h, l, false)))
+        } else {
+            structure
+                .bear_fvg
+                .map(|(i, h, l)| (i, h, l, false))
+                .or_else(|| structure.bull_fvg.map(|(i, h, l)| (i, h, l, true)))
+        }
+    });
+    if let Some((fvg_idx, fvg_hi, fvg_lo, fvg_bull)) = fvg_pick {
+        let fvg_ago = n.saturating_sub(1).saturating_sub(fvg_idx) as i64;
+        plan.push(AgentToolCall {
+            tool: "draw_fvg".to_owned(),
+            args: json!({
+                "fromBarOffset": fvg_ago,
+                "toBarOffset": -4,
+                "high": fvg_hi,
+                "low": fvg_lo,
+                "label": if fvg_bull {
+                    "Swarm Bull FVG"
+                } else {
+                    "Swarm Bear FVG"
+                },
+                "colorHex": if fvg_bull { 0x0010_B981_u64 } else { 0x00EF_4444_u64 },
+            }),
+        });
+    }
+
+    // 5. Forward Predictive Long/Short Trade Projection + Target Label (strictly honors VETO & HOLD!)
+    if !is_veto
+        && let Some(side_str) = order_side
+    {
+        let is_long = side_str.eq_ignore_ascii_case("buy");
+        let entry = if entry_price.is_finite() && entry_price > 0.0 {
+            entry_price
+        } else {
+            close
+        };
+        let stop_dist = committee
+            .atr_stop_dist
+            .max(structure.atr_14 * 1.5)
+            .max(entry * 0.005)
+            .max(0.01);
+        let sl = planned_sl
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| {
+                if is_long {
+                    (entry - stop_dist).max(0.01)
+                } else {
+                    entry + stop_dist
+                }
+            });
+        let tp = planned_tp
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| {
+                if is_long {
+                    entry + stop_dist * 2.5
+                } else {
+                    (entry - stop_dist * 2.5).max(0.01)
+                }
+            });
+        if entry > 0.0 {
+            let risk = (entry - sl).abs();
+            let reward = (tp - entry).abs();
+            let rr = if risk > 1e-9 { reward / risk } else { 2.5 };
+            let pct_move = ((tp - entry) / entry) * 100.0;
+            let future_end_ms = last_time_ms.saturating_add(step_ms.saturating_mul(12));
+
+            plan.push(AgentToolCall {
+                tool: if is_long {
+                    "draw_long_position".to_owned()
+                } else {
+                    "draw_short_position".to_owned()
+                },
+                args: json!({
+                    "entryTimeMs": last_time_ms,
+                    "endTimeMs": future_end_ms,
+                    "entryPrice": entry,
+                    "targetPrice": tp,
+                    "stopPrice": sl,
+                    "label": format!(
+                        "Swarm {} Setup ({rr:.1}R)",
+                        if is_long { "Long" } else { "Short" }
+                    ),
+                }),
+            });
+
+            plan.push(AgentToolCall {
+                tool: "draw_price_label".to_owned(),
+                args: json!({
+                    "timeMs": future_end_ms,
+                    "price": tp,
+                    "label": format!(
+                        "Swarm Target ${} ({pct_move:+.1}%)",
+                        format_order_px(tp)
+                    ),
+                    "colorHex": if is_long { 0x0022_AB94_u64 } else { 0x00F9_5F6B_u64 },
+                }),
+            });
+        }
+    }
+
+    // 6. Smart Confirmation Indicators (only attach missing slugs — zero duplicates!)
+    let active_inds: Vec<String> = engine
+        .workspace
+        .active_cell()
+        .map(|c| c.indicators.clone())
+        .unwrap_or_default();
+    let lower_goal = goal.to_ascii_lowercase();
+    let mut desired_inds: Vec<&str> = vec!["ema-20", "ema-50", "rsi-14"];
+    if lower_goal.contains("volatil")
+        || lower_goal.contains("breakout")
+        || lower_goal.contains("mean-reversion")
+        || lower_goal.contains("mean reversion")
+        || lower_goal.contains("bollinger")
+        || lower_goal.contains("squeeze")
+        || lower_goal.contains("band")
+    {
+        desired_inds.push("bb-20");
+    }
+    if lower_goal.contains("vwap")
+        || lower_goal.contains("liquidity")
+        || lower_goal.contains("mean-reversion")
+        || lower_goal.contains("mean reversion")
+        || lower_goal.contains("sweep")
+        || lower_goal.contains("volume")
+    {
+        desired_inds.push("vwap");
+    }
+    if lower_goal.contains("ichimoku") || lower_goal.contains("cloud") {
+        desired_inds.push("ichimoku");
+    }
+    if lower_goal.contains("macd") || lower_goal.contains("divergence") {
+        desired_inds.push("macd");
+    }
+    if lower_goal.contains("supertrend") {
+        desired_inds.push("supertrend");
+    }
+
+    let mut planned_inds: Vec<&str> = Vec::new();
+    for slug in desired_inds {
+        if !active_inds.iter().any(|existing| existing == slug)
+            && !planned_inds.contains(&slug)
+        {
+            planned_inds.push(slug);
+            plan.push(AgentToolCall {
+                tool: "add_indicator".to_owned(),
+                args: json!({ "slug": slug }),
+            });
+        }
+    }
+
+    plan
 }
 
 /// Detects a canonical GALER chart timeframe from natural trader phrasing such as
@@ -2015,7 +2682,26 @@ pub fn build_ai_decision_quiz(
     }
 }
 
-fn resolve_bar_time(bars: &[Bar], offset_opt: Option<u64>, explicit_ms: Option<i64>, fallback_offset: usize) -> i64 {
+fn estimate_bar_step_ms(bars: &[Bar], fallback_tf_secs: u32) -> i64 {
+    if bars.len() >= 2
+        && let (Some(prev), Some(last)) =
+            (bars.get(bars.len().saturating_sub(2)), bars.last())
+    {
+        let diff = last.time_ms.saturating_sub(prev.time_ms);
+        if diff > 0 {
+            return diff;
+        }
+    }
+    i64::from(fallback_tf_secs.max(60)).saturating_mul(1_000)
+}
+
+fn resolve_bar_time_signed(
+    bars: &[Bar],
+    offset_opt: Option<i64>,
+    explicit_ms: Option<i64>,
+    fallback_offset: i64,
+    step_ms: i64,
+) -> i64 {
     if let Some(ms) = explicit_ms {
         return ms;
     }
@@ -2023,8 +2709,15 @@ fn resolve_bar_time(bars: &[Bar], offset_opt: Option<u64>, explicit_ms: Option<i
     if n == 0 {
         return 0;
     }
-    let off = offset_opt.map_or(fallback_offset, |v| v as usize);
-    let idx = n.saturating_sub(1).saturating_sub(off);
+    let off = offset_opt.unwrap_or(fallback_offset);
+    if off < 0 {
+        let future_bars = off.saturating_neg();
+        return bars
+            .last()
+            .map_or(0, |b| b.time_ms.saturating_add(step_ms.saturating_mul(future_bars)));
+    }
+    let ago = usize::try_from(off).unwrap_or(usize::MAX);
+    let idx = n.saturating_sub(1).saturating_sub(ago);
     bars.get(idx)
         .or_else(|| bars.last())
         .map_or(0, |b| b.time_ms)
@@ -2035,10 +2728,19 @@ fn category_for_tool(name: &str) -> ToolCategory {
         "analyze_market" => ToolCategory::MarketData,
         "draw_horizontal_line"
         | "draw_trendline"
+        | "draw_ray"
         | "draw_fib_retracement"
+        | "draw_fib_extension"
+        | "draw_parallel_channel"
         | "draw_zone"
+        | "draw_order_block"
+        | "draw_fvg"
         | "draw_position"
+        | "draw_long_position"
+        | "draw_short_position"
         | "draw_annotation"
+        | "draw_callout"
+        | "draw_price_label"
         | "clear_drawings"
         | "list_drawings"
         | "set_chart"
@@ -2113,6 +2815,7 @@ fn execute_tool_call_inner(
         .active_series()
         .map(|s| s.iter().collect())
         .unwrap_or_default();
+    let step_ms = estimate_bar_step_ms(&bars, engine.active_timeframe().seconds);
     let args = &call.args;
 
     match call.tool.as_str() {
@@ -2236,7 +2939,13 @@ fn execute_tool_call_inner(
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Horizontal Line", "chart:addDrawing", &format!("{label} @ {price:.2}"));
             }
-            let t = resolve_bar_time(&bars, Some(0), None, 0);
+            let t = resolve_bar_time_signed(
+                &bars,
+                args.get("barOffset").and_then(Value::as_i64),
+                args.get("timeMs").and_then(Value::as_i64),
+                0,
+                step_ms,
+            );
             let res = engine.dispatch(
                 "chart:addDrawing",
                 json!({
@@ -2258,98 +2967,136 @@ fn execute_tool_call_inner(
                 badges,
             )
         }
-        "draw_trendline" => {
+        "draw_trendline" | "draw_ray" | "draw_parallel_channel" => {
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Trendline", "chart:addDrawing", "Plan-only mode");
             }
-            let kind = args
+            let default_kind = match call.tool.as_str() {
+                "draw_ray" => "ray",
+                "draw_parallel_channel" => "channel",
+                _ => "trendline",
+            };
+            let kind_raw = args
                 .get("kind")
                 .and_then(Value::as_str)
                 .filter(|k| {
                     matches!(
                         *k,
-                        "trendline" | "ray" | "extended-line" | "parallel-channel" | "arrow"
+                        "trendline" | "ray" | "extended-line" | "parallel-channel" | "channel" | "arrow"
                     )
                 })
-                .unwrap_or("trendline");
-            let t0 = resolve_bar_time(
+                .unwrap_or(default_kind);
+            let engine_kind = if kind_raw == "parallel-channel" {
+                "channel"
+            } else {
+                kind_raw
+            };
+            let t0 = resolve_bar_time_signed(
                 &bars,
-                args.get("fromBarOffset").and_then(Value::as_u64),
+                args.get("fromBarOffset").and_then(Value::as_i64),
                 args.get("fromTimeMs").and_then(Value::as_i64),
                 32,
+                step_ms,
             );
-            let t1 = resolve_bar_time(
+            let t1 = resolve_bar_time_signed(
                 &bars,
-                args.get("toBarOffset").and_then(Value::as_u64),
+                args.get("toBarOffset").and_then(Value::as_i64),
                 args.get("toTimeMs").and_then(Value::as_i64),
                 2,
+                step_ms,
             );
-            let p0 = args.get("fromPrice").and_then(Value::as_f64).unwrap_or(0.0);
+            let p0 = args
+                .get("fromPrice")
+                .and_then(Value::as_f64)
+                .or_else(|| bars.last().map(|b| b.close))
+                .unwrap_or(0.0);
             let p1 = args.get("toPrice").and_then(Value::as_f64).unwrap_or(p0);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
-                .unwrap_or("Trendline")
+                .unwrap_or(match engine_kind {
+                    "ray" => "Ray",
+                    "channel" => "Parallel Channel",
+                    _ => "Trendline",
+                })
                 .to_owned();
             let color = args
                 .get("colorHex")
                 .and_then(Value::as_u64)
                 .unwrap_or(0x0038_C0FD);
+            let mut points = vec![
+                json!({ "time_ms": t0, "price": p0 }),
+                json!({ "time_ms": t1, "price": p1 }),
+            ];
+            if engine_kind == "channel"
+                && let Some(p2) = args
+                    .get("channelPrice")
+                    .or_else(|| args.get("offsetPrice"))
+                    .or_else(|| args.get("thirdPrice"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                points.push(json!({ "time_ms": t0, "price": p2 }));
+            }
             let res = engine.dispatch(
                 "chart:addDrawing",
                 json!({
-                    "type": kind,
-                    "points": [
-                        { "time_ms": t0, "price": p0 },
-                        { "time_ms": t1, "price": p1 }
-                    ],
+                    "type": engine_kind,
+                    "points": points,
                     "label": label,
                     "colorHex": color,
                 }),
             );
             let badges = vec![
-                ToolMetricBadge::new("Kind", kind, "accent"),
+                ToolMetricBadge::new("Kind", engine_kind, "accent"),
                 ToolMetricBadge::new("Span", format!("${p0:.2} -> ${p1:.2}"), "neutral"),
             ];
             drawing_exec_result(
-                &format!("Draw {kind}"),
+                &format!("Draw {engine_kind}"),
                 "chart:addDrawing",
                 &format!("{label} ({p0:.2} -> {p1:.2})"),
                 res,
                 badges,
             )
         }
-        "draw_fib_retracement" => {
+        "draw_fib_retracement" | "draw_fib_extension" => {
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Fibonacci", "chart:addDrawing", "Plan-only mode");
             }
-            let ext = args
-                .get("extension")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let ext = call.tool == "draw_fib_extension"
+                || args
+                    .get("extension")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let kind = if ext {
                 "fib-extension"
             } else {
                 "fib-retracement"
             };
-            let t0 = resolve_bar_time(
+            let t0 = resolve_bar_time_signed(
                 &bars,
-                args.get("fromBarOffset").and_then(Value::as_u64),
+                args.get("fromBarOffset").and_then(Value::as_i64),
                 args.get("fromTimeMs").and_then(Value::as_i64),
                 45,
+                step_ms,
             );
-            let t1 = resolve_bar_time(
+            let t1 = resolve_bar_time_signed(
                 &bars,
-                args.get("toBarOffset").and_then(Value::as_u64),
+                args.get("toBarOffset").and_then(Value::as_i64),
                 args.get("toTimeMs").and_then(Value::as_i64),
                 2,
+                step_ms,
             );
             let p0 = args.get("fromPrice").and_then(Value::as_f64).unwrap_or(0.0);
             let p1 = args.get("toPrice").and_then(Value::as_f64).unwrap_or(p0);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
-                .unwrap_or("Fib Retracement")
+                .unwrap_or(if ext {
+                    "Fib Extension"
+                } else {
+                    "Fib Retracement"
+                })
                 .to_owned();
             let color = args
                 .get("colorHex")
@@ -2379,39 +3126,64 @@ fn execute_tool_call_inner(
                 badges,
             )
         }
-        "draw_zone" => {
+        "draw_zone" | "draw_order_block" | "draw_fvg" => {
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Zone", "chart:addDrawing", "Plan-only mode");
             }
+            let default_kind = match call.tool.as_str() {
+                "draw_order_block" => "order-block",
+                "draw_fvg" => "fvg",
+                _ => "rect",
+            };
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
                 .filter(|k| matches!(*k, "rect" | "fvg" | "order-block"))
-                .unwrap_or("rect");
-            let t0 = resolve_bar_time(
+                .unwrap_or(default_kind);
+            let t0 = resolve_bar_time_signed(
                 &bars,
-                args.get("fromBarOffset").and_then(Value::as_u64),
+                args.get("fromBarOffset").and_then(Value::as_i64),
                 args.get("fromTimeMs").and_then(Value::as_i64),
                 24,
+                step_ms,
             );
-            let t1 = resolve_bar_time(
+            let t1 = resolve_bar_time_signed(
                 &bars,
-                args.get("toBarOffset").and_then(Value::as_u64),
+                args.get("toBarOffset").and_then(Value::as_i64),
                 args.get("toTimeMs").and_then(Value::as_i64),
                 0,
+                step_ms,
             );
-            let hi = args.get("high").and_then(Value::as_f64).unwrap_or(0.0);
-            let lo = args.get("low").and_then(Value::as_f64).unwrap_or(hi);
+            let raw_hi = args
+                .get("high")
+                .or_else(|| args.get("topPrice"))
+                .or_else(|| args.get("fromPrice"))
+                .and_then(Value::as_f64)
+                .or_else(|| bars.last().map(|b| b.high))
+                .unwrap_or(0.0);
+            let raw_lo = args
+                .get("low")
+                .or_else(|| args.get("bottomPrice"))
+                .or_else(|| args.get("toPrice"))
+                .and_then(Value::as_f64)
+                .unwrap_or(raw_hi);
+            let hi = raw_hi.max(raw_lo);
+            let lo = raw_hi.min(raw_lo);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
-                .unwrap_or("Key Zone")
+                .unwrap_or(match kind {
+                    "order-block" => "Order Block",
+                    "fvg" => "Fair Value Gap",
+                    _ => "Key Zone",
+                })
                 .to_owned();
             let color = args
                 .get("colorHex")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| {
-                    if label.to_lowercase().contains("bear") || label.to_lowercase().contains("supply") {
+                    let lbl_lo = label.to_lowercase();
+                    if lbl_lo.contains("bear") || lbl_lo.contains("supply") {
                         0x00F9_5F6B
                     } else {
                         0x0022_AB94
@@ -2441,64 +3213,101 @@ fn execute_tool_call_inner(
                 badges,
             )
         }
-        "draw_position" => {
+        "draw_position" | "draw_long_position" | "draw_short_position" => {
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Trade Position", "chart:addDrawing", "Plan-only mode");
             }
-            let dir = args
-                .get("direction")
-                .and_then(Value::as_str)
-                .unwrap_or("long");
-            let is_long = !dir.eq_ignore_ascii_case("short");
+            let is_dedicated_side = matches!(
+                call.tool.as_str(),
+                "draw_long_position" | "draw_short_position"
+            );
+            let is_long = match call.tool.as_str() {
+                "draw_long_position" => true,
+                "draw_short_position" => false,
+                _ => {
+                    let dir = args
+                        .get("direction")
+                        .and_then(Value::as_str)
+                        .unwrap_or("long");
+                    !dir.eq_ignore_ascii_case("short")
+                }
+            };
             let kind = if is_long {
                 "long-position"
             } else {
                 "short-position"
             };
-            let t0 = resolve_bar_time(
+            let default_entry_off = if is_dedicated_side { 0 } else { 14 };
+            let default_end_off = if is_dedicated_side { -12 } else { 0 };
+            let t0 = resolve_bar_time_signed(
                 &bars,
-                args.get("entryBarOffset").and_then(Value::as_u64),
-                None,
-                14,
+                args.get("entryBarOffset")
+                    .or_else(|| args.get("fromBarOffset"))
+                    .and_then(Value::as_i64),
+                args.get("entryTimeMs")
+                    .or_else(|| args.get("fromTimeMs"))
+                    .and_then(Value::as_i64),
+                default_entry_off,
+                step_ms,
             );
-            let t1 = resolve_bar_time(
+            let t1 = resolve_bar_time_signed(
                 &bars,
-                args.get("endBarOffset").and_then(Value::as_u64),
-                None,
-                0,
+                args.get("endBarOffset")
+                    .or_else(|| args.get("toBarOffset"))
+                    .and_then(Value::as_i64),
+                args.get("endTimeMs")
+                    .or_else(|| args.get("toTimeMs"))
+                    .and_then(Value::as_i64),
+                default_end_off,
+                step_ms,
             );
             let entry = args
                 .get("entryPrice")
+                .or_else(|| args.get("entry"))
                 .and_then(Value::as_f64)
                 .or_else(|| bars.last().map(|b| b.close))
                 .unwrap_or(0.0);
             let target = args
                 .get("targetPrice")
+                .or_else(|| args.get("takeProfit"))
+                .or_else(|| args.get("tp"))
                 .and_then(Value::as_f64)
                 .unwrap_or(if is_long { entry * 1.02 } else { entry * 0.98 });
-            let stop_opt = args.get("stopPrice").and_then(Value::as_f64);
+            let stop_opt = args
+                .get("stopPrice")
+                .or_else(|| args.get("stopLoss"))
+                .or_else(|| args.get("sl"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or(if is_long { "Long Setup" } else { "Short Setup" })
                 .to_owned();
-            let color = if is_long { 0x0022_AB94 } else { 0x00F9_5F6B };
+            let color = args
+                .get("colorHex")
+                .and_then(Value::as_u64)
+                .unwrap_or(if is_long { 0x0022_AB94 } else { 0x00F9_5F6B });
+            let mut points = vec![
+                json!({ "time_ms": t0, "price": entry }),
+                json!({ "time_ms": t1, "price": target }),
+            ];
+            if let Some(sp) = stop_opt {
+                points.push(json!({ "time_ms": t1, "price": sp }));
+            }
             let res = engine.dispatch(
                 "chart:addDrawing",
                 json!({
                     "type": kind,
-                    "points": [
-                        { "time_ms": t0, "price": entry },
-                        { "time_ms": t1, "price": target }
-                    ],
+                    "points": points,
                     "label": label,
                     "colorHex": color,
                 }),
             );
-            // If an explicit stopPrice was supplied, also draw a subtle Stop Loss reference line!
-            if let Some(sp) = stop_opt
-                && sp.is_finite()
-                && sp > 0.0
+            // Keep legacy extra SL hline ONLY for `draw_position`; dedicated 3-point
+            // `draw_long_position`/`draw_short_position` natively paints Entry/TP/SL in one box.
+            if !is_dedicated_side
+                && let Some(sp) = stop_opt
             {
                 let _ = engine.dispatch(
                     "chart:addDrawing",
@@ -2532,23 +3341,44 @@ fn execute_tool_call_inner(
             };
             drawing_exec_result("Draw Risk/Reward Setup", "chart:addDrawing", &detail, res, badges)
         }
-        "draw_annotation" => {
+        "draw_annotation" | "draw_callout" | "draw_price_label" => {
             if perm == RuntimePermissionMode::PlanOnly {
                 return plan_only_blocked("Draw Annotation", "chart:addDrawing", "Plan-only mode");
             }
+            let default_kind = match call.tool.as_str() {
+                "draw_price_label" => "price-label",
+                _ => "callout",
+            };
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
-                .filter(|k| matches!(*k, "text" | "callout" | "flag" | "vline" | "anchored-vwap"))
-                .unwrap_or("callout");
-            let t = resolve_bar_time(&bars, args.get("barOffset").and_then(Value::as_u64), None, 2);
+                .filter(|k| {
+                    matches!(
+                        *k,
+                        "text" | "callout" | "price-label" | "flag" | "vline" | "anchored-vwap"
+                    )
+                })
+                .unwrap_or(default_kind);
+            let t = resolve_bar_time_signed(
+                &bars,
+                args.get("barOffset")
+                    .or_else(|| args.get("fromBarOffset"))
+                    .and_then(Value::as_i64),
+                args.get("timeMs")
+                    .or_else(|| args.get("fromTimeMs"))
+                    .and_then(Value::as_i64),
+                2,
+                step_ms,
+            );
             let price = args
                 .get("price")
+                .or_else(|| args.get("fromPrice"))
                 .and_then(Value::as_f64)
                 .or_else(|| bars.last().map(|b| b.close))
                 .unwrap_or(0.0);
             let label = args
                 .get("label")
+                .or_else(|| args.get("text"))
                 .and_then(Value::as_str)
                 .unwrap_or("Note")
                 .to_owned();
@@ -2556,11 +3386,27 @@ fn execute_tool_call_inner(
                 .get("colorHex")
                 .and_then(Value::as_u64)
                 .unwrap_or(0x00B6_D2F9);
+            let mut points = vec![json!({ "time_ms": t, "price": price })];
+            if kind == "callout"
+                && (args.get("toPrice").is_some()
+                    || args.get("toBarOffset").is_some()
+                    || args.get("toTimeMs").is_some())
+            {
+                let t2 = resolve_bar_time_signed(
+                    &bars,
+                    args.get("toBarOffset").and_then(Value::as_i64),
+                    args.get("toTimeMs").and_then(Value::as_i64),
+                    -4,
+                    step_ms,
+                );
+                let p2 = args.get("toPrice").and_then(Value::as_f64).unwrap_or(price);
+                points.push(json!({ "time_ms": t2, "price": p2 }));
+            }
             let res = engine.dispatch(
                 "chart:addDrawing",
                 json!({
                     "type": kind,
-                    "points": [{ "time_ms": t, "price": price }],
+                    "points": points,
                     "label": label,
                     "colorHex": color,
                 }),
@@ -2799,9 +3645,10 @@ fn execute_tool_call_inner(
             }
         }
         "add_indicator" => {
-            let slug = args.get("slug").and_then(Value::as_str).unwrap_or("rsi-14");
+            let raw_slug = args.get("slug").and_then(Value::as_str).unwrap_or("rsi-14");
+            let slug = normalize_indicator_slug(raw_slug);
             if perm == RuntimePermissionMode::PlanOnly {
-                return plan_only_blocked("Add Indicator", "chart:addLibraryIndicator", slug);
+                return plan_only_blocked("Add Indicator", "chart:addLibraryIndicator", &slug);
             }
             match engine.dispatch("chart:addLibraryIndicator", json!({ "slug": slug })) {
                 Ok(v) => {
@@ -2812,7 +3659,7 @@ fn execute_tool_call_inner(
                         format!("Attached `{slug}`"),
                     );
                     tc.key_metrics = vec![
-                        ToolMetricBadge::new("Indicator", slug, "accent"),
+                        ToolMetricBadge::new("Indicator", slug.clone(), "accent"),
                         ToolMetricBadge::new("Action", "Attached", "positive"),
                     ];
                     tc.output_json = v;
@@ -2832,7 +3679,7 @@ fn execute_tool_call_inner(
                         "failed",
                         es.clone(),
                     );
-                    tc.key_metrics = vec![ToolMetricBadge::new("Indicator", slug, "negative")];
+                    tc.key_metrics = vec![ToolMetricBadge::new("Indicator", slug.clone(), "negative")];
                     tc.error = Some(es.clone());
                     ToolExecResult {
                         tool_call: tc,

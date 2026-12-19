@@ -453,7 +453,11 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("GALER — Global Agentic Liquidity & Execution Router".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(12.0), px(11.0)))
+                } else {
+                    None
+                },
             }),
             ..WindowOptions::default()
         };

@@ -4,13 +4,13 @@ use crate::GalerWorkstationView;
 use crate::chart::to_gpui_rgba;
 use crate::state::{
     AlertConditionKind, ComposerAutocompleteItem, ComposerAutocompleteKind, InputTarget,
-    PopoverKind, SymbolClassTab,
+    PopoverKind,
 };
 use galer_data::default_symbol_directory;
 use galer_drawings::catalog as drawing_catalog;
 use galer_indicators::library_catalog;
 use galer_theme::{Rgba8, ThemePalette};
-use galer_types::{AssetClass, Timeframe};
+use galer_types::Timeframe;
 use gpui::{
     ClipboardItem, Context, FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString, div,
     prelude::*, px,
@@ -591,7 +591,7 @@ pub fn render_text_input(
             .w_full()
             .h_full()
             .overflow_y_scroll()
-            .font_family("Consolas")
+            .font_family(crate::MONO_FONT)
             .text_size(px(11.0));
 
         if is_empty {
@@ -990,7 +990,7 @@ pub fn render_compact_input(
         .min_w(px(0.0))
         .overflow_hidden()
         .whitespace_nowrap()
-        .font_family("Consolas")
+        .font_family(crate::MONO_FONT)
         .text_size(px(11.0));
 
     if is_empty {
@@ -1052,7 +1052,7 @@ pub fn handle_input_keydown(
 ) -> bool {
     let key = event.keystroke.key.as_str();
     let mods = event.keystroke.modifiers;
-    let ctrl = mods.control || mods.platform;
+    let primary = crate::is_primary_modifier(&mods);
 
     // T3 Model Picker keyboard navigation (ArrowUp/ArrowDown/Enter + single-Esc close)
     if view.active_popover == Some(PopoverKind::QuantModelMenu) {
@@ -1075,6 +1075,31 @@ pub fn handle_input_keydown(
         }
         if (key == "enter" || key == "return") && view.activate_model_picker_cursor() {
             cx.notify();
+            return true;
+        }
+    }
+
+    // TradingView Symbol Search Modal full keyboard navigation (`ArrowUp`/`ArrowDown`/`Enter`/`Esc`)
+    if view.active_popover == Some(PopoverKind::SymbolSearch) {
+        if key == "escape" {
+            view.active_popover = None;
+            view.show_symbol_modal = false;
+            view.focused_input = None;
+            view.symbol_search_cursor = 0;
+            cx.notify();
+            return true;
+        }
+        if key == "up" {
+            view.move_symbol_search_cursor(-1);
+            cx.notify();
+            return true;
+        }
+        if key == "down" {
+            view.move_symbol_search_cursor(1);
+            cx.notify();
+            return true;
+        }
+        if (key == "enter" || key == "return") && view.confirm_symbol_search_selection(cx) {
             return true;
         }
     }
@@ -1115,9 +1140,18 @@ pub fn handle_input_keydown(
                     .composer_autocomplete_idx
                     .min(items.len().saturating_sub(1));
                 if let Some(chosen) = items.get(pick).cloned() {
-                    apply_composer_autocomplete(view, &chosen);
-                    cx.notify();
-                    return true;
+                    let is_enter = key == "enter" || key == "return";
+                    let cur_text = view.inputs.get(InputTarget::QuantPrompt);
+                    let cur_caret = view.inputs.caret(InputTarget::QuantPrompt);
+                    let already_exact = is_enter
+                        && detect_composer_autocomplete(cur_text, cur_caret).is_some_and(
+                            |(start, end, _, _)| cur_text.get(start..end) == Some(chosen.insert.as_str()),
+                        );
+                    if !already_exact {
+                        apply_composer_autocomplete(view, &chosen);
+                        cx.notify();
+                        return true;
+                    }
                 }
             }
         }
@@ -1126,12 +1160,34 @@ pub fn handle_input_keydown(
     if key == "escape" {
         view.focused_input = None;
         view.renaming_thread_id = None;
+        if view.active_popover.is_some() || view.is_modal_open() {
+            view.active_popover = None;
+            view.drawing_flyout_anchor_y = None;
+            view.price_axis_action = None;
+            view.symbol_search_cursor = 0;
+            view.inputs.clear(InputTarget::DrawingFlyoutSearch);
+            view.model_picker_perms_open = false;
+            view.signin_dropdown_open = false;
+            view.show_settings_modal = false;
+            view.show_palette_modal = false;
+            view.show_tray_popover = false;
+            view.show_symbol_modal = false;
+            view.show_indicators_modal = false;
+        }
         cx.notify();
         return true;
     }
 
-    // Clipboard + Select-All + Undo shortcuts (`Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`)
-    if ctrl && !mods.alt {
+    // Clipboard + Select-All + Undo/Redo shortcuts (`Cmd/Ctrl+A/C/X/V/Z`, `Cmd+Shift+Z`, `Ctrl+Y`)
+    if crate::is_redo_shortcut(key, &mods) {
+        if view.inputs.redo(target) {
+            sync_numeric_input(view, target);
+            maybe_trigger_live_search(view, target, cx);
+            cx.notify();
+        }
+        return true;
+    }
+    if primary && !mods.alt {
         match key.to_ascii_lowercase().as_str() {
             "a" => {
                 view.inputs.select_all(target);
@@ -1274,7 +1330,7 @@ pub fn handle_input_keydown(
     }
 
     if key == "backspace" {
-        if ctrl {
+        if primary {
             view.inputs.select_all(target);
             view.inputs.backspace_at_caret(target);
         } else {
@@ -1312,7 +1368,7 @@ pub fn handle_input_keydown(
         return true;
     }
 
-    if ctrl || mods.alt {
+    if primary || mods.alt {
         return false;
     }
 
@@ -1369,6 +1425,9 @@ fn maybe_trigger_live_search(
     target: InputTarget,
     cx: &mut Context<GalerWorkstationView>,
 ) {
+    if target == InputTarget::SymbolSearch {
+        view.symbol_search_cursor = 0;
+    }
     if matches!(target, InputTarget::SymbolSearch | InputTarget::CompareSearch) {
         let q = view.inputs.get(target).to_owned();
         view.trigger_live_symbol_search(q, cx);
@@ -1408,6 +1467,7 @@ pub fn submit_input(
             }
             view.inputs.record_prompt_history(&prompt);
             view.inputs.clear(InputTarget::QuantPrompt);
+            view.quant_prompt_scroll.scroll_to_bottom();
             view.composer_autocomplete_dismissed = false;
             view.composer_autocomplete_idx = 0;
 
@@ -1499,7 +1559,25 @@ pub fn submit_input(
             }
 
             let full = match attachment {
-                Some(att) if !prompt.is_empty() => format!("[{att}] {prompt}"),
+                Some(att) if !prompt.is_empty() => {
+                    if prompt
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("/swarm"))
+                        && prompt
+                            .as_bytes()
+                            .get(6)
+                            .is_none_or(u8::is_ascii_whitespace)
+                    {
+                        let rest = prompt.get(6..).unwrap_or("").trim();
+                        if rest.is_empty() {
+                            format!("/swarm [{att}]")
+                        } else {
+                            format!("/swarm [{att}] {rest}")
+                        }
+                    } else {
+                        format!("[{att}] {prompt}")
+                    }
+                }
                 Some(att) => format!("Analyze attached context: {att}"),
                 None => prompt,
             };
@@ -1597,56 +1675,16 @@ pub fn submit_input(
             }
         }
         InputTarget::SymbolSearch => {
-            let q = view.inputs.get(InputTarget::SymbolSearch).trim().to_lowercase();
-            let tab = view.symbol_tab;
-            let live_pick = view
-                .live_search_results
-                .iter()
-                .find(|s| {
-                    q.is_empty()
-                        || s.id.as_str().to_lowercase().contains(&q)
-                        || s.ticker.to_lowercase().contains(&q)
-                        || s.name.to_lowercase().contains(&q)
-                })
-                .map(|s| s.id.as_str().to_owned());
-            let picked = live_pick
-                .or_else(|| {
-                    default_symbol_directory()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|s| {
-                            let class_ok = match tab {
-                                SymbolClassTab::All => true,
-                                SymbolClassTab::Stocks => s.asset_class == AssetClass::Stocks,
-                                SymbolClassTab::Etfs | SymbolClassTab::Indices => {
-                                    s.asset_class == AssetClass::Etfs
-                                }
-                                SymbolClassTab::Crypto | SymbolClassTab::Memecoins => {
-                                    s.asset_class == AssetClass::Crypto
-                                }
-                                SymbolClassTab::Forex | SymbolClassTab::Economy => {
-                                    s.asset_class == AssetClass::Forex
-                                }
-                                SymbolClassTab::Commodities | SymbolClassTab::Futures => {
-                                    s.asset_class == AssetClass::Commodities
-                                }
-                            };
-                            class_ok
-                                && (q.is_empty()
-                                    || s.id.as_str().to_lowercase().contains(&q)
-                                    || s.ticker.to_lowercase().contains(&q)
-                                    || s.name.to_lowercase().contains(&q))
-                        })
-                        .map(|s| s.id.as_str().to_owned())
-                })
-                .or_else(|| normalize_symbol_input(&q));
-
-            if let Some(sym) = picked {
-                view.active_popover = None;
-                view.show_symbol_modal = false;
-                view.focused_input = None;
-                view.inputs.clear(InputTarget::SymbolSearch);
-                view.dispatch_command("chart:setSymbol", json!({ "symbol": sym }), cx);
+            if !view.confirm_symbol_search_selection(cx) {
+                let q = view.inputs.get(InputTarget::SymbolSearch).trim().to_owned();
+                if let Some(sym) = normalize_symbol_input(&q) {
+                    view.active_popover = None;
+                    view.show_symbol_modal = false;
+                    view.focused_input = None;
+                    view.inputs.clear(InputTarget::SymbolSearch);
+                    view.symbol_search_cursor = 0;
+                    view.dispatch_command("chart:setSymbol", json!({ "symbol": sym }), cx);
+                }
             }
         }
         InputTarget::CompareSearch => {
@@ -1827,23 +1865,9 @@ pub fn submit_input(
             } else {
                 raw
             };
-            let status = view.orchestrator.spawn_swarm(
-                &mut view.acp,
-                &mut view.engine,
-                &view.acp_session_id,
-                &goal,
-            );
-            view.materialize_pending_snapshots();
-            view.sync_thread_activity_timestamps();
-            if let Some(newest) = view.orchestrator.runs.first() {
-                view.selected_workflow_run_id = newest.run_id.clone();
-            }
-            view.flush_storage_async(cx);
-            view.persist_orchestrator();
             view.inputs.clear(InputTarget::SwarmGoal);
             view.focused_input = None;
-            view.status_banner = status;
-            cx.notify();
+            view.launch_async_swarm(&goal, cx);
         }
         InputTarget::ProviderDisplayName => {
             let new_name = view
@@ -1983,7 +2007,7 @@ pub fn submit_input(
                 .to_owned();
             if let Some(did) = view.selected_drawing_id.clone() {
                 let opt = (!label.is_empty()).then_some(label);
-                let _ = view.engine.drawings.set_label(&did, opt);
+                let _ = view.engine.set_drawing_label(&did, opt);
                 view.flush_storage_async(cx);
                 view.status_banner = format!("Updated label on drawing {did}");
             }
@@ -2015,6 +2039,21 @@ pub fn submit_input(
             }
             view.focused_input = None;
             cx.notify();
+        }
+        InputTarget::GoToDate => {
+            let raw = view.inputs.get(InputTarget::GoToDate).trim().to_owned();
+            if raw.is_empty() {
+                return;
+            }
+            let payload = if let Ok(ts_ms) = raw.parse::<i64>() {
+                json!({ "timestampMs": ts_ms })
+            } else {
+                json!({ "date": raw })
+            };
+            view.active_popover = None;
+            view.focused_input = None;
+            view.inputs.clear(InputTarget::GoToDate);
+            view.dispatch_command("chart:goTo", payload, cx);
         }
         InputTarget::IndicatorPeriod
         | InputTarget::IndicatorFastPeriod

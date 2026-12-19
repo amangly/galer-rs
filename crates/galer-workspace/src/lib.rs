@@ -199,8 +199,81 @@ impl ChartCell {
     }
 }
 
+/// Persistent TradingView chart appearance, overlay, magnet, timezone, and sync settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartAppearanceSettings {
+    pub show_session_breaks: bool,
+    pub show_high_low_markers: bool,
+    pub show_bid_ask_lines: bool,
+    pub show_countdown: bool,
+    pub show_vpvr: bool,
+    pub magnet_mode: String,
+    pub timezone_offset_mins: i32,
+    pub sync_crosshair: bool,
+    pub sync_symbol: bool,
+    pub sync_timeframe: bool,
+    pub auto_scale: bool,
+}
+
+impl Default for ChartAppearanceSettings {
+    fn default() -> Self {
+        Self {
+            show_session_breaks: false,
+            show_high_low_markers: false,
+            show_bid_ask_lines: false,
+            show_countdown: true,
+            show_vpvr: false,
+            magnet_mode: "off".to_owned(),
+            timezone_offset_mins: 0,
+            sync_crosshair: true,
+            sync_symbol: false,
+            sync_timeframe: false,
+            auto_scale: true,
+        }
+    }
+}
+
+impl ChartAppearanceSettings {
+    /// Converts `magnet_mode` (`"off"` | `"weak"` | `"strong"`) into [`SnapMode`].
+    pub fn snap_mode(&self) -> SnapMode {
+        match self.magnet_mode.trim().to_ascii_lowercase().as_str() {
+            "weak" => SnapMode::Weak,
+            "strong" => SnapMode::Strong,
+            _ => SnapMode::Off,
+        }
+    }
+
+    /// Updates `magnet_mode` from a [`SnapMode`].
+    pub fn set_snap_mode(&mut self, mode: SnapMode) {
+        self.magnet_mode = match mode {
+            SnapMode::Off => "off".to_owned(),
+            SnapMode::Weak => "weak".to_owned(),
+            SnapMode::Strong => "strong".to_owned(),
+        };
+    }
+
+    /// Human-readable TradingView timezone offset label (e.g. `"UTC"`, `"UTC-5"`, `"UTC+8"`, `"UTC+5:30"`).
+    pub fn timezone_label(&self) -> String {
+        let mins = self.timezone_offset_mins.clamp(-720, 840);
+        if mins == 0 {
+            return "UTC".to_owned();
+        }
+        let sign = if mins > 0 { '+' } else { '-' };
+        let abs = mins.unsigned_abs();
+        let hours = abs / 60;
+        let rem_mins = abs % 60;
+        if rem_mins == 0 {
+            format!("UTC{sign}{hours}")
+        } else {
+            format!("UTC{sign}{hours}:{rem_mins:02}")
+        }
+    }
+}
+
 /// Vela 5-tab Chart Settings model (`Symbol`, `Status line`, `Scales and lines`, `Canvas`, `Advanced`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChartSettings {
     pub show_watermark: bool,
     pub show_symbol_name: bool,
@@ -216,6 +289,8 @@ pub struct ChartSettings {
     pub invert_scale: bool,
     pub right_margin_bars: u32,
     pub bars_to_fetch: u32,
+    #[serde(default)]
+    pub appearance: ChartAppearanceSettings,
 }
 
 impl Default for ChartSettings {
@@ -235,6 +310,7 @@ impl Default for ChartSettings {
             invert_scale: false,
             right_margin_bars: 10,
             bars_to_fetch: 500,
+            appearance: ChartAppearanceSettings::default(),
         }
     }
 }
@@ -310,11 +386,14 @@ impl Default for LayoutSyncConfig {
 
 /// Interactive Bar Replay state (`Replay` button).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReplayState {
     pub active: bool,
     pub playing: bool,
     pub cut_bars_from_end: usize,
     pub speed_x: u32,
+    #[serde(default)]
+    pub cut_timestamp_ms: Option<i64>,
 }
 
 impl Default for ReplayState {
@@ -324,6 +403,7 @@ impl Default for ReplayState {
             playing: false,
             cut_bars_from_end: 40,
             speed_x: 1,
+            cut_timestamp_ms: None,
         }
     }
 }
@@ -538,6 +618,10 @@ pub struct WorkspaceDocument {
     #[serde(default)]
     pub sync_drawings_all_charts: bool,
     #[serde(default)]
+    pub drawings_hidden: bool,
+    #[serde(default)]
+    pub drawings_locked_all: bool,
+    #[serde(default)]
     pub chart_settings: ChartSettings,
     #[serde(default)]
     pub orderbook_config: OrderBookConfig,
@@ -640,6 +724,8 @@ impl WorkspaceDocument {
             right_dock_open: true,
             quant_on_right: false,
             sync_drawings_all_charts: false,
+            drawings_hidden: false,
+            drawings_locked_all: false,
             chart_settings: ChartSettings::default(),
             orderbook_config: OrderBookConfig::default(),
             watchlist_config: WatchlistConfig::default(),
@@ -717,6 +803,14 @@ impl WorkspaceDocument {
             self.watchlists.first_mut()
         }
     }
+
+    pub fn appearance(&self) -> &ChartAppearanceSettings {
+        &self.chart_settings.appearance
+    }
+
+    pub fn appearance_mut(&mut self) -> &mut ChartAppearanceSettings {
+        &mut self.chart_settings.appearance
+    }
 }
 
 #[cfg(test)]
@@ -756,5 +850,40 @@ mod tests {
         assert!(GridLayout::OnePlusTwo.is_asymmetric());
         assert!(GridLayout::ThreePlusOne.is_asymmetric());
         assert!(!GridLayout::Grid2x2.is_asymmetric());
+    }
+
+    #[test]
+    fn chart_appearance_settings_defaults_and_backwards_compat() {
+        let def = ChartAppearanceSettings::default();
+        assert!(!def.show_session_breaks);
+        assert!(!def.show_high_low_markers);
+        assert!(!def.show_bid_ask_lines);
+        assert!(def.show_countdown);
+        assert!(!def.show_vpvr);
+        assert_eq!(def.magnet_mode, "off");
+        assert_eq!(def.timezone_offset_mins, 0);
+        assert!(def.sync_crosshair);
+        assert!(!def.sync_symbol);
+        assert!(!def.sync_timeframe);
+        assert!(def.auto_scale);
+        assert_eq!(def.snap_mode(), SnapMode::Off);
+        assert_eq!(def.timezone_label(), "UTC");
+
+        let mut custom = def.clone();
+        custom.set_snap_mode(SnapMode::Strong);
+        assert_eq!(custom.magnet_mode, "strong");
+        assert_eq!(custom.snap_mode(), SnapMode::Strong);
+        custom.timezone_offset_mins = -300;
+        assert_eq!(custom.timezone_label(), "UTC-5");
+        custom.timezone_offset_mins = 330;
+        assert_eq!(custom.timezone_label(), "UTC+5:30");
+
+        let mut doc = WorkspaceDocument::default_seeded().unwrap();
+        assert_eq!(doc.appearance(), &ChartAppearanceSettings::default());
+        assert!(!doc.drawings_hidden);
+        assert!(!doc.drawings_locked_all);
+        assert_eq!(doc.replay.cut_timestamp_ms, None);
+        doc.appearance_mut().show_vpvr = true;
+        assert!(doc.chart_settings.appearance.show_vpvr);
     }
 }

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -955,16 +955,22 @@ pub struct WorkflowCounts {
     pub total: usize,
 }
 
-/// Cooperative + OS-level cancellation handle for an in-flight BYOS CLI / ACP turn.
+pub(crate) type ChildSlot = Arc<Mutex<Option<Child>>>;
+
+/// Cooperative + OS-level cancellation handle for an in-flight BYOS CLI / ACP turn or parallel swarm.
 ///
-/// Cloning produces a handle sharing the same atomic cancellation flag and active child-process slot.
-/// Calling [`TurnCancelHandle::cancel`] immediately sets the flag and terminates any spawned CLI or
-/// ACP subprocess (`Child::kill` + best-effort Windows process-tree cleanup with `CREATE_NO_WINDOW`).
+/// Cloning produces a handle sharing the same atomic cancellation flag and child-process registry.
+/// Calling [`TurnCancelHandle::child_handle`] creates a linked per-worker handle (used by the
+/// 4-worker parallel `TradingAgents` swarm) so individual specialist timeouts kill only that
+/// specialist's subprocess while calling [`TurnCancelHandle::cancel`] on the parent immediately
+/// terminates ALL active child subprocesses (`Child::kill` + Windows process-tree cleanup with
+/// `CREATE_NO_WINDOW`).
 #[derive(Debug, Clone)]
 pub struct TurnCancelHandle {
     turn_id: u64,
     cancelled: Arc<AtomicBool>,
-    active_child: Arc<Mutex<Option<Child>>>,
+    active_children: Arc<Mutex<Vec<ChildSlot>>>,
+    sub_handles: Arc<Mutex<Vec<TurnCancelHandle>>>,
 }
 
 impl TurnCancelHandle {
@@ -972,8 +978,26 @@ impl TurnCancelHandle {
         Self {
             turn_id,
             cancelled: Arc::new(AtomicBool::new(false)),
-            active_child: Arc::new(Mutex::new(None)),
+            active_children: Arc::new(Mutex::new(Vec::new())),
+            sub_handles: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Creates a linked child cancellation handle for one parallel worker. Cancelling the parent
+    /// immediately cancels this child handle and terminates its subprocess, while calling
+    /// `take_and_kill_child` on the child handle affects only that worker's own subprocess.
+    pub fn child_handle(&self) -> Self {
+        let sub = Self::new(self.turn_id);
+        if let Ok(mut guard) = self.sub_handles.lock() {
+            if self.is_cancelled() {
+                sub.cancelled.store(true, Ordering::SeqCst);
+            } else {
+                guard.push(sub.clone());
+            }
+        } else if self.is_cancelled() {
+            sub.cancelled.store(true, Ordering::SeqCst);
+        }
+        sub
     }
 
     pub const fn turn_id(&self) -> u64 {
@@ -984,53 +1008,70 @@ impl TurnCancelHandle {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Marks the turn cancelled and immediately terminates any running spawned subprocess.
+    /// Marks the turn cancelled and immediately terminates every running spawned subprocess
+    /// (including all linked parallel specialist sub-handles) without blocking the caller.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active_child.lock()
-            && let Some(ref mut child) = *guard
-        {
-            #[cfg(windows)]
+        let slots: Vec<ChildSlot> = self
+            .active_children
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for slot in slots {
+            if let Ok(mut child_guard) = slot.lock()
+                && let Some(child) = child_guard.take()
             {
-                let pid = child.id();
-                kill_windows_process_tree_async(pid);
+                kill_and_reap_child_tree_async(child);
             }
-            let _ = child.kill();
+        }
+        let subs: Vec<TurnCancelHandle> = self
+            .sub_handles
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for sub in subs {
+            sub.cancel();
         }
     }
 
-    /// Atomically registers a newly spawned `Child` unless already cancelled (in which case it
-    /// kills and reaps the child immediately and returns `false`).
-    pub(crate) fn register_child(&self, mut child: Child) -> bool {
-        if let Ok(mut guard) = self.active_child.lock() {
+    /// Atomically registers a newly spawned `Child` in its own dedicated slot unless already
+    /// cancelled (in which case it kills and reaps the process tree immediately and returns `None`).
+    pub(crate) fn register_child(&self, child: Child) -> Option<ChildSlot> {
+        if let Ok(mut guard) = self.active_children.lock() {
             if self.is_cancelled() {
-                #[cfg(windows)]
-                kill_windows_process_tree_async(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
+                kill_and_reap_child_tree_async(child);
+                return None;
             }
-            *guard = Some(child);
-            true
+            guard.retain(|s| s.lock().is_ok_and(|c| c.is_some()));
+            let slot = Arc::new(Mutex::new(Some(child)));
+            guard.push(Arc::clone(&slot));
+            Some(slot)
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
+            kill_and_reap_child_tree_async(child);
+            None
         }
-    }
-
-    pub(crate) fn child_slot(&self) -> Arc<Mutex<Option<Child>>> {
-        Arc::clone(&self.active_child)
     }
 
     fn take_and_kill_child(&self) {
-        if let Ok(mut guard) = self.active_child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            #[cfg(windows)]
-            kill_windows_process_tree_async(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
+        let slots: Vec<ChildSlot> = self
+            .active_children
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for slot in slots {
+            if let Ok(mut child_guard) = slot.lock()
+                && let Some(child) = child_guard.take()
+            {
+                kill_and_reap_child_tree_async(child);
+            }
+        }
+        let subs: Vec<TurnCancelHandle> = self
+            .sub_handles
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        for sub in subs {
+            sub.take_and_kill_child();
         }
     }
 }
@@ -1123,14 +1164,75 @@ impl BgPromptOutcome {
     }
 }
 
+/// Exact user-selected provider, model, and reasoning options pinned across all 4 `/swarm` specialists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmModelSelection {
+    pub provider_id: String,
+    pub model_id: String,
+    pub effort: ReasoningEffort,
+    pub fast_mode: bool,
+    pub service_tier: String,
+    pub ultracode: bool,
+    pub context_window_override: Option<String>,
+}
+
+/// Self-contained, `Send + 'static` swarm job prepared by [`AgentOrchestrator::begin_async_swarm`]
+/// in <5ms on the UI thread with zero subprocess spawns or network I/O.
+#[derive(Debug, Clone)]
+pub struct AsyncSwarmJob {
+    pub turn_id: u64,
+    pub thread_id: String,
+    pub cancel_handle: TurnCancelHandle,
+    pub goal: String,
+    pub symbol: String,
+    pub symbol_short: String,
+    pub timeframe: String,
+    pub committee: crate::trading_agents::TradingAgentsCommitteeReport,
+    pub tech: LiveQuantAnalysis,
+    pub providers: Vec<ProviderInstance>,
+    pub selection: SwarmModelSelection,
+    pub prior_lessons: Option<String>,
+    pub snapshot_path: Option<String>,
+    pub active_perm: RuntimePermissionMode,
+    pub started_at: Instant,
+}
+
+/// Completed off-thread result of [`AgentOrchestrator::run_background_swarm_job_streaming`],
+/// committed cleanly on the UI thread via [`AgentOrchestrator::finish_async_swarm_with_engine`].
+#[derive(Debug, Clone)]
+pub struct BgSwarmOutcome {
+    pub turn_id: u64,
+    pub thread_id: String,
+    pub state: BgTurnState,
+    pub goal: String,
+    pub symbol: String,
+    pub symbol_short: String,
+    pub timeframe: String,
+    pub committee: crate::trading_agents::TradingAgentsCommitteeReport,
+    pub tech: LiveQuantAnalysis,
+    pub selection: SwarmModelSelection,
+    pub active_perm: RuntimePermissionMode,
+    pub specialist_outputs: Vec<SpecialistSwarmOutput>,
+    pub elapsed_ms: u64,
+}
+
+impl BgSwarmOutcome {
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.state, BgTurnState::Cancelled)
+    }
+}
+
 /// Result of [`AgentOrchestrator::begin_async_prompt`].
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AsyncPromptPrep {
-    /// Completed synchronously (e.g. `/swarm`, approval gate triggered, empty prompt).
+    /// Completed synchronously (e.g. approval gate triggered, empty prompt, quiz clarification).
     Immediate(String),
     /// Ready to run off-thread on GPUI's background executor (thread is already marked `Working`).
     Background(BgPromptJob),
+    /// 4-worker parallel `TradingAgents` swarm ready to run off-thread with live streaming progress
+    /// and Stop (`■`) cancellation (thread is already marked `Working`).
+    BackgroundSwarm(Box<AsyncSwarmJob>),
 }
 
 /// Real-time quantitative technical, multi-venue NBBO, and paper portfolio snapshot computed directly
@@ -1406,11 +1508,19 @@ pub fn detect_local_auth_in_home(
             });
             let appdata_ok = profile_dir.is_none()
                 && home.is_some_and(|h| {
-                    let agy = h.join("AppData").join("Local").join("agy");
-                    has_non_empty_file(&agy.join("auth.json"))
-                        || has_non_empty_file(&agy.join("credentials.json"))
-                        || has_non_empty_file(&agy.join("oauth_creds.json"))
-                        || has_non_empty_file(&agy.join("tokens.json"))
+                    let candidates = [
+                        h.join("AppData").join("Local").join("agy"),
+                        h.join("Library").join("Application Support").join("agy"),
+                        h.join("Library")
+                            .join("Application Support")
+                            .join("Antigravity"),
+                    ];
+                    candidates.iter().any(|agy| {
+                        has_non_empty_file(&agy.join("auth.json"))
+                            || has_non_empty_file(&agy.join("credentials.json"))
+                            || has_non_empty_file(&agy.join("oauth_creds.json"))
+                            || has_non_empty_file(&agy.join("tokens.json"))
+                    })
                 });
             dir_ok
                 || appdata_ok
@@ -2519,33 +2629,40 @@ fn parse_launch_args(raw: &str) -> Vec<String> {
     out
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 fn apply_no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(target_os = "windows"))]
 fn apply_no_window(_cmd: &mut Command) {}
 
-#[cfg(windows)]
-fn kill_windows_process_tree_async(pid: u32) {
-    if pid == 0 {
-        return;
-    }
+/// Terminates `child` (and on Windows its entire descendant process tree via `taskkill /F /T /PID`
+/// BEFORE `Child::kill` so `.cmd` shims never orphan `node.exe` grandchildren) and reaps it on a
+/// detached background thread with `CREATE_NO_WINDOW` so callers never block.
+fn kill_and_reap_child_tree_async(mut child: Child) {
     let _ = std::thread::Builder::new()
-        .name("galer-taskkill".to_owned())
+        .name("galer-reap-child".to_owned())
         .spawn(move || {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_no_window(&mut cmd);
-            if let Ok(mut child) = cmd.spawn() {
-                let _ = child.wait();
+            #[cfg(target_os = "windows")]
+            {
+                let pid = child.id();
+                if pid != 0 {
+                    let mut cmd = Command::new("taskkill");
+                    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    apply_no_window(&mut cmd);
+                    if let Ok(mut tk) = cmd.spawn() {
+                        let _ = tk.wait();
+                    }
+                }
             }
+            let _ = child.kill();
+            let _ = child.wait();
         });
 }
 
@@ -2611,12 +2728,10 @@ fn run_cli_with_timeout_env_cancellable(
     });
 
     let owned_slot = match cancel {
-        Some(handle) => {
-            if !handle.register_child(child) {
-                return ByosExecOutcome::Cancelled;
-            }
-            handle.child_slot()
-        }
+        Some(handle) => match handle.register_child(child) {
+            Some(slot) => slot,
+            None => return ByosExecOutcome::Cancelled,
+        },
         None => Arc::new(Mutex::new(Some(child))),
     };
 
@@ -2637,11 +2752,8 @@ fn run_cli_with_timeout_env_cancellable(
                     }
                     Ok(None) => {
                         if started.elapsed() >= timeout {
-                            if let Some(mut timed_out) = guard.take() {
-                                #[cfg(windows)]
-                                kill_windows_process_tree_async(timed_out.id());
-                                let _ = timed_out.kill();
-                                let _ = timed_out.wait();
+                            if let Some(timed_out) = guard.take() {
+                                kill_and_reap_child_tree_async(timed_out);
                             }
                             Err(format!("byos-cli-timeout-{}s", timeout.as_secs()))
                         } else {
@@ -2649,9 +2761,8 @@ fn run_cli_with_timeout_env_cancellable(
                         }
                     }
                     Err(e) => {
-                        if let Some(mut failed_child) = guard.take() {
-                            let _ = failed_child.kill();
-                            let _ = failed_child.wait();
+                        if let Some(failed_child) = guard.take() {
+                            kill_and_reap_child_tree_async(failed_child);
                         }
                         Err(format!("wait '{bin}' failed: {e}"))
                     }
@@ -2672,8 +2783,6 @@ fn run_cli_with_timeout_env_cancellable(
                 if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
                     return ByosExecOutcome::Cancelled;
                 }
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return ByosExecOutcome::Failed(err_msg);
             }
         }
@@ -3314,12 +3423,10 @@ where
     });
 
     let owned_slot = match cancel {
-        Some(handle) => {
-            if !handle.register_child(child) {
-                return ByosStreamOutcome::Cancelled;
-            }
-            handle.child_slot()
-        }
+        Some(handle) => match handle.register_child(child) {
+            Some(slot) => slot,
+            None => return ByosStreamOutcome::Cancelled,
+        },
         None => Arc::new(Mutex::new(Some(child))),
     };
 
@@ -3448,11 +3555,8 @@ where
                     }
                     Ok(None) => {
                         if started.elapsed() >= timeout {
-                            if let Some(mut timed_out) = guard.take() {
-                                #[cfg(windows)]
-                                kill_windows_process_tree_async(timed_out.id());
-                                let _ = timed_out.kill();
-                                let _ = timed_out.wait();
+                            if let Some(timed_out) = guard.take() {
+                                kill_and_reap_child_tree_async(timed_out);
                             }
                             Err(format!("byos-cli-timeout-{}s", timeout.as_secs()))
                         } else {
@@ -3460,9 +3564,8 @@ where
                         }
                     }
                     Err(e) => {
-                        if let Some(mut failed_child) = guard.take() {
-                            let _ = failed_child.kill();
-                            let _ = failed_child.wait();
+                        if let Some(failed_child) = guard.take() {
+                            kill_and_reap_child_tree_async(failed_child);
                         }
                         Err(format!("wait '{bin}' failed: {e}"))
                     }
@@ -3487,12 +3590,14 @@ where
                 if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
                     return ByosStreamOutcome::Cancelled;
                 }
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return ByosStreamOutcome::Failed(err_msg);
             }
         }
     };
+
+    if cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        return ByosStreamOutcome::Cancelled;
+    }
 
     // Drain any final stdout lines flushed right as the child exited.
     let _ = out_handle.join();
@@ -4066,7 +4171,10 @@ where
                         if let Some(handle) = cancel {
                             handle.take_and_kill_child();
                         }
-                        return ByosStreamOutcome::Failed("acp-stdio-timeout-45s".to_owned());
+                        return ByosStreamOutcome::Failed(format!(
+                            "acp-stdio-timeout-{}s",
+                            timeout.as_secs()
+                        ));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -4725,7 +4833,8 @@ pub fn launch_provider_signin(provider: &ProviderInstance) -> Result<String, Str
         base_cmd.to_owned()
     };
     let eff_env = effective_provider_env_vars(provider);
-    if cfg!(windows) {
+    #[cfg(target_os = "windows")]
+    {
         let title = format!("GALER Sign In — {}", provider.label);
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "start", &title, "cmd", "/K", &login_cmd])
@@ -4744,7 +4853,45 @@ pub fn launch_provider_signin(provider: &ProviderInstance) -> Result<String, Str
         Ok(format!(
             "Opened `{login_cmd}` — complete browser sign-in, then click Probe / Refresh Auth."
         ))
-    } else {
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut env_prefix = String::new();
+        for ev in &eff_env {
+            let k = ev.key.trim();
+            if !k.is_empty()
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let escaped_val = ev.value.replace('\'', "'\\''");
+                env_prefix.push_str(&format!("{k}='{escaped_val}' "));
+            }
+        }
+        let full_shell_cmd = format!("{env_prefix}{login_cmd}");
+        let escaped_as = full_shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"Terminal\"\nactivate\ndo script \"{escaped_as}\"\nend tell"
+        );
+        let launched = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if launched {
+            Ok(format!(
+                "Opened Terminal with `{login_cmd}` — complete sign-in, then click Probe / Refresh Auth."
+            ))
+        } else {
+            Ok(format!(
+                "Run `{login_cmd}` in your terminal to sign in, then click Probe / Refresh Auth."
+            ))
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = eff_env;
         Ok(format!(
             "Run `{login_cmd}` in your terminal to sign in, then click Probe / Refresh Auth."
         ))
@@ -4813,9 +4960,19 @@ pub fn execute_external_byos_prompt_with_options(
 /// in parallel via `std::thread::scope` when at least one enabled BYOS provider is `Ready` and
 /// `GALER_OFFLINE_ACP` is not set. Any specialist whose provider is unavailable, offline, or fails
 /// falls back honestly to `"Rust Quant Engine · Deterministic"`.
+///
+/// Forwards linked per-specialist cancellation sub-handles from `cancel` so Stop (`■`) kills all 4
+/// subprocesses immediately, enforces a 25s per-specialist timeout, and streams live
+/// Executes all 4 `TradingAgents` specialists in parallel, strictly pinned to the user's chosen
+/// provider, model, reasoning effort, and fast/ultracode options when `selection` is provided.
+///
+/// NEVER round-robins across unchosen providers and NEVER substitutes a random model: if the
+/// user's chosen provider is disabled, offline, not `Ready`, or fails, every specialist falls back
+/// directly to honest `"Rust Quant Engine · Deterministic"`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_parallel_specialist_swarm(
+pub fn run_parallel_specialist_swarm_pinned_streaming(
     providers: &[ProviderInstance],
+    selection: Option<&SwarmModelSelection>,
     symbol: &str,
     timeframe: &str,
     goal: &str,
@@ -4824,23 +4981,48 @@ pub fn run_parallel_specialist_swarm(
     snapshot_path: Option<&str>,
     permission_mode: RuntimePermissionMode,
     cancel: Option<&TurnCancelHandle>,
+    tx: Option<&mpsc::Sender<TurnStreamEvent>>,
 ) -> Vec<SpecialistSwarmOutput> {
     let offline = std::env::var("GALER_OFFLINE_ACP").is_ok();
-    let ready_providers: Vec<&ProviderInstance> = if offline {
-        Vec::new()
-    } else {
-        providers
-            .iter()
-            .filter(|p| {
-                p.enabled
-                    && p.status == ProviderStatus::Ready
-                    && p.effective_binary()
-                        .is_some_and(|b| !b.is_empty() && b != "in-process")
-            })
-            .collect()
+    let is_provider_runnable = |p: &ProviderInstance| -> bool {
+        p.enabled
+            && p.status == ProviderStatus::Ready
+            && p.effective_binary()
+                .is_some_and(|b| !b.is_empty() && b != "in-process")
     };
 
-    if ready_providers.is_empty() || cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+    // Strict user-selection pinning: NEVER round-robin or jump to an unchosen provider!
+    let pinned_provider: Option<&ProviderInstance> = if offline {
+        None
+    } else if let Some(sel) = selection {
+        providers
+            .iter()
+            .find(|p| p.id == sel.provider_id && is_provider_runnable(p))
+    } else {
+        providers.iter().find(|p| is_provider_runnable(p))
+    };
+
+    if pinned_provider.is_none() || cancel.is_some_and(TurnCancelHandle::is_cancelled) {
+        if let Some(sender) = tx
+            && !cancel.is_some_and(TurnCancelHandle::is_cancelled)
+        {
+            for spec in &crate::trading_agents::SPECIALIST_SPECS {
+                let _ = sender.send(TurnStreamEvent::ToolStart {
+                    id: format!("swarm-{}", spec.id),
+                    name: spec.label.to_owned(),
+                    args: "Rust Quant Engine".to_owned(),
+                });
+                let _ = sender.send(TurnStreamEvent::ToolEnd {
+                    id: format!("swarm-{}", spec.id),
+                    name: spec.label.to_owned(),
+                    summary: "Rust Quant Engine · Deterministic".to_owned(),
+                    ok: true,
+                });
+            }
+            let _ = sender.send(TurnStreamEvent::Status(
+                "4/4 TradingAgents specialists synthesized (Rust Quant Engine)".to_owned(),
+            ));
+        }
         return crate::trading_agents::SPECIALIST_SPECS
             .iter()
             .map(|spec| SpecialistSwarmOutput {
@@ -4856,17 +5038,61 @@ pub fn run_parallel_specialist_swarm(
             .collect();
     }
 
-    let timeout = Duration::from_secs(20);
+    let Some(chosen_prov) = pinned_provider else {
+        return Vec::new();
+    };
+    let pinned_model_id = selection
+        .map(|s| s.model_id.trim())
+        .filter(|m| !m.is_empty())
+        .map_or_else(
+            || {
+                if chosen_prov.default_model_id.is_empty() {
+                    chosen_prov
+                        .models
+                        .first()
+                        .map_or_else(|| "default".to_owned(), |m| m.id.clone())
+                } else {
+                    chosen_prov.default_model_id.clone()
+                }
+            },
+            str::to_owned,
+        );
+    let pinned_effort = selection.map_or(ReasoningEffort::Medium, |s| s.effort);
+    let pinned_fast = selection.is_some_and(|s| s.fast_mode);
+    let pinned_tier = selection
+        .map(|s| s.service_tier.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Standard")
+        .to_owned();
+    let pinned_ultracode = selection.is_some_and(|s| s.ultracode);
+    let pinned_ctx = selection.and_then(|s| s.context_window_override.clone());
+
+    let timeout = Duration::from_secs(25);
+    let total_specs = crate::trading_agents::SPECIALIST_SPECS.len();
+    let completed_count = Arc::new(AtomicUsize::new(0));
+
+    // Pre-register all 4 specialist ToolStart cards pinned to the user's exact chosen model.
+    for spec in &crate::trading_agents::SPECIALIST_SPECS {
+        if let Some(sender) = tx {
+            let _ = sender.send(TurnStreamEvent::ToolStart {
+                id: format!("swarm-{}", spec.id),
+                name: spec.label.to_owned(),
+                args: format!("{} ({pinned_model_id})", chosen_prov.label),
+            });
+        }
+    }
+
+    if let Some(sender) = tx {
+        let _ = sender.send(TurnStreamEvent::Status(format!(
+            "Running {total_specs} TradingAgents specialists on {} ({pinned_model_id})…",
+            chosen_prov.label
+        )));
+    }
+
     std::thread::scope(|scope| {
         let handles: Vec<_> = crate::trading_agents::SPECIALIST_SPECS
             .iter()
-            .enumerate()
-            .map(|(idx, spec)| {
-                let chosen = ready_providers
-                    .iter()
-                    .copied()
-                    .find(|p| provider_driver_family(&p.id) == spec.provider_hint)
-                    .or_else(|| ready_providers.get(idx % ready_providers.len()).copied());
+            .map(|spec| {
                 let prompt = crate::trading_agents::build_specialist_prompt(
                     spec,
                     symbol,
@@ -4877,69 +5103,105 @@ pub fn run_parallel_specialist_swarm(
                     snapshot_path,
                 );
                 let snapshot_owned = snapshot_path.map(str::to_owned);
+                let spec_cancel = cancel.map(TurnCancelHandle::child_handle);
+                let tx_cloned = tx.cloned();
+                let done_counter = Arc::clone(&completed_count);
+                let model_id = pinned_model_id.clone();
+                let service_tier = pinned_tier.clone();
+                let context_window_override = pinned_ctx.clone();
                 scope.spawn(move || {
                     let started = Instant::now();
-                    let Some(prov) = chosen else {
-                        return SpecialistSwarmOutput {
-                            spec_id: spec.id.to_owned(),
-                            label: spec.label.to_owned(),
-                            text: String::new(),
-                            provider_id: "rust-quant-engine".to_owned(),
-                            model_id: "deterministic".to_owned(),
-                            model_badge: "Rust Quant Engine · Deterministic".to_owned(),
-                            used_external_llm: false,
-                            elapsed_ms: 0,
-                        };
-                    };
-                    let model_id = if prov.default_model_id.is_empty() {
-                        prov.models
-                            .first()
-                            .map_or_else(|| "default".to_owned(), |m| m.id.clone())
-                    } else {
-                        prov.default_model_id.clone()
-                    };
                     let opts = ByosPromptOptions {
                         model_id: model_id.clone(),
-                        effort: ReasoningEffort::Medium,
+                        effort: pinned_effort,
                         permission_mode: if permission_mode == RuntimePermissionMode::PlanOnly {
                             RuntimePermissionMode::PlanOnly
                         } else {
                             RuntimePermissionMode::ApprovalRequired
                         },
-                        fast_mode: false,
-                        service_tier: "Standard".to_owned(),
-                        ultracode: false,
-                        context_window_override: None,
+                        fast_mode: pinned_fast,
+                        service_tier,
+                        ultracode: pinned_ultracode,
+                        context_window_override,
                         resume_session_id: None,
                         snapshot_image_path: snapshot_owned,
                     };
-                    match execute_external_byos_prompt_streaming_inner(
-                        prov,
+                    let outcome = execute_external_byos_prompt_streaming_inner(
+                        chosen_prov,
                         &opts,
                         &prompt,
                         evidence_block,
                         false,
                         timeout,
-                        cancel,
+                        spec_cancel.as_ref(),
                         |_| {},
-                    ) {
+                    );
+                    let elapsed_ms =
+                        started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    let done = done_counter.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    match outcome {
                         ByosStreamOutcome::Completed(res) if !res.text.trim().is_empty() => {
-                            let elapsed_ms =
-                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            if let Some(ref sender) = tx_cloned {
+                                let _ = sender.send(TurnStreamEvent::ToolEnd {
+                                    id: format!("swarm-{}", spec.id),
+                                    name: spec.label.to_owned(),
+                                    summary: format!(
+                                        "{} · {} · {:.1}s",
+                                        chosen_prov.label,
+                                        model_id,
+                                        (elapsed_ms as f64) / 1000.0
+                                    ),
+                                    ok: true,
+                                });
+                                let _ = sender.send(TurnStreamEvent::Status(format!(
+                                    "Swarm specialists: {done}/{total_specs} complete ({})",
+                                    spec.label
+                                )));
+                            }
                             SpecialistSwarmOutput {
                                 spec_id: spec.id.to_owned(),
                                 label: spec.label.to_owned(),
                                 text: res.text,
-                                provider_id: prov.id.clone(),
+                                provider_id: chosen_prov.id.clone(),
                                 model_id: model_id.clone(),
-                                model_badge: format!("{} · {}", prov.label, model_id),
+                                model_badge: format!("{} · {}", chosen_prov.label, model_id),
                                 used_external_llm: true,
                                 elapsed_ms,
                             }
                         }
+                        ByosStreamOutcome::Cancelled => {
+                            if let Some(ref sender) = tx_cloned {
+                                let _ = sender.send(TurnStreamEvent::ToolEnd {
+                                    id: format!("swarm-{}", spec.id),
+                                    name: spec.label.to_owned(),
+                                    summary: "Cancelled".to_owned(),
+                                    ok: false,
+                                });
+                            }
+                            SpecialistSwarmOutput {
+                                spec_id: spec.id.to_owned(),
+                                label: spec.label.to_owned(),
+                                text: String::new(),
+                                provider_id: "rust-quant-engine".to_owned(),
+                                model_id: "deterministic".to_owned(),
+                                model_badge: "Rust Quant Engine · Deterministic".to_owned(),
+                                used_external_llm: false,
+                                elapsed_ms,
+                            }
+                        }
                         _ => {
-                            let elapsed_ms =
-                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            if let Some(ref sender) = tx_cloned {
+                                let _ = sender.send(TurnStreamEvent::ToolEnd {
+                                    id: format!("swarm-{}", spec.id),
+                                    name: spec.label.to_owned(),
+                                    summary: "Rust Quant Engine fallback".to_owned(),
+                                    ok: true,
+                                });
+                                let _ = sender.send(TurnStreamEvent::Status(format!(
+                                    "Swarm specialists: {done}/{total_specs} complete ({})",
+                                    spec.label
+                                )));
+                            }
                             SpecialistSwarmOutput {
                                 spec_id: spec.id.to_owned(),
                                 label: spec.label.to_owned(),
@@ -4977,6 +5239,65 @@ pub fn run_parallel_specialist_swarm(
             })
             .collect()
     })
+}
+
+/// [`TurnStreamEvent`] progress (`Status`, `ToolStart`, `ToolEnd`) when `tx` is provided.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_specialist_swarm_streaming(
+    providers: &[ProviderInstance],
+    symbol: &str,
+    timeframe: &str,
+    goal: &str,
+    evidence_block: &str,
+    prior_lessons: Option<&str>,
+    snapshot_path: Option<&str>,
+    permission_mode: RuntimePermissionMode,
+    cancel: Option<&TurnCancelHandle>,
+    tx: Option<&mpsc::Sender<TurnStreamEvent>>,
+) -> Vec<SpecialistSwarmOutput> {
+    run_parallel_specialist_swarm_pinned_streaming(
+        providers,
+        None,
+        symbol,
+        timeframe,
+        goal,
+        evidence_block,
+        prior_lessons,
+        snapshot_path,
+        permission_mode,
+        cancel,
+        tx,
+    )
+}
+
+/// Executes all 4 `TradingAgents` specialists from [`crate::trading_agents::SPECIALIST_SPECS`]
+/// in parallel via `std::thread::scope` when at least one enabled BYOS provider is `Ready` and
+/// `GALER_OFFLINE_ACP` is not set. Any specialist whose provider is unavailable, offline, or fails
+/// falls back honestly to `"Rust Quant Engine · Deterministic"`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_parallel_specialist_swarm(
+    providers: &[ProviderInstance],
+    symbol: &str,
+    timeframe: &str,
+    goal: &str,
+    evidence_block: &str,
+    prior_lessons: Option<&str>,
+    snapshot_path: Option<&str>,
+    permission_mode: RuntimePermissionMode,
+    cancel: Option<&TurnCancelHandle>,
+) -> Vec<SpecialistSwarmOutput> {
+    run_parallel_specialist_swarm_streaming(
+        providers,
+        symbol,
+        timeframe,
+        goal,
+        evidence_block,
+        prior_lessons,
+        snapshot_path,
+        permission_mode,
+        cancel,
+        None,
+    )
 }
 
 /// Executes a live external BYOS local CLI or stdio ACP subprocess turn with default options.
@@ -6260,8 +6581,15 @@ impl AgentOrchestrator {
     /// updating `status`, `resolved_path`, `auth_detail`, and model lists for built-in providers while
     /// preserving any custom/registry ACP agents, custom models, user overrides, and favorites.
     pub fn refresh_local_providers(&mut self) {
-        self.providers.retain(|p| p.id != "galer-builtin");
         let discovered = discover_provider_instances();
+        self.apply_discovered_local_providers(discovered);
+    }
+
+    /// Merges a pre-discovered list of local BYOS providers (computed off-thread via
+    /// [`discover_provider_instances`]) into `self.providers` without doing any filesystem or
+    /// `PATH` scanning on the UI thread.
+    pub fn apply_discovered_local_providers(&mut self, discovered: Vec<ProviderInstance>) {
+        self.providers.retain(|p| p.id != "galer-builtin");
         for fresh in discovered {
             if let Some(existing) = self.providers.iter_mut().find(|p| p.id == fresh.id) {
                 existing.label = fresh.label;
@@ -6522,14 +6850,23 @@ impl AgentOrchestrator {
             };
         let trimmed = resolved_prompt.trim();
 
-        if let Some(goal) = trimmed.strip_prefix("/swarm") {
-            let g = goal.trim();
+        if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/swarm"))
+            && trimmed
+                .as_bytes()
+                .get(6)
+                .is_none_or(u8::is_ascii_whitespace)
+        {
+            let g = trimmed.get(6..).unwrap_or("").trim();
             let goal_txt = if g.is_empty() {
                 "Analyze active chart structure, live NBBO depth, and risk-checked paper route"
             } else {
                 g
             };
-            return AsyncPromptPrep::Immediate(self.spawn_swarm(acp, engine, session_id, goal_txt));
+            return AsyncPromptPrep::BackgroundSwarm(Box::new(self.begin_async_swarm(
+                acp, engine, session_id, goal_txt,
+            )));
         }
 
         let (
@@ -7224,6 +7561,7 @@ impl AgentOrchestrator {
             && t.status == ThreadStatus::Working
         {
             t.status = ThreadStatus::Idle;
+            t.active_subagent_status = None;
         }
         true
     }
@@ -7244,6 +7582,7 @@ impl AgentOrchestrator {
             && t.status == ThreadStatus::Working
         {
             t.status = ThreadStatus::Idle;
+            t.active_subagent_status = None;
         }
         matching_ids
     }
@@ -7792,6 +8131,10 @@ impl AgentOrchestrator {
                 let outcome = Self::run_background_prompt_job(job);
                 self.finish_async_prompt_with_engine(engine, outcome).0
             }
+            AsyncPromptPrep::BackgroundSwarm(job) => {
+                let outcome = Self::run_background_swarm_job(*job);
+                self.finish_async_swarm_with_engine(engine, outcome)
+            }
         }
     }
 
@@ -7895,107 +8238,315 @@ impl AgentOrchestrator {
         }
     }
 
-    /// Spawns a real 4-worker parallel `TradingAgents` Swarm + 4-stage Workflows Inbox Run on the
-    /// active chart symbol, grounded 100% in live technical indicators, real Pine v6 backtest KPIs,
-    /// real consolidated NBBO, ATR-sized position quantity (`committee.sized_units`), and a live
-    /// `capture_chart_snapshot` artifact!
-    pub fn spawn_swarm(
+    /// Prepares a 4-worker parallel `TradingAgents` swarm turn in <5ms on the UI thread with
+    /// ZERO external CLI subprocesses and ZERO network I/O.
+    ///
+    /// Immediately appends the user `/swarm` message to the active thread, marks the thread
+    /// `ThreadStatus::Working`, registers a cancellable [`TurnCancelHandle`] for Stop (`■`),
+    /// computes fast local `TradingAgents` committee & live technicals, settles/recalls
+    /// `DecisionMemory`, and returns a `Send + 'static` [`AsyncSwarmJob`] ready for
+    /// [`AgentOrchestrator::run_background_swarm_job_streaming`].
+    pub fn begin_async_swarm(
         &mut self,
         _acp: &mut AcpAgent,
         engine: &mut GalerEngine,
         _session_id: &str,
         goal: &str,
-    ) -> String {
-        let started = Instant::now();
-        let active_perm = self
-            .active_thread()
-            .map_or(RuntimePermissionMode::ApprovalRequired, |t| t.permission_mode);
+    ) -> AsyncSwarmJob {
+        let started_at = Instant::now();
+        let trimmed_raw = goal.trim();
+        let goal_effective = if trimmed_raw.is_empty() {
+            "Analyze active chart structure, live NBBO depth, and risk-checked paper route"
+        } else if trimmed_raw
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/swarm"))
+            && trimmed_raw
+                .as_bytes()
+                .get(6)
+                .is_none_or(u8::is_ascii_whitespace)
+        {
+            let rest = trimmed_raw.get(6..).unwrap_or("").trim();
+            if rest.is_empty() {
+                "Analyze active chart structure, live NBBO depth, and risk-checked paper route"
+            } else {
+                rest
+            }
+        } else {
+            trimmed_raw
+        };
+        let user_display = format!("/swarm {goal_effective}");
+
+        let (thread_id, active_perm, selection) = match self.active_thread() {
+            Some(t) => (
+                t.id.clone(),
+                t.permission_mode,
+                SwarmModelSelection {
+                    provider_id: t.provider_id.clone(),
+                    model_id: t.model_id.clone(),
+                    effort: t.effort,
+                    fast_mode: t.fast_mode,
+                    service_tier: if t.service_tier.is_empty() {
+                        "Standard".to_owned()
+                    } else {
+                        t.service_tier.clone()
+                    },
+                    ultracode: t.ultracode,
+                    context_window_override: t.context_window_override.clone(),
+                },
+            ),
+            None => {
+                let (def_pid, def_mid, _) = preferred_default_provider(&self.providers);
+                (
+                    self.active_thread_id.clone(),
+                    RuntimePermissionMode::ApprovalRequired,
+                    SwarmModelSelection {
+                        provider_id: def_pid,
+                        model_id: def_mid,
+                        effort: ReasoningEffort::High,
+                        fast_mode: false,
+                        service_tier: "Standard".to_owned(),
+                        ultracode: false,
+                        context_window_override: None,
+                    },
+                )
+            }
+        };
+
+        if let Some(t) = self.active_thread_mut() {
+            t.entries.push(RichTurnEntry {
+                role: "You".to_owned(),
+                text: user_display,
+                thinking: None,
+                tool_calls: Vec::new(),
+                model_badge: String::new(),
+                elapsed_ms: 0,
+                child_swarm_summary: None,
+                quiz: None,
+            });
+            t.status = ThreadStatus::Working;
+            t.active_subagent_status = Some("Running 4 TradingAgents specialists…".to_owned());
+        }
+
         let committee =
-            crate::trading_agents::run_trading_agents_committee(engine, goal, active_perm);
+            crate::trading_agents::run_trading_agents_committee(engine, goal_effective, active_perm);
         let tech = compute_live_technicals(engine);
-        let sym = tech.sym.clone();
-        let sym_short = tech.sym_short.clone();
-        let tf = tech.timeframe.clone();
+        let symbol = tech.sym.clone();
+        let symbol_short = tech.sym_short.clone();
+        let timeframe = tech.timeframe.clone();
         let latest_bar_ms = engine
             .active_series()
             .ok()
             .and_then(|s| s.iter().last().map(|b| b.time_ms))
             .unwrap_or(0);
         if tech.close > 0.0 {
-            let _ = self.settle_decision_memory(&sym, tech.close);
+            let _ = self.settle_decision_memory(&symbol, tech.close);
         }
-        let prior_lessons = self.recall_decision_lessons(&sym, 3);
+        let prior_lessons = self.recall_decision_lessons(&symbol, 3);
         let _ = self.record_decision_from_committee(
-            &sym,
-            &tf,
+            &symbol,
+            &timeframe,
             tech.close,
             latest_bar_ms,
             &committee,
         );
         let snapshot_path = self.latest_rendered_snapshot_path();
-        let specialist_outputs = run_parallel_specialist_swarm(
-            &self.providers,
-            &sym,
-            &tf,
-            goal,
-            &committee.evidence_block,
-            prior_lessons.as_deref(),
-            snapshot_path.as_deref(),
+
+        self.next_seq = self.next_seq.saturating_add(1);
+        let turn_id = self.next_seq;
+        let cancel_handle = TurnCancelHandle::new(turn_id);
+        self.active_turns
+            .insert(turn_id, (thread_id.clone(), cancel_handle.clone()));
+
+        AsyncSwarmJob {
+            turn_id,
+            thread_id,
+            cancel_handle,
+            goal: goal_effective.to_owned(),
+            symbol,
+            symbol_short,
+            timeframe,
+            committee,
+            tech,
+            providers: self.providers.clone(),
+            selection,
+            prior_lessons,
+            snapshot_path,
             active_perm,
-            None,
+            started_at,
+        }
+    }
+
+    /// Executes an [`AsyncSwarmJob`] completely off-thread with zero `&self` or `&mut GalerEngine`
+    /// borrows, emitting live [`TurnStreamEvent`] (`Status`, `ToolStart`, `ToolEnd`) progress over
+    /// `tx` as each of the 4 `TradingAgents` specialists runs and supporting instant Stop (`■`)
+    /// cancellation via `job.cancel_handle`.
+    pub fn run_background_swarm_job_streaming(
+        job: AsyncSwarmJob,
+        tx: mpsc::Sender<TurnStreamEvent>,
+    ) -> BgSwarmOutcome {
+        if job.cancel_handle.is_cancelled() {
+            let elapsed_ms = job
+                .started_at
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            return BgSwarmOutcome {
+                turn_id: job.turn_id,
+                thread_id: job.thread_id,
+                state: BgTurnState::Cancelled,
+                goal: job.goal,
+                symbol: job.symbol,
+                symbol_short: job.symbol_short,
+                timeframe: job.timeframe,
+                committee: job.committee,
+                tech: job.tech,
+                selection: job.selection,
+                active_perm: job.active_perm,
+                specialist_outputs: Vec::new(),
+                elapsed_ms,
+            };
+        }
+
+        let _ = tx.send(TurnStreamEvent::Status(format!(
+            "Running 4 TradingAgents specialists on {} ({})…",
+            job.symbol_short, job.timeframe
+        )));
+
+        let specialist_outputs = run_parallel_specialist_swarm_pinned_streaming(
+            &job.providers,
+            Some(&job.selection),
+            &job.symbol,
+            &job.timeframe,
+            &job.goal,
+            &job.committee.evidence_block,
+            job.prior_lessons.as_deref(),
+            job.snapshot_path.as_deref(),
+            job.active_perm,
+            Some(&job.cancel_handle),
+            Some(&tx),
         );
-        let find_spec = |id: &str| -> Option<&SpecialistSwarmOutput> {
-            specialist_outputs.iter().find(|s| s.spec_id == id)
-        };
-        let sp_quant = find_spec("quant");
-        let sp_macro = find_spec("macro-liquidity");
-        let sp_debate = find_spec("thesis-review");
-        let sp_risk = find_spec("risk");
+
+        let elapsed_ms = job
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+
+        if job.cancel_handle.is_cancelled() {
+            return BgSwarmOutcome {
+                turn_id: job.turn_id,
+                thread_id: job.thread_id,
+                state: BgTurnState::Cancelled,
+                goal: job.goal,
+                symbol: job.symbol,
+                symbol_short: job.symbol_short,
+                timeframe: job.timeframe,
+                committee: job.committee,
+                tech: job.tech,
+                selection: job.selection,
+                active_perm: job.active_perm,
+                specialist_outputs: Vec::new(),
+                elapsed_ms,
+            };
+        }
+
         let live_llm_count = specialist_outputs
             .iter()
             .filter(|s| s.used_external_llm)
             .count();
+        let state = if live_llm_count > 0 {
+            BgTurnState::Completed
+        } else {
+            BgTurnState::Fallback
+        };
+        let _ = tx.send(TurnStreamEvent::Status(format!(
+            "Synthesizing swarm consensus ({live_llm_count}/4 live LLM)…"
+        )));
 
-        // Automatically mark key Resistance & Support pivot levels on chart when not in Plan-Only!
-        let mut swarm_chart_marked = false;
-        if active_perm != RuntimePermissionMode::PlanOnly {
-            let sr_calls = [
-                crate::tools::AgentToolCall {
-                    tool: "draw_horizontal_line".to_owned(),
-                    args: json!({
-                        "price": committee.resistance_price,
-                        "label": format!("Swarm Res ({:.2})", committee.resistance_price),
-                        "colorHex": 0x00F9_5F6B_u64,
-                    }),
-                },
-                crate::tools::AgentToolCall {
-                    tool: "draw_horizontal_line".to_owned(),
-                    args: json!({
-                        "price": committee.support_price,
-                        "label": format!("Swarm Sup ({:.2})", committee.support_price),
-                        "colorHex": 0x0022_AB94_u64,
-                    }),
-                },
-            ];
-            for call in &sr_calls {
-                let res = crate::tools::execute_tool_call(engine, call, active_perm);
-                if res.drawings_mutated {
-                    swarm_chart_marked = true;
+        BgSwarmOutcome {
+            turn_id: job.turn_id,
+            thread_id: job.thread_id,
+            state,
+            goal: job.goal,
+            symbol: job.symbol,
+            symbol_short: job.symbol_short,
+            timeframe: job.timeframe,
+            committee: job.committee,
+            tech: job.tech,
+            selection: job.selection,
+            active_perm: job.active_perm,
+            specialist_outputs,
+            elapsed_ms,
+        }
+    }
+
+    /// Executes an [`AsyncSwarmJob`] off-thread without a streaming subscriber.
+    pub fn run_background_swarm_job(job: AsyncSwarmJob) -> BgSwarmOutcome {
+        let (tx, _rx) = mpsc::channel();
+        Self::run_background_swarm_job_streaming(job, tx)
+    }
+
+    /// Commits a completed [`BgSwarmOutcome`] onto the orchestrator and [`GalerEngine`]:
+    /// discards cleanly with zero mutations if cancelled, otherwise creates the 4 specialist
+    /// worker threads, 4-stage Workflows Inbox run & decision card, live chart S/R pivot lines,
+    /// chart snapshot artifact, and coordinator reply.
+    pub fn finish_async_swarm_with_engine(
+        &mut self,
+        engine: &mut GalerEngine,
+        outcome: BgSwarmOutcome,
+    ) -> String {
+        self.active_turns.remove(&outcome.turn_id);
+        if outcome.is_cancelled() || self.is_turn_cancelled(outcome.turn_id) {
+            let still_working_other = self
+                .active_turns
+                .values()
+                .any(|(tid, _)| tid == &outcome.thread_id);
+            if !still_working_other
+                && let Some(t) = self.threads.iter_mut().find(|t| t.id == outcome.thread_id)
+                && t.status == ThreadStatus::Working
+            {
+                t.status = ThreadStatus::Idle;
+                t.active_subagent_status = None;
+            }
+            return "Cancelled in-flight swarm".to_owned();
+        }
+
+        let BgSwarmOutcome {
+            thread_id: parent_thr,
+            goal,
+            symbol: sym,
+            symbol_short: sym_short,
+            timeframe: tf,
+            committee,
+            tech,
+            selection,
+            active_perm,
+            mut specialist_outputs,
+            elapsed_ms,
+            ..
+        } = outcome;
+        let goal = goal.as_str();
+
+        // Extract any optional ```galer-tools``` blocks from specialist LLM replies and strip raw
+        // fenced JSON from displayed specialist commentary in all permission modes.
+        let mut specialist_extracted_tools: Vec<(String, crate::tools::AgentToolCall)> = Vec::new();
+        for spec in &mut specialist_outputs {
+            if !spec.text.trim().is_empty() {
+                let (cleaned, parsed_calls) =
+                    crate::tools::extract_tool_calls_from_reply(&spec.text);
+                if !parsed_calls.is_empty() {
+                    spec.text = cleaned;
+                    for call in parsed_calls {
+                        specialist_extracted_tools.push((spec.label.clone(), call));
+                    }
                 }
             }
         }
 
-        // Capture a chart snapshot descriptor after marking levels so Layer 3 renders visual proof!
-        let snap_res = crate::tools::execute_tool_call(
-            engine,
-            &crate::tools::AgentToolCall {
-                tool: "capture_chart_snapshot".to_owned(),
-                args: json!({
-                    "reason": format!("TradingAgents 4-worker swarm snapshot: {goal}"),
-                }),
-            },
-            active_perm,
-        );
+        let live_llm_count = specialist_outputs
+            .iter()
+            .filter(|s| s.used_external_llm)
+            .count();
 
         // Respect Risk Gate VETO and directional verdict (BUY/OVERWEIGHT vs SELL/UNDERWEIGHT vs HOLD).
         // NEVER hardcode `"side": "buy"`, NEVER overwrite VETO with `"PASS"`, and NEVER substitute 0.5 qty.
@@ -8068,6 +8619,114 @@ impl AgentOrchestrator {
             (Some(sl), Some(tp)) => format!("SL ${} / TP ${}", format_px(sl), format_px(tp)),
             _ => "Flat (no active bracket)".to_owned(),
         };
+
+        // Full Predictive TradingView Auto-Tooling Suite (strictly skipped in PlanOnly mode):
+        // 1. Clean only prior `"Swarm "` drawings on active symbol (never touching user drawings).
+        // 2. Plot deterministic predictive overlays (forward +12b trendline, S/R, auto Fib, OB/FVG,
+        //    3-point Long/Short projection + target price label, and confirmation indicators).
+        // 3. Execute strictly allowlisted specialist LLM chart tools (rejecting router:* / orders).
+        let mut auto_tool_calls: Vec<TurnToolCall> = Vec::new();
+        let mut plotted_drawings_count = 0_usize;
+        let mut attached_indicators_count = 0_usize;
+        let mut removed_stale_count = 0_usize;
+        if active_perm != RuntimePermissionMode::PlanOnly {
+            removed_stale_count = crate::tools::remove_stale_swarm_drawings(engine);
+
+            let predictive_calls = crate::tools::plan_swarm_predictive_tools(
+                engine,
+                &committee,
+                &tech,
+                goal,
+                vwap,
+                planned_sl,
+                planned_tp,
+                order_side,
+                is_veto,
+            );
+            for call in &predictive_calls {
+                let mut res = crate::tools::execute_tool_call(engine, call, active_perm);
+                res.tool_call.agent_role = Some("Swarm Auto-Tooling".to_owned());
+                if res.drawings_mutated {
+                    plotted_drawings_count = plotted_drawings_count.saturating_add(1);
+                } else if call.tool == "add_indicator" && res.tool_call.status == "completed" {
+                    attached_indicators_count = attached_indicators_count.saturating_add(1);
+                }
+                auto_tool_calls.push(res.tool_call);
+            }
+
+            let mut specialist_executed = 0_usize;
+            const MAX_SPECIALIST_EXTRA_TOOLS: usize = 6;
+            for (spec_label, raw_call) in &specialist_extracted_tools {
+                if let Some(safe_call) =
+                    crate::tools::sanitize_swarm_specialist_tool_call(raw_call)
+                {
+                    if specialist_executed >= MAX_SPECIALIST_EXTRA_TOOLS {
+                        continue;
+                    }
+                    if safe_call.tool == "add_indicator"
+                        && let Some(slug) = safe_call.args.get("slug").and_then(Value::as_str)
+                        && engine
+                            .workspace
+                            .active_cell()
+                            .is_some_and(|c| c.indicators.iter().any(|s| s == slug))
+                    {
+                        continue;
+                    }
+                    let mut res =
+                        crate::tools::execute_tool_call(engine, &safe_call, active_perm);
+                    res.tool_call.agent_role = Some(spec_label.clone());
+                    if res.drawings_mutated {
+                        plotted_drawings_count = plotted_drawings_count.saturating_add(1);
+                    } else if safe_call.tool == "add_indicator"
+                        && res.tool_call.status == "completed"
+                    {
+                        attached_indicators_count = attached_indicators_count.saturating_add(1);
+                    }
+                    auto_tool_calls.push(res.tool_call);
+                    specialist_executed = specialist_executed.saturating_add(1);
+                } else {
+                    let mut blocked_tc = TurnToolCall::simple(
+                        format!("Blocked Unsafe Specialist Tool · {}", raw_call.tool),
+                        raw_call.tool.clone(),
+                        "blocked",
+                        format!(
+                            "Rejected `{}` from {spec_label} (swarm allowlist permits chart analysis only)",
+                            raw_call.tool
+                        ),
+                    );
+                    blocked_tc.tool_name = raw_call.tool.clone();
+                    blocked_tc.category = ToolCategory::Control;
+                    blocked_tc.agent_role = Some(spec_label.clone());
+                    blocked_tc.args_json = raw_call.args.clone();
+                    blocked_tc.key_metrics = vec![
+                        ToolMetricBadge::new("Gate", "REJECTED", "negative"),
+                        ToolMetricBadge::new("Policy", "Chart-Only Allowlist", "warn"),
+                    ];
+                    auto_tool_calls.push(blocked_tc);
+                }
+            }
+        }
+
+        // Capture a chart snapshot descriptor AFTER all drawings & indicators are applied so
+        // the inline snapshot card renders the complete predictive TradingView overlay!
+        let snap_res = crate::tools::execute_tool_call(
+            engine,
+            &crate::tools::AgentToolCall {
+                tool: "capture_chart_snapshot".to_owned(),
+                args: json!({
+                    "reason": format!("TradingAgents 4-worker predictive swarm snapshot: {goal}"),
+                }),
+            },
+            active_perm,
+        );
+
+        let find_spec = |id: &str| -> Option<&SpecialistSwarmOutput> {
+            specialist_outputs.iter().find(|s| s.spec_id == id)
+        };
+        let sp_quant = find_spec("quant");
+        let sp_macro = find_spec("macro-liquidity");
+        let sp_debate = find_spec("thesis-review");
+        let sp_risk = find_spec("risk");
 
         let bt_val = engine.dispatch("quant:backtest", json!({})).ok();
         let bt = parse_backtest_result(bt_val.as_ref());
@@ -8175,12 +8834,10 @@ impl AgentOrchestrator {
         );
 
         let run_id = self.alloc_id("run");
-        let parent_thr = self.active_thread_id.clone();
         let t_quant = self.alloc_id("thr");
         let t_macro = self.alloc_id("thr");
         let t_debate = self.alloc_id("thr");
         let t_risk = self.alloc_id("thr");
-        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         // 1. Worker 1: Quant Research
         let mut quant_tc = TurnToolCall::simple(
@@ -8213,6 +8870,7 @@ impl AgentOrchestrator {
         let quant_prov = sp_quant.map_or("rust-quant-engine", |s| s.provider_id.as_str());
         let quant_model = sp_quant.map_or("deterministic", |s| s.model_id.as_str());
         let quant_badge = sp_quant.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let quant_live = sp_quant.is_some_and(|s| s.used_external_llm);
         let quant_llm_note = sp_quant
             .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
             .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
@@ -8223,9 +8881,9 @@ impl AgentOrchestrator {
             role: "Quant Research".to_owned(),
             provider_id: quant_prov.to_owned(),
             model_id: quant_model.to_owned(),
-            effort: ReasoningEffort::High,
+            effort: if quant_live { selection.effort } else { ReasoningEffort::High },
             permission_mode: RuntimePermissionMode::PlanOnly,
-            fast_mode: false,
+            fast_mode: quant_live && selection.fast_mode,
             status: ThreadStatus::Completed,
             parent_thread_id: Some(parent_thr.clone()),
             entries: vec![RichTurnEntry {
@@ -8250,9 +8908,9 @@ impl AgentOrchestrator {
             }],
             pending_approval: None,
             queued_prompts: Vec::new(),
-            service_tier: "Standard".to_owned(),
-            ultracode: false,
-            context_window_override: None,
+            service_tier: if quant_live { selection.service_tier.clone() } else { "Standard".to_owned() },
+            ultracode: quant_live && selection.ultracode,
+            context_window_override: if quant_live { selection.context_window_override.clone() } else { None },
             active_subagent_status: None,
             native_session_id: None,
             token_usage: None,
@@ -8282,6 +8940,7 @@ impl AgentOrchestrator {
         let macro_prov = sp_macro.map_or("rust-quant-engine", |s| s.provider_id.as_str());
         let macro_model = sp_macro.map_or("deterministic", |s| s.model_id.as_str());
         let macro_badge = sp_macro.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let macro_live = sp_macro.is_some_and(|s| s.used_external_llm);
         let macro_llm_note = sp_macro
             .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
             .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
@@ -8292,9 +8951,9 @@ impl AgentOrchestrator {
             role: "Macro & Liquidity".to_owned(),
             provider_id: macro_prov.to_owned(),
             model_id: macro_model.to_owned(),
-            effort: ReasoningEffort::High,
+            effort: if macro_live { selection.effort } else { ReasoningEffort::High },
             permission_mode: RuntimePermissionMode::PlanOnly,
-            fast_mode: false,
+            fast_mode: macro_live && selection.fast_mode,
             status: ThreadStatus::Completed,
             parent_thread_id: Some(parent_thr.clone()),
             entries: vec![RichTurnEntry {
@@ -8318,9 +8977,9 @@ impl AgentOrchestrator {
             }],
             pending_approval: None,
             queued_prompts: Vec::new(),
-            service_tier: "Standard".to_owned(),
-            ultracode: false,
-            context_window_override: None,
+            service_tier: if macro_live { selection.service_tier.clone() } else { "Standard".to_owned() },
+            ultracode: macro_live && selection.ultracode,
+            context_window_override: if macro_live { selection.context_window_override.clone() } else { None },
             active_subagent_status: None,
             native_session_id: None,
             token_usage: None,
@@ -8348,6 +9007,7 @@ impl AgentOrchestrator {
         let debate_prov = sp_debate.map_or("rust-quant-engine", |s| s.provider_id.as_str());
         let debate_model = sp_debate.map_or("deterministic", |s| s.model_id.as_str());
         let debate_badge = sp_debate.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let debate_live = sp_debate.is_some_and(|s| s.used_external_llm);
         let debate_llm_note = sp_debate
             .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
             .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
@@ -8358,9 +9018,9 @@ impl AgentOrchestrator {
             role: "Bull vs Bear · Devil's Advocate".to_owned(),
             provider_id: debate_prov.to_owned(),
             model_id: debate_model.to_owned(),
-            effort: ReasoningEffort::XHigh,
+            effort: if debate_live { selection.effort } else { ReasoningEffort::XHigh },
             permission_mode: RuntimePermissionMode::PlanOnly,
-            fast_mode: false,
+            fast_mode: debate_live && selection.fast_mode,
             status: ThreadStatus::Completed,
             parent_thread_id: Some(parent_thr.clone()),
             entries: vec![RichTurnEntry {
@@ -8382,9 +9042,9 @@ impl AgentOrchestrator {
             }],
             pending_approval: None,
             queued_prompts: Vec::new(),
-            service_tier: "Standard".to_owned(),
-            ultracode: false,
-            context_window_override: None,
+            service_tier: if debate_live { selection.service_tier.clone() } else { "Standard".to_owned() },
+            ultracode: debate_live && selection.ultracode,
+            context_window_override: if debate_live { selection.context_window_override.clone() } else { None },
             active_subagent_status: None,
             native_session_id: None,
             token_usage: None,
@@ -8412,6 +9072,7 @@ impl AgentOrchestrator {
         let risk_prov = sp_risk.map_or("rust-quant-engine", |s| s.provider_id.as_str());
         let risk_model = sp_risk.map_or("deterministic", |s| s.model_id.as_str());
         let risk_badge = sp_risk.map_or("Rust Quant Engine · Deterministic", |s| s.model_badge.as_str());
+        let risk_live = sp_risk.is_some_and(|s| s.used_external_llm);
         let risk_llm_note = sp_risk
             .filter(|s| s.used_external_llm && !s.text.trim().is_empty())
             .map(|s| format!("\n\nSpecialist LLM Commentary ({}):\n{}", s.model_badge, s.text.trim()))
@@ -8422,9 +9083,9 @@ impl AgentOrchestrator {
             role: "Risk & Sizing Guard".to_owned(),
             provider_id: risk_prov.to_owned(),
             model_id: risk_model.to_owned(),
-            effort: ReasoningEffort::Medium,
+            effort: if risk_live { selection.effort } else { ReasoningEffort::Medium },
             permission_mode: RuntimePermissionMode::PlanOnly,
-            fast_mode: false,
+            fast_mode: risk_live && selection.fast_mode,
             status: ThreadStatus::Completed,
             parent_thread_id: Some(parent_thr.clone()),
             entries: vec![RichTurnEntry {
@@ -8446,9 +9107,9 @@ impl AgentOrchestrator {
             }],
             pending_approval: None,
             queued_prompts: Vec::new(),
-            service_tier: "Standard".to_owned(),
-            ultracode: false,
-            context_window_override: None,
+            service_tier: if risk_live { selection.service_tier.clone() } else { "Standard".to_owned() },
+            ultracode: risk_live && selection.ultracode,
+            context_window_override: if risk_live { selection.context_window_override.clone() } else { None },
             active_subagent_status: None,
             native_session_id: None,
             token_usage: None,
@@ -8512,6 +9173,40 @@ impl AgentOrchestrator {
             format!("Swarm Verdict HOLD · Stay Flat on {sym_short}")
         };
 
+        let parallel_prov = if quant_live {
+            quant_prov
+        } else if macro_live {
+            macro_prov
+        } else {
+            "rust-quant-engine"
+        };
+        let coord_step_prov = if live_llm_count > 0 {
+            specialist_outputs
+                .iter()
+                .find(|s| s.used_external_llm)
+                .map_or("rust-quant-engine", |s| s.provider_id.as_str())
+        } else {
+            "rust-quant-engine"
+        };
+        let swarm_engine_label = if live_llm_count == 4 {
+            format!(
+                "BYOS Specialist Swarm (4/4 live LLM · {} / {})",
+                selection.provider_id, selection.model_id
+            )
+        } else if live_llm_count > 0 {
+            format!(
+                "Hybrid Swarm ({live_llm_count}/4 live LLM · {}/4 Rust Quant)",
+                4 - live_llm_count
+            )
+        } else {
+            "Rust Quant Engine · Deterministic (4 workers)".to_owned()
+        };
+        let run_mode_tag = if live_llm_count > 0 {
+            selection.model_id.clone()
+        } else {
+            "deterministic".to_owned()
+        };
+
         let new_run = WorkflowRun {
             run_id: run_id.clone(),
             workflow: "liquidity-sweep-router".to_owned(),
@@ -8520,14 +9215,14 @@ impl AgentOrchestrator {
             symbol: sym.clone(),
             status: WorkflowRunStatus::Waiting,
             detail: Some(format!(
-                "4/4 deterministic quant workers completed · {risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({slip:.2} bps · {bracket_text})",
+                "{swarm_engine_label} · {risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({slip:.2} bps · {bracket_text})",
                 format_px(vwap),
             )),
             parent_run_id: None,
             tags: vec![
                 "swarm".to_owned(),
                 "trading-agents".to_owned(),
-                "deterministic".to_owned(),
+                run_mode_tag,
                 sym_short.clone(),
             ],
             steps: vec![
@@ -8537,14 +9232,14 @@ impl AgentOrchestrator {
                     status: WorkflowStepStatus::Completed,
                     attempts: 1,
                     detail: Some(format!(
-                        "Quant ({}, RSI {rsi_str}, {} trades {:+.2}%) + Macro/NBBO (Mid {nbbo_mid_str}, {nbbo_spread_str}, {leg_count} legs via {route_venues_str})",
+                        "Quant ({}, RSI {rsi_str}, {} trades {:+.2}%) + Macro/NBBO (Mid {nbbo_mid_str}, {nbbo_spread_str}, {leg_count} legs via {route_venues_str}) · [{quant_badge}]",
                         tech.supertrend_bias(),
                         bt.total_trades,
                         bt.net_profit_pct,
                     )),
                     thread_id: Some(t_quant.clone()),
                     agent_role: Some("Quant Research + Macro & Liquidity".to_owned()),
-                    provider_id: Some("rust-quant-engine".to_owned()),
+                    provider_id: Some(parallel_prov.to_owned()),
                     result_summary: Some(format!(
                         "{} · {leg_count} legs ({nbbo_spread_str})",
                         tech.supertrend_bias()
@@ -8557,7 +9252,7 @@ impl AgentOrchestrator {
                     status: WorkflowStepStatus::Completed,
                     attempts: 1,
                     detail: Some(format!(
-                        "Bull > ${:.2} vs Bear/Pre-Mortem < ${:.2} · Rating {} ({})",
+                        "Bull > ${:.2} vs Bear/Pre-Mortem < ${:.2} · Rating {} ({}) · [{debate_badge}]",
                         committee.resistance_price,
                         committee.support_price,
                         committee.rating.label(),
@@ -8565,7 +9260,7 @@ impl AgentOrchestrator {
                     )),
                     thread_id: Some(t_debate.clone()),
                     agent_role: Some("Bull vs Bear · Devil's Advocate".to_owned()),
-                    provider_id: Some("rust-quant-engine".to_owned()),
+                    provider_id: Some(debate_prov.to_owned()),
                     result_summary: Some(committee.rating.label().to_owned()),
                     started_at: "just now".to_owned(),
                 },
@@ -8575,11 +9270,11 @@ impl AgentOrchestrator {
                     status: WorkflowStepStatus::Completed,
                     attempts: 1,
                     detail: Some(format!(
-                        "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} · Notional ${order_notional:.2} ({margin_pct:.1}% equity) · {atr_stop_str}"
+                        "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} · Notional ${order_notional:.2} ({margin_pct:.1}% equity) · {atr_stop_str} · [{risk_badge}]"
                     )),
                     thread_id: Some(t_risk.clone()),
                     agent_role: Some("Risk & Sizing Guard".to_owned()),
-                    provider_id: Some("rust-quant-engine".to_owned()),
+                    provider_id: Some(risk_prov.to_owned()),
                     result_summary: Some(risk_verdict.to_owned()),
                     started_at: "just now".to_owned(),
                 },
@@ -8591,7 +9286,7 @@ impl AgentOrchestrator {
                     detail: Some("Needs operator decision".to_owned()),
                     thread_id: Some(parent_thr.clone()),
                     agent_role: Some("Coordinator".to_owned()),
-                    provider_id: Some("rust-quant-engine".to_owned()),
+                    provider_id: Some(coord_step_prov.to_owned()),
                     result_summary: None,
                     started_at: "just now".to_owned(),
                 },
@@ -8601,7 +9296,7 @@ impl AgentOrchestrator {
                 name: "approve-swarm-execution".to_owned(),
                 title: question_title,
                 prompt: format!(
-                    "4 deterministic Rust Quant Engine workers finished `{goal}` on {sym_short} ({tf}): Rating {} · Risk Gate {risk_verdict} · Action {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({bracket_text}) via {route_venues_str} (live NBBO: {live_venues_str}, slip {slip:.2} bps), notional ${order_notional:.2} ({margin_pct:.1}% equity), backtest {} trades ({:+.2}%, {:.1}% win, Sharpe {:.2}).",
+                    "4 {swarm_engine_label} workers finished `{goal}` on {sym_short} ({tf}): Rating {} · Risk Gate {risk_verdict} · Action {direction_label} {sized_qty:.4} {sym_short} @ VWAP ${} ({bracket_text}) via {route_venues_str} (live NBBO: {live_venues_str}, slip {slip:.2} bps), notional ${order_notional:.2} ({margin_pct:.1}% equity), backtest {} trades ({:+.2}%, {:.1}% win, Sharpe {:.2}).",
                     committee.rating.label(),
                     format_px(vwap),
                     bt.total_trades,
@@ -8623,7 +9318,7 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-quant"),
                     workflow: "quant-research".to_owned(),
                     version: 1,
-                    title: "Worker · Quant Research (Rust Quant Engine)".to_owned(),
+                    title: format!("Worker · Quant Research ({quant_badge})"),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
@@ -8635,16 +9330,16 @@ impl AgentOrchestrator {
                         bt.sharpe_ratio,
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "quant".to_owned(), "deterministic".to_owned()],
+                    tags: vec!["worker".to_owned(), "quant".to_owned(), quant_model.to_owned()],
                     steps: vec![WorkflowStep {
                         name: "scan-quant-structure".to_owned(),
                         kind: WorkflowStepKind::Agent,
                         status: WorkflowStepStatus::Completed,
                         attempts: 1,
-                        detail: None,
+                        detail: Some(format!("{quant_prov} · {quant_model}")),
                         thread_id: Some(t_quant),
                         agent_role: Some("Quant Research".to_owned()),
-                        provider_id: Some("rust-quant-engine".to_owned()),
+                        provider_id: Some(quant_prov.to_owned()),
                         result_summary: Some(format!("{} · RSI {rsi_str}", tech.supertrend_bias())),
                         started_at: "just now".to_owned(),
                     }],
@@ -8658,7 +9353,7 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-macro"),
                     workflow: "macro-liquidity".to_owned(),
                     version: 1,
-                    title: "Worker · Macro & Liquidity (Rust Quant Engine)".to_owned(),
+                    title: format!("Worker · Macro & Liquidity ({macro_badge})"),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
@@ -8666,16 +9361,16 @@ impl AgentOrchestrator {
                         format_px(vwap)
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "liquidity".to_owned(), "deterministic".to_owned()],
+                    tags: vec!["worker".to_owned(), "liquidity".to_owned(), macro_model.to_owned()],
                     steps: vec![WorkflowStep {
                         name: "plan-nbbo-route".to_owned(),
                         kind: WorkflowStepKind::Agent,
                         status: WorkflowStepStatus::Completed,
                         attempts: 1,
-                        detail: None,
+                        detail: Some(format!("{macro_prov} · {macro_model}")),
                         thread_id: Some(t_macro),
                         agent_role: Some("Macro & Liquidity".to_owned()),
-                        provider_id: Some("rust-quant-engine".to_owned()),
+                        provider_id: Some(macro_prov.to_owned()),
                         result_summary: Some(format!("{leg_count} legs · {nbbo_spread_str}")),
                         started_at: "just now".to_owned(),
                     }],
@@ -8689,7 +9384,7 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-debate"),
                     workflow: "adversarial-debate".to_owned(),
                     version: 1,
-                    title: "Worker · Bull vs Bear Devil's Advocate (Rust Quant Engine)".to_owned(),
+                    title: format!("Worker · Bull vs Bear Devil's Advocate ({debate_badge})"),
                     symbol: sym.clone(),
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
@@ -8699,16 +9394,16 @@ impl AgentOrchestrator {
                         committee.support_price
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "debate".to_owned(), "deterministic".to_owned()],
+                    tags: vec!["worker".to_owned(), "debate".to_owned(), debate_model.to_owned()],
                     steps: vec![WorkflowStep {
                         name: "stress-test-thesis".to_owned(),
                         kind: WorkflowStepKind::Agent,
                         status: WorkflowStepStatus::Completed,
                         attempts: 1,
-                        detail: None,
+                        detail: Some(format!("{debate_prov} · {debate_model}")),
                         thread_id: Some(t_debate),
                         agent_role: Some("Bull vs Bear · Devil's Advocate".to_owned()),
-                        provider_id: Some("rust-quant-engine".to_owned()),
+                        provider_id: Some(debate_prov.to_owned()),
                         result_summary: Some(committee.rating.label().to_owned()),
                         started_at: "just now".to_owned(),
                     }],
@@ -8722,23 +9417,23 @@ impl AgentOrchestrator {
                     run_id: format!("{run_id}-risk"),
                     workflow: "risk-guard".to_owned(),
                     version: 1,
-                    title: "Worker · Risk & Sizing Guard (Rust Quant Engine)".to_owned(),
+                    title: format!("Worker · Risk & Sizing Guard ({risk_badge})"),
                     symbol: sym,
                     status: WorkflowRunStatus::Completed,
                     detail: Some(format!(
                         "{risk_verdict} · {direction_label} {sized_qty:.4} {sym_short} (${order_notional:.2}, {margin_pct:.1}% equity)"
                     )),
                     parent_run_id: Some(run_id.clone()),
-                    tags: vec!["worker".to_owned(), "risk".to_owned(), "deterministic".to_owned()],
+                    tags: vec!["worker".to_owned(), "risk".to_owned(), risk_model.to_owned()],
                     steps: vec![WorkflowStep {
                         name: "check-atr-risk".to_owned(),
                         kind: WorkflowStepKind::Agent,
                         status: WorkflowStepStatus::Completed,
                         attempts: 1,
-                        detail: None,
+                        detail: Some(format!("{risk_prov} · {risk_model}")),
                         thread_id: Some(t_risk),
                         agent_role: Some("Risk & Sizing Guard".to_owned()),
-                        provider_id: Some("rust-quant-engine".to_owned()),
+                        provider_id: Some(risk_prov.to_owned()),
                         result_summary: Some(risk_verdict.to_owned()),
                         started_at: "just now".to_owned(),
                     }],
@@ -8802,24 +9497,35 @@ impl AgentOrchestrator {
             more_rows: None,
         });
 
-        let swarm_engine_label = if live_llm_count == 4 {
-            "BYOS Specialist Swarm (4/4 live LLM)".to_owned()
-        } else if live_llm_count > 0 {
-            format!("Hybrid Swarm ({live_llm_count}/4 live LLM · {}/4 Rust Quant)", 4 - live_llm_count)
-        } else {
-            "Rust Quant Engine · Deterministic (4 workers)".to_owned()
-        };
-        if let Some(coord) = self.active_thread_mut() {
+        let coord_idx = self
+            .threads
+            .iter()
+            .position(|t| t.id == parent_thr)
+            .or_else(|| {
+                self.threads
+                    .iter()
+                    .position(|t| t.id == self.active_thread_id)
+            });
+        if let Some(coord) = coord_idx.and_then(|idx| self.threads.get_mut(idx)) {
             coord.status = ThreadStatus::NeedsApproval;
             coord.active_subagent_status = Some(format!("4/4 workers done ({run_id})"));
-            let chart_note = if swarm_chart_marked {
+            let chart_note = if plotted_drawings_count > 0 || attached_indicators_count > 0 {
+                let refresh_note = if removed_stale_count > 0 {
+                    format!(" (refreshed {removed_stale_count} prior Swarm overlay(s), user drawings preserved)")
+                } else {
+                    String::new()
+                };
                 format!(
-                    " Marked live Resistance ${:.2} & Support ${:.2} on chart.",
+                    " Auto-plotted {plotted_drawings_count} predictive chart overlay(s) (forward +12b trendline, S/R ${:.2}/${:.2}, Fib, SMC OB/FVG, projection) and attached {attached_indicators_count} confirmation indicator(s){refresh_note}.",
                     committee.resistance_price, committee.support_price
                 )
             } else {
                 String::new()
             };
+            let mut coord_tool_calls = Vec::with_capacity(auto_tool_calls.len().saturating_add(2));
+            coord_tool_calls.push(swarm_tc);
+            coord_tool_calls.extend(auto_tool_calls);
+            coord_tool_calls.push(snap_res.tool_call);
             coord.entries.push(RichTurnEntry {
                 role: "Swarm Coordinator".to_owned(),
                 text: format!(
@@ -8836,9 +9542,9 @@ impl AgentOrchestrator {
                     committee.thesis_devils_advocate_report,
                 ),
                 thinking: Some(format!(
-                    "Fanned out 4-worker TradingAgents committee ({swarm_engine_label}: Quant Research, Macro & Liquidity, Bull vs Bear Devil's Advocate, Risk & Sizing Guard) with ATR sizing, DecisionMemory, and chart snapshot."
+                    "Fanned out 4-worker TradingAgents committee ({swarm_engine_label}: Quant Research, Macro & Liquidity, Bull vs Bear Devil's Advocate, Risk & Sizing Guard) with predictive chart auto-tooling, ATR sizing, DecisionMemory, and post-overlay chart snapshot."
                 )),
-                tool_calls: vec![swarm_tc, snap_res.tool_call],
+                tool_calls: coord_tool_calls,
                 model_badge: swarm_engine_label,
                 elapsed_ms,
                 child_swarm_summary: Some(format!("4 workers completed in {run_id} ({live_llm_count}/4 live LLM)")),
@@ -8846,6 +9552,27 @@ impl AgentOrchestrator {
             });
         }
         format!("Spawned swarm {run_id} (4 agents · {risk_verdict} · {direction_label})")
+    }
+
+    /// Spawns a real 4-worker parallel `TradingAgents` Swarm + 4-stage Workflows Inbox Run on the
+    /// active chart symbol, grounded 100% in live technical indicators, real Pine v6 backtest KPIs,
+    /// real consolidated NBBO, ATR-sized position quantity (`committee.sized_units`), and a live
+    /// `capture_chart_snapshot` artifact!
+    ///
+    /// Synchronous convenience wrapper composing [`AgentOrchestrator::begin_async_swarm`],
+    /// [`AgentOrchestrator::run_background_swarm_job`], and
+    /// [`AgentOrchestrator::finish_async_swarm_with_engine`]. UI callers must use the async pipeline
+    /// so external BYOS specialist CLIs never block the main UI thread.
+    pub fn spawn_swarm(
+        &mut self,
+        acp: &mut AcpAgent,
+        engine: &mut GalerEngine,
+        session_id: &str,
+        goal: &str,
+    ) -> String {
+        let job = self.begin_async_swarm(acp, engine, session_id, goal);
+        let outcome = Self::run_background_swarm_job(job);
+        self.finish_async_swarm_with_engine(engine, outcome)
     }
 
     /// Answers an open T3 `WorkflowQuestion`, respects actual `BUY`/`SELL`/`HOLD` direction and
@@ -10174,7 +10901,7 @@ mod tests {
         );
         let job = match prep {
             AsyncPromptPrep::Background(job) => Some(job),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected Background job for analytical prompt");
         assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Working);
@@ -10223,7 +10950,7 @@ mod tests {
         );
         let ind_job = match ind_prep {
             AsyncPromptPrep::Background(job) => Some(job),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected Background job for FullAccess indicator prompt");
         let ind_out = AgentOrchestrator::run_background_prompt_job(ind_job);
@@ -11051,7 +11778,7 @@ Invalidation rests below 91,200 [e2]."#;
         );
         let job = match prep {
             AsyncPromptPrep::Background(j) => Some(j),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected Background job for analytical prompt");
         let turn_id = job.turn_id;
@@ -11135,7 +11862,7 @@ Invalidation rests below 91,200 [e2]."#;
         );
         let mut job = match prep {
             AsyncPromptPrep::Background(j) => Some(j),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected Background job for 4h timeframe analysis");
         assert_eq!(job.switched_timeframe.as_deref(), Some("4h"));
@@ -11479,7 +12206,7 @@ Invalidation rests below 91,200 [e2]."#;
         let prep1 = orch.begin_async_prompt(&mut acp, &mut engine, "sess-m1", "Analyze BTCUSDT trend");
         let job1 = match prep1 {
             AsyncPromptPrep::Background(j) => Some(j),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected background job");
         assert_eq!(job1.snapshot_image_path.as_deref(), Some(r"C:\tmp\btc-snap.png"));
@@ -11506,7 +12233,7 @@ Invalidation rests below 91,200 [e2]."#;
         let prep2 = orch.begin_async_prompt(&mut acp, &mut engine, "sess-m1", "Follow-up on BTC targets");
         let job2 = match prep2 {
             AsyncPromptPrep::Background(j) => Some(j),
-            AsyncPromptPrep::Immediate(_) => None,
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::BackgroundSwarm(_) => None,
         }
         .expect("expected second background job");
         assert_eq!(job2.native_session_id.as_deref(), Some("native-sess-abc"));
@@ -11654,6 +12381,897 @@ Invalidation rests below 91,200 [e2]."#;
             assert_eq!(sp.model_id, "mock-specialist-v1");
             assert!(sp.text.contains("Specialist live view [e1]"));
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn begin_async_swarm_returns_immediately_without_spawning_clis() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+
+        // Configure a Ready provider pointing to a slow sleeping mock CLI so that if
+        // `begin_async_prompt("/swarm ...")` or `begin_async_swarm` ever spawned CLIs
+        // synchronously, this test would visibly stall >5s!
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-swarm-nonblock-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let slow_script = if cfg!(windows) {
+            let p = tmp_dir.join("slow_cli.cmd");
+            std::fs::write(&p, "@echo off\r\nping -n 15 127.0.0.1 >nul\r\necho slow\r\n").unwrap();
+            p
+        } else {
+            let p = tmp_dir.join("slow_cli.sh");
+            std::fs::write(&p, "#!/bin/sh\nsleep 15\necho slow\n").unwrap();
+            p
+        };
+        for p in &mut orch.providers {
+            p.enabled = false;
+            p.status = ProviderStatus::NotInstalled;
+        }
+        if let Some(prov) = orch.providers.iter_mut().find(|p| p.id == "antigravity") {
+            prov.enabled = true;
+            prov.status = ProviderStatus::Ready;
+            prov.binary_path_override = Some(slow_script.display().to_string());
+        }
+        if let Some(t) = orch.active_thread_mut() {
+            t.provider_id = "antigravity".to_owned();
+            t.model_id = "gemini-4-neon".to_owned();
+        }
+
+        let started = Instant::now();
+        let prep = orch.begin_async_prompt(
+            &mut acp,
+            &mut engine,
+            "sess-swarm-fast",
+            "/swarm analyze market and news what best move",
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "begin_async_prompt(/swarm) must never spawn CLIs synchronously (took {elapsed:?})"
+        );
+        let job = match prep {
+            AsyncPromptPrep::BackgroundSwarm(j) => Some(*j),
+            AsyncPromptPrep::Immediate(_) | AsyncPromptPrep::Background(_) => None,
+        }
+        .expect("expected BackgroundSwarm for /swarm prompt");
+        assert_eq!(job.goal, "analyze market and news what best move");
+        assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Working);
+        assert_eq!(orch.active_thread().unwrap().entries.last().unwrap().role, "You");
+        assert!(
+            orch.active_thread()
+                .unwrap()
+                .entries
+                .last()
+                .unwrap()
+                .text
+                .contains("/swarm analyze market and news what best move")
+        );
+        assert_eq!(
+            orch.active_turn_id_for_thread(&job.thread_id),
+            Some(job.turn_id),
+            "turn cancel handle must be registered immediately for Stop button"
+        );
+        assert!(orch.runs.is_empty(), "workflow run commits only on finish");
+
+        // Clean up active turn registration without executing the slow CLI
+        let _ = orch.cancel_turn(job.turn_id);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn turn_cancel_handle_aborts_in_flight_swarm_and_discards_commit() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-swarm-cancel-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let slow_script = if cfg!(windows) {
+            let p = tmp_dir.join("slow_swarm.cmd");
+            std::fs::write(&p, "@echo off\r\nping -n 25 127.0.0.1 >nul\r\necho late\r\n").unwrap();
+            p
+        } else {
+            let p = tmp_dir.join("slow_swarm.sh");
+            std::fs::write(&p, "#!/bin/sh\nsleep 25\necho late\n").unwrap();
+            p
+        };
+        for p in &mut orch.providers {
+            p.enabled = false;
+            p.status = ProviderStatus::NotInstalled;
+        }
+        if let Some(prov) = orch.providers.iter_mut().find(|p| p.id == "antigravity") {
+            prov.enabled = true;
+            prov.status = ProviderStatus::Ready;
+            prov.binary_path_override = Some(slow_script.display().to_string());
+            prov.default_model_id = "mock-slow".to_owned();
+        }
+        if let Some(t) = orch.active_thread_mut() {
+            t.provider_id = "antigravity".to_owned();
+            t.model_id = "mock-slow".to_owned();
+        }
+
+        let job = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-cancel-swarm",
+            "Analyze BTC sweep",
+        );
+        let turn_id = job.turn_id;
+        let cancel_handle = job.cancel_handle.clone();
+        let threads_before = orch.threads.len();
+        let entries_before = orch.active_thread().unwrap().entries.len();
+        let drawings_before = engine.drawings.objects.len();
+
+        let (tx, _rx) = mpsc::channel();
+        let started = Instant::now();
+        let bg_handle = std::thread::spawn(move || {
+            AgentOrchestrator::run_background_swarm_job_streaming(job, tx)
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_handle.cancel();
+        let _ = orch.cancel_turn(turn_id);
+
+        let outcome = bg_handle.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "cancelling in-flight 4-worker swarm must abort quickly (took {elapsed:?})"
+        );
+        assert!(outcome.is_cancelled());
+        assert_eq!(outcome.state, BgTurnState::Cancelled);
+
+        let status = orch.finish_async_swarm_with_engine(&mut engine, outcome);
+        assert!(status.contains("Cancelled"), "expected cancelled status: {status}");
+        assert_eq!(orch.threads.len(), threads_before, "cancelled swarm must not create workers");
+        assert!(orch.runs.is_empty(), "cancelled swarm must not create workflow runs");
+        assert_eq!(
+            engine.drawings.objects.len(),
+            drawings_before,
+            "cancelled swarm must not add chart S/R lines"
+        );
+        assert_eq!(
+            orch.active_thread().unwrap().entries.len(),
+            entries_before,
+            "cancelled swarm must not append coordinator reply"
+        );
+        assert_eq!(orch.active_thread().unwrap().status, ThreadStatus::Idle);
+        assert_eq!(orch.active_thread().unwrap().active_subagent_status, None);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn finish_async_swarm_with_engine_commits_streaming_specialist_outputs_cleanly() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+            p.enabled = false;
+        }
+        let drawings_before = engine.drawings.objects.len();
+
+        let job = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-commit-swarm",
+            "Analyze BTCUSDT liquidity and levels",
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut outcome = std::thread::spawn(move || {
+            AgentOrchestrator::run_background_swarm_job_streaming(job, tx)
+        })
+        .join()
+        .unwrap();
+
+        let events: Vec<TurnStreamEvent> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, TurnStreamEvent::Status(_))),
+            "streaming swarm must emit Status progress events"
+        );
+        assert!(
+            events.iter().filter(|e| matches!(e, TurnStreamEvent::ToolStart { .. })).count() >= 4,
+            "streaming swarm must emit ToolStart for all 4 specialists"
+        );
+        assert!(
+            events.iter().filter(|e| matches!(e, TurnStreamEvent::ToolEnd { .. })).count() >= 4,
+            "streaming swarm must emit ToolEnd for all 4 specialists"
+        );
+
+        // Inject one live specialist commentary to prove `finish_async_swarm_with_engine` commits
+        // both deterministic quant evidence and external specialist LLM outputs cleanly.
+        if let Some(q_spec) = outcome
+            .specialist_outputs
+            .iter_mut()
+            .find(|s| s.spec_id == "quant")
+        {
+            q_spec.used_external_llm = true;
+            q_spec.provider_id = "antigravity".to_owned();
+            q_spec.model_id = "gemini-4-neon".to_owned();
+            q_spec.model_badge = "Antigravity · gemini-4-neon".to_owned();
+            q_spec.text = "Quant specialist confirms clean momentum structure [e1].".to_owned();
+        }
+        outcome.state = BgTurnState::Completed;
+
+        let status = orch.finish_async_swarm_with_engine(&mut engine, outcome);
+        assert!(status.contains("Spawned swarm"), "unexpected status: {status}");
+        assert_eq!(orch.threads.len(), 5, "1 Coordinator + 4 specialist workers");
+        assert_eq!(orch.runs.len(), 1);
+        assert_eq!(orch.runs.first().unwrap().children.len(), 4);
+        assert_eq!(orch.runs.first().unwrap().questions.len(), 1);
+        assert!(
+            engine.drawings.objects.len() >= drawings_before + 2,
+            "approved non-plan swarm must mark Resistance & Support lines on chart"
+        );
+        let coord = orch.active_thread().unwrap();
+        assert_eq!(coord.status, ThreadStatus::NeedsApproval);
+        let last_entry = coord.entries.last().unwrap();
+        assert_eq!(last_entry.role, "Swarm Coordinator");
+        assert!(last_entry.text.contains("Hybrid Swarm (1/4 live LLM"));
+        let quant_worker = orch
+            .threads
+            .iter()
+            .find(|t| t.role == "Quant Research")
+            .unwrap();
+        assert!(
+            quant_worker
+                .entries
+                .first()
+                .unwrap()
+                .text
+                .contains("Quant specialist confirms clean momentum structure [e1].")
+        );
+    }
+
+    #[test]
+    fn swarm_auto_tooling_plots_full_predictive_tradingview_suite_and_indicators() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let tf = engine.active_timeframe();
+
+        // Build realistic bullish impulse candles containing swing lows, a clear bullish
+        // Order Block, and an unfilled bullish 3-candle Fair Value Gap so every SMC +
+        // directional predictive tool triggers deterministically from real OHLCV bars!
+        let mut bars: Vec<Bar> = Vec::with_capacity(140);
+        let base_t = 1_766_000_000_000_i64;
+        let step_ms = i64::from(tf.seconds) * 1_000;
+        let mut px = 88_000.0_f64;
+        for i in 0..140_i64 {
+            let open = px;
+            let (hi, lo, close) = if i == 115 {
+                // Bearish origin candle right before displacement (Demand OB)
+                let c = open * 0.9965;
+                (open * 1.001, c * 0.999, c)
+            } else if i == 116 {
+                // Strong bullish displacement candle (>1.5x ATR)
+                let c = open * 1.018;
+                (c * 1.001, open * 0.9995, c)
+            } else if i == 117 {
+                // Bullish gap candle leaving an unfilled FVG above bar 115's high!
+                let lo_gap = bars.get(115).unwrap().high * 1.004;
+                let c = lo_gap * 1.008;
+                (c * 1.001, lo_gap, c)
+            } else {
+                // Oscillating bullish uptrend with clean swing lows every ~14 bars
+                let wave = if i % 14 == 6 {
+                    -0.0045
+                } else if i % 14 == 7 {
+                    -0.0025
+                } else {
+                    0.0016
+                };
+                let c = open * (1.0 + wave);
+                (open.max(c) * 1.0015, open.min(c) * 0.9985, c)
+            };
+            px = close;
+            bars.push(Bar::new(base_t + i * step_ms, open, hi, lo, close, 150.0).unwrap());
+        }
+        let last_bar_ms = bars.last().unwrap().time_ms;
+        let series = serde_json::from_value(json!({
+            "instrument": inst,
+            "timeframe": tf,
+            "chunks": [bars],
+            "total_len": 140,
+        }))
+        .unwrap();
+        engine
+            .series_cache
+            .insert((inst.as_str().to_owned(), tf.seconds), series);
+
+        // Start with an empty indicator list so we verify confirmation + adaptive indicators attach cleanly
+        if let Some(cell) = engine.workspace.active_cell_mut() {
+            cell.indicators.clear();
+        }
+
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+            p.enabled = false;
+        }
+
+        let status = orch.spawn_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-auto-tool",
+            "Analyze BTCUSDT breakout volatility and mean-reversion liquidity setup",
+        );
+        assert!(status.contains("Spawned swarm"), "unexpected status: {status}");
+
+        let active_drawings = engine.drawings.for_instrument(&inst);
+        // 1. Forward-projected Trendline (+12 bars into the future!)
+        let tl = active_drawings
+            .iter()
+            .find(|d| d.kind.tool_id() == "trendline")
+            .expect("expected forward-projected Swarm trendline");
+        assert!(tl.label.as_deref().unwrap_or("").starts_with("Swarm "));
+        assert_eq!(tl.points.len(), 2);
+        let tl_end = tl.points.get(1).unwrap();
+        assert!(
+            tl_end.time_ms >= last_bar_ms + 12 * step_ms,
+            "trendline end ({}) must project +12 bars beyond last bar ({})",
+            tl_end.time_ms,
+            last_bar_ms
+        );
+
+        // 2. Structural Resistance & Support horizontal lines
+        let hlines: Vec<_> = active_drawings
+            .iter()
+            .filter(|d| d.kind.tool_id() == "hline")
+            .collect();
+        assert!(
+            hlines
+                .iter()
+                .any(|d| d.label.as_deref().unwrap_or("").starts_with("Swarm Resistance")),
+            "expected Swarm Resistance hline: {hlines:?}"
+        );
+        assert!(
+            hlines
+                .iter()
+                .any(|d| d.label.as_deref().unwrap_or("").starts_with("Swarm Support")),
+            "expected Swarm Support hline: {hlines:?}"
+        );
+
+        // 3. Auto Fibonacci Retracement (direction-aware low->high in bull trend)
+        let fib = active_drawings
+            .iter()
+            .find(|d| d.kind.tool_id() == "fib-retracement")
+            .expect("expected Swarm Fib Retracement");
+        assert!(fib.label.as_deref().unwrap_or("").starts_with("Swarm "));
+        assert_eq!(fib.points.len(), 2);
+        assert!(
+            fib.points.get(1).unwrap().price > fib.points.first().unwrap().price,
+            "bullish Fib should anchor low->high: {:?}",
+            fib.points
+        );
+
+        // 4. Smart Money Order Block & Unfilled Fair Value Gap
+        assert!(
+            active_drawings.iter().any(|d| d.kind.tool_id() == "order-block"
+                && d.label.as_deref().unwrap_or("").starts_with("Swarm ")),
+            "expected Swarm Order Block: {active_drawings:?}"
+        );
+        assert!(
+            active_drawings.iter().any(|d| d.kind.tool_id() == "fvg"
+                && d.label.as_deref().unwrap_or("").starts_with("Swarm ")),
+            "expected Swarm FVG: {active_drawings:?}"
+        );
+
+        // 5. 3-point Forward Long Projection + Projected Target Price Label
+        let pos = active_drawings
+            .iter()
+            .find(|d| d.kind.tool_id() == "long-position")
+            .expect("expected 3-point Swarm LongPosition projection");
+        assert_eq!(
+            pos.points.len(),
+            3,
+            "LongPosition must carry 3 points [entry, tp, sl]: {:?}",
+            pos.points
+        );
+        let pos_entry = pos.points.first().unwrap();
+        let pos_tp = pos.points.get(1).unwrap();
+        let pos_sl = pos.points.get(2).unwrap();
+        assert!(pos_tp.time_ms > last_bar_ms, "projection must extend forward");
+        assert!(pos_tp.price > pos_entry.price, "TP > Entry");
+        assert!(pos_sl.price < pos_entry.price, "SL < Entry");
+        let tgt_lbl = active_drawings
+            .iter()
+            .find(|d| d.kind.tool_id() == "price-label")
+            .expect("expected Swarm Target price label");
+        assert!(
+            tgt_lbl
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Swarm Target $"),
+            "unexpected target label: {:?}",
+            tgt_lbl.label
+        );
+
+        // 6. Smart confirmation + adaptive indicators (no duplicates!)
+        let inds = &engine.workspace.active_cell().unwrap().indicators;
+        for expected_ind in ["ema-20", "ema-50", "rsi-14", "bb-20", "vwap"] {
+            assert_eq!(
+                inds.iter().filter(|s| s.as_str() == expected_ind).count(),
+                1,
+                "expected exactly one '{expected_ind}' indicator, got {inds:?}"
+            );
+        }
+
+        // 7. Rich tool timeline + post-overlay chart snapshot on Coordinator entry
+        let coord = orch.active_thread().unwrap();
+        let entry = coord.entries.last().unwrap();
+        assert!(
+            entry.tool_calls.len() >= 8,
+            "expected rich tool timeline cards, got {}",
+            entry.tool_calls.len()
+        );
+        let snap_tc = entry.tool_calls.last().unwrap();
+        assert_eq!(snap_tc.tool_name, "capture_chart_snapshot");
+        let snap = snap_tc.snapshot.as_ref().expect("expected snapshot artifact");
+        assert_eq!(snap.drawings_count, active_drawings.len());
+        assert_eq!(snap.indicators_count, inds.len());
+    }
+
+    #[test]
+    fn swarm_rerun_replaces_only_swarm_drawings_and_preserves_user_drawings() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let last_ms = engine
+            .active_series()
+            .unwrap()
+            .iter()
+            .last()
+            .unwrap()
+            .time_ms;
+
+        // Place two manual user drawings on the active symbol (one labeled, one unlabeled)
+        engine
+            .dispatch(
+                "chart:addDrawing",
+                json!({
+                    "type": "hline",
+                    "points": [{ "time_ms": last_ms, "price": 91_234.5 }],
+                    "label": "My Manual Support",
+                    "colorHex": 0x00FF_AA00_u64,
+                }),
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "chart:addDrawing",
+                json!({
+                    "type": "hline",
+                    "points": [{ "time_ms": last_ms, "price": 99_876.5 }],
+                    "colorHex": 0x00AA_AAFF_u64,
+                }),
+            )
+            .unwrap();
+        let user_ids: Vec<String> = engine
+            .drawings
+            .for_instrument(&inst)
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+        assert_eq!(user_ids.len(), 2);
+
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+            p.enabled = false;
+        }
+
+        // First /swarm run
+        let _ = orch.spawn_swarm(&mut acp, &mut engine, "sess-rerun-1", "First swarm pass");
+        let first_swarm_ids: Vec<String> = engine
+            .drawings
+            .for_instrument(&inst)
+            .into_iter()
+            .filter(|d| d.label.as_deref().is_some_and(|l| l.starts_with("Swarm ")))
+            .map(|d| d.id.clone())
+            .collect();
+        assert!(first_swarm_ids.len() >= 4, "expected multiple Swarm drawings on pass 1");
+
+        // Second /swarm run — must replace ALL first-pass Swarm drawings and keep BOTH user drawings!
+        let _ = orch.spawn_swarm(&mut acp, &mut engine, "sess-rerun-2", "Second swarm pass");
+        let after_second = engine.drawings.for_instrument(&inst);
+        for uid in &user_ids {
+            assert!(
+                after_second.iter().any(|d| &d.id == uid),
+                "user drawing {uid} must be preserved across /swarm reruns"
+            );
+        }
+        for stale_id in &first_swarm_ids {
+            assert!(
+                !after_second.iter().any(|d| &d.id == stale_id),
+                "stale Swarm drawing {stale_id} must be removed on /swarm rerun"
+            );
+        }
+        let second_swarm_count = after_second
+            .iter()
+            .filter(|d| d.label.as_deref().is_some_and(|l| l.starts_with("Swarm ")))
+            .count();
+        assert_eq!(
+            second_swarm_count,
+            first_swarm_ids.len(),
+            "repeated /swarm runs must not accumulate duplicate Swarm drawings"
+        );
+    }
+
+    #[test]
+    fn swarm_specialist_galer_tools_allowlist_executes_safe_chart_tools_and_rejects_orders() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+            p.enabled = false;
+        }
+
+        // Verify Quant specialist prompt includes optional ```galer-tools``` chart instructions
+        let quant_spec = &crate::trading_agents::SPECIALIST_SPECS[0];
+        let quant_prompt = crate::trading_agents::build_specialist_prompt(
+            quant_spec,
+            inst.as_str(),
+            "15m",
+            "Analyze trend",
+            "[e1] close 94000",
+            None,
+            None,
+        );
+        assert!(quant_prompt.contains("```galer-tools"));
+        assert!(quant_prompt.contains("NEVER emit router:*"));
+
+        let job = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-allowlist",
+            "Analyze BTC structure",
+        );
+        let mut outcome = AgentOrchestrator::run_background_swarm_job(job);
+        if let Some(q_spec) = outcome
+            .specialist_outputs
+            .iter_mut()
+            .find(|s| s.spec_id == "quant")
+        {
+            q_spec.used_external_llm = true;
+            q_spec.provider_id = "claude-code".to_owned();
+            q_spec.model_id = "claude-sonnet-4-6".to_owned();
+            q_spec.model_badge = "Claude Code · claude-sonnet-4-6".to_owned();
+            q_spec.text = concat!(
+                "Momentum confirms breakout above VWAP [e1].\n",
+                "```galer-tools\n",
+                "[\n",
+                "  {\"tool\": \"draw_ray\", \"args\": {\"fromBarOffset\": 20, \"fromPrice\": 92000.0, \"toBarOffset\": -12, \"toPrice\": 97500.0, \"label\": \"Breakout Ray\"}},\n",
+                "  {\"tool\": \"draw_callout\", \"args\": {\"barOffset\": -8, \"price\": 97500.0, \"label\": \"AI Breakout Target\"}},\n",
+                "  {\"tool\": \"router:executePaper\", \"args\": {\"symbol\": \"BINANCE:BTCUSDT\", \"side\": \"buy\", \"quantity\": 5.0}},\n",
+                "  {\"tool\": \"place_order\", \"args\": {\"side\": \"buy\", \"quantity\": 2.0}},\n",
+                "  {\"tool\": \"clear_drawings\", \"args\": {\"all\": true}}\n",
+                "]\n",
+                "```"
+            )
+            .to_owned();
+        }
+        outcome.state = BgTurnState::Completed;
+
+        let receipts_before = engine.router.receipts.len();
+        let _ = orch.finish_async_swarm_with_engine(&mut engine, outcome);
+
+        // Safe specialist tools MUST have executed with "Swarm " label prefix!
+        let active_drawings = engine.drawings.for_instrument(&inst);
+        assert!(
+            active_drawings.iter().any(|d| d.kind.tool_id() == "ray"
+                && d.label.as_deref() == Some("Swarm Breakout Ray")),
+            "expected allowlisted specialist draw_ray with Swarm prefix: {active_drawings:?}"
+        );
+        assert!(
+            active_drawings.iter().any(|d| d.kind.tool_id() == "callout"
+                && d.label.as_deref() == Some("Swarm AI Breakout Target")),
+            "expected allowlisted specialist draw_callout with Swarm prefix: {active_drawings:?}"
+        );
+
+        // Unsafe order / destructive tools MUST be strictly rejected!
+        assert_eq!(
+            engine.router.receipts.len(),
+            receipts_before,
+            "router:executePaper and place_order from specialist must NEVER execute!"
+        );
+        let coord = orch.active_thread().unwrap();
+        let coord_entry = coord.entries.last().unwrap();
+        assert!(
+            coord_entry
+                .tool_calls
+                .iter()
+                .any(|tc| tc.status == "blocked" && tc.tool_name == "router:executePaper"),
+            "expected explicit blocked audit card for router:executePaper"
+        );
+        assert!(
+            coord_entry
+                .tool_calls
+                .iter()
+                .any(|tc| tc.status == "blocked" && tc.tool_name == "place_order"),
+            "expected explicit blocked audit card for place_order"
+        );
+        assert!(
+            coord_entry
+                .tool_calls
+                .iter()
+                .any(|tc| tc.status == "blocked" && tc.tool_name == "clear_drawings"),
+            "expected explicit blocked audit card for clear_drawings"
+        );
+
+        // Raw ```galer-tools``` fence must be stripped from specialist thread commentary
+        let quant_thr = orch
+            .threads
+            .iter()
+            .find(|t| t.role == "Quant Research")
+            .unwrap();
+        let q_text = &quant_thr.entries.first().unwrap().text;
+        assert!(q_text.contains("Momentum confirms breakout above VWAP [e1]."));
+        assert!(!q_text.contains("```galer-tools"));
+    }
+
+    #[test]
+    fn swarm_plan_only_mode_makes_zero_chart_mutations() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let inst = engine.active_symbol().unwrap();
+        let last_ms = engine
+            .active_series()
+            .unwrap()
+            .iter()
+            .last()
+            .unwrap()
+            .time_ms;
+
+        // Place an existing Swarm drawing AND clear indicators to prove PlanOnly neither removes nor adds
+        engine
+            .dispatch(
+                "chart:addDrawing",
+                json!({
+                    "type": "hline",
+                    "points": [{ "time_ms": last_ms, "price": 93_000.0 }],
+                    "label": "Swarm Existing Level",
+                    "colorHex": 0x0022_AB94_u64,
+                }),
+            )
+            .unwrap();
+        if let Some(cell) = engine.workspace.active_cell_mut() {
+            cell.indicators.clear();
+        }
+        let drawings_before: Vec<String> = engine
+            .drawings
+            .for_instrument(&inst)
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+        let inds_before = engine.workspace.active_cell().unwrap().indicators.clone();
+
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+        for p in &mut orch.providers {
+            p.status = ProviderStatus::NotInstalled;
+            p.enabled = false;
+        }
+        if let Some(t) = orch.active_thread_mut() {
+            t.permission_mode = RuntimePermissionMode::PlanOnly;
+        }
+
+        let job = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-plan-only",
+            "Analyze BTC breakout volatility",
+        );
+        let mut outcome = AgentOrchestrator::run_background_swarm_job(job);
+        if let Some(q_spec) = outcome
+            .specialist_outputs
+            .iter_mut()
+            .find(|s| s.spec_id == "quant")
+        {
+            q_spec.used_external_llm = true;
+            q_spec.text = "Plan-only read.\n```galer-tools\n[{\"tool\":\"draw_horizontal_line\",\"args\":{\"price\":95000.0,\"label\":\"Should Not Draw\"}}]\n```".to_owned();
+        }
+        let _ = orch.finish_async_swarm_with_engine(&mut engine, outcome);
+
+        let drawings_after: Vec<String> = engine
+            .drawings
+            .for_instrument(&inst)
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+        let inds_after = engine.workspace.active_cell().unwrap().indicators.clone();
+        assert_eq!(
+            drawings_after, drawings_before,
+            "PlanOnly /swarm must neither add nor remove chart drawings"
+        );
+        assert_eq!(
+            inds_after, inds_before,
+            "PlanOnly /swarm must not attach indicators"
+        );
+    }
+
+    #[test]
+    fn swarm_strictly_pins_all_4_specialists_to_user_chosen_provider_and_model() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("galer-swarm-pin-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let codex_log = tmp_dir.join("codex.log");
+        let claude_log = tmp_dir.join("claude.log");
+        let agy_log = tmp_dir.join("agy.log");
+
+        let make_mock = |name: &str, marker_dir: &std::path::Path| -> std::path::PathBuf {
+            if cfg!(windows) {
+                let p = tmp_dir.join(format!("{name}.cmd"));
+                let content = format!(
+                    "@echo off\r\nmkdir \"{}\" 2>nul\r\necho Specialist reply from {name} [e1] args=%*\r\n",
+                    marker_dir.display()
+                );
+                std::fs::write(&p, content).unwrap();
+                p
+            } else {
+                let p = tmp_dir.join(format!("{name}.sh"));
+                let content = format!(
+                    "#!/bin/sh\nmkdir -p \"{}\"\necho \"Specialist reply from {name} [e1] args=$*\"\n",
+                    marker_dir.display()
+                );
+                std::fs::write(&p, content).unwrap();
+                p
+            }
+        };
+
+        let codex_bin = make_mock("codex", &codex_log);
+        let claude_bin = make_mock("claude", &claude_log);
+        let agy_bin = make_mock("agy", &agy_log);
+
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let mut acp = AcpAgent::new();
+        let mut orch = AgentOrchestrator::new_clean(&mut engine);
+
+        // Mark THREE different providers Ready simultaneously!
+        for p in &mut orch.providers {
+            p.enabled = false;
+            p.status = ProviderStatus::NotInstalled;
+        }
+        for (pid, bin, def_m) in [
+            ("antigravity", &agy_bin, "gemini-4-neon"),
+            ("claude-code", &claude_bin, "claude-opus-4-6"),
+            ("codex", &codex_bin, "gpt-5.3-codex"),
+        ] {
+            if let Some(prov) = orch.providers.iter_mut().find(|p| p.id == pid) {
+                prov.enabled = true;
+                prov.status = ProviderStatus::Ready;
+                prov.binary_path_override = Some(bin.display().to_string());
+                prov.default_model_id = def_m.to_owned();
+            }
+        }
+
+        // User explicitly chooses `codex` + custom model `gpt-5.4-user-selected` + XHigh + fast + ultracode
+        if let Some(t) = orch.active_thread_mut() {
+            t.provider_id = "codex".to_owned();
+            t.model_id = "gpt-5.4-user-selected".to_owned();
+            t.effort = ReasoningEffort::XHigh;
+            t.fast_mode = true;
+            t.ultracode = true;
+        }
+
+        let job = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-pin-1",
+            "Pin test on BTCUSDT",
+        );
+        assert_eq!(job.selection.provider_id, "codex");
+        assert_eq!(job.selection.model_id, "gpt-5.4-user-selected");
+        assert_eq!(job.selection.effort, ReasoningEffort::XHigh);
+        assert!(job.selection.fast_mode);
+        assert!(job.selection.ultracode);
+
+        let outcome = AgentOrchestrator::run_background_swarm_job(job);
+        assert_eq!(outcome.specialist_outputs.len(), 4);
+        for sp in &outcome.specialist_outputs {
+            assert!(sp.used_external_llm, "expected live codex output for {}", sp.spec_id);
+            assert_eq!(sp.provider_id, "codex");
+            assert_eq!(sp.model_id, "gpt-5.4-user-selected");
+            assert!(sp.text.contains("Specialist reply from codex [e1]"));
+            assert!(
+                sp.text.contains("gpt-5.4-user-selected"),
+                "CLI for {} must receive exact user-chosen model id: {}",
+                sp.spec_id,
+                sp.text
+            );
+        }
+
+        // Prove ZERO invocations of unchosen Ready providers (`claude-code`, `antigravity`)!
+        assert!(
+            !claude_log.exists(),
+            "unchosen provider claude-code must NEVER be invoked by /swarm"
+        );
+        assert!(
+            !agy_log.exists(),
+            "unchosen provider antigravity must NEVER be invoked by /swarm"
+        );
+        assert!(
+            codex_log.exists(),
+            "user-chosen provider codex must be invoked by /swarm"
+        );
+
+        let _ = orch.finish_async_swarm_with_engine(&mut engine, outcome);
+
+        // Verify every specialist AgentThread and WorkflowRun step/child recorded exact chosen provider & model!
+        let worker_threads: Vec<_> = orch
+            .threads
+            .iter()
+            .filter(|t| t.parent_thread_id.is_some())
+            .collect();
+        assert_eq!(worker_threads.len(), 4);
+        for wt in &worker_threads {
+            assert_eq!(wt.provider_id, "codex");
+            assert_eq!(wt.model_id, "gpt-5.4-user-selected");
+            assert_eq!(wt.effort, ReasoningEffort::XHigh);
+            assert!(wt.fast_mode);
+            assert!(wt.ultracode);
+        }
+        let run = orch.runs.first().unwrap();
+        for step in &run.steps {
+            assert_eq!(step.provider_id.as_deref(), Some("codex"));
+        }
+        for child in &run.children {
+            assert!(
+                child.title.contains("gpt-5.4-user-selected"),
+                "child run title must reflect user-chosen model: {}",
+                child.title
+            );
+            assert_eq!(
+                child.steps.first().unwrap().provider_id.as_deref(),
+                Some("codex")
+            );
+        }
+
+        // Part 2: Disable the user's chosen provider (`codex`) while `claude-code` & `antigravity`
+        // remain Ready -> MUST fall back directly to honest Rust Quant Engine, NEVER jump to
+        // an unchosen provider!
+        if let Some(prov) = orch.providers.iter_mut().find(|p| p.id == "codex") {
+            prov.enabled = false;
+            prov.status = ProviderStatus::NotInstalled;
+        }
+        let job2 = orch.begin_async_swarm(
+            &mut acp,
+            &mut engine,
+            "sess-pin-2",
+            "Offline chosen provider fallback test",
+        );
+        let outcome2 = AgentOrchestrator::run_background_swarm_job(job2);
+        assert_eq!(outcome2.specialist_outputs.len(), 4);
+        for sp in &outcome2.specialist_outputs {
+            assert!(!sp.used_external_llm);
+            assert_eq!(sp.provider_id, "rust-quant-engine");
+            assert_eq!(sp.model_id, "deterministic");
+            assert_eq!(sp.model_badge, "Rust Quant Engine · Deterministic");
+        }
+        assert!(
+            !claude_log.exists(),
+            "fallback when chosen provider is offline must NEVER jump to claude-code"
+        );
+        assert!(
+            !agy_log.exists(),
+            "fallback when chosen provider is offline must NEVER jump to antigravity"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

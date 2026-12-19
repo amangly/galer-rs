@@ -3548,7 +3548,13 @@ mod tests {
             .join(format!("galer-{tag}-{nanos}.redb"));
         let storage = GalerStorage::open(&db_path).unwrap();
         let mut engine = GalerEngine::new_seeded().unwrap();
-        let orchestrator = AgentOrchestrator::new_seeded(&mut engine);
+        let mut orchestrator = AgentOrchestrator::new_seeded(&mut engine);
+        // Keep test server 100% deterministic and offline: never invoke live host CLIs
+        // (e.g. Claude Code / Codex / Gemini CLI) during automated parity test runs.
+        for provider in &mut orchestrator.providers {
+            provider.status = galer_acp::ProviderStatus::NotInstalled;
+            provider.resolved_path = None;
+        }
         let (market_tx, _) = broadcast::channel::<String>(32);
         Arc::new(AppState {
             engine: Mutex::new(engine),

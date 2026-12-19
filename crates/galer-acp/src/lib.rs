@@ -552,9 +552,61 @@ pub fn install_mcp_config_in_home(
     })
 }
 
+fn binary_search_dirs(
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+    include_macos_defaults: bool,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = path_var
+        .map(|pv| std::env::split_paths(pv).collect())
+        .unwrap_or_default();
+    if include_macos_defaults {
+        let mut mac_extras: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from("/opt/homebrew/bin"),
+            std::path::PathBuf::from("/usr/local/bin"),
+            std::path::PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+            std::path::PathBuf::from("/Applications/Antigravity.app/Contents/MacOS"),
+        ];
+        if let Some(h) = home {
+            mac_extras.push(h.join(".local").join("bin"));
+            mac_extras.push(h.join(".bun").join("bin"));
+            mac_extras.push(h.join(".cargo").join("bin"));
+            mac_extras.push(h.join(".npm-global").join("bin"));
+            mac_extras.push(
+                h.join("Applications")
+                    .join("Antigravity.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("app")
+                    .join("bin"),
+            );
+            mac_extras.push(
+                h.join("Applications")
+                    .join("Antigravity.app")
+                    .join("Contents")
+                    .join("MacOS"),
+            );
+        }
+        for extra in mac_extras {
+            if !dirs.iter().any(|d| d == &extra) {
+                dirs.push(extra);
+            }
+        }
+    }
+    dirs
+}
+
 fn find_on_path(binary: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
-    let candidates: Vec<String> = if cfg!(windows) {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let dirs = binary_search_dirs(
+        path_var.as_deref(),
+        home.as_deref(),
+        cfg!(target_os = "macos"),
+    );
+    let candidates: Vec<String> = if cfg!(target_os = "windows") {
         vec![
             format!("{binary}.exe"),
             format!("{binary}.cmd"),
@@ -564,7 +616,7 @@ fn find_on_path(binary: &str) -> Option<String> {
     } else {
         vec![binary.to_owned()]
     };
-    for dir in std::env::split_paths(&path_var) {
+    for dir in dirs {
         for cand in &candidates {
             let full = dir.join(cand);
             if full.is_file() {
@@ -1630,14 +1682,14 @@ impl std::fmt::Debug for AcpStdioClient {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 fn apply_no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(target_os = "windows"))]
 fn apply_no_window(_cmd: &mut Command) {}
 
 impl AcpStdioClient {
@@ -1723,12 +1775,10 @@ impl AcpStdioClient {
             .ok_or_else(|| GalerError::Network("ACP child stdout unavailable".to_owned()))?;
 
         let child_slot = match cancel {
-            Some(handle) => {
-                if !handle.register_child(child) {
-                    return Err(GalerError::Network("ACP turn cancelled".to_owned()));
-                }
-                handle.child_slot()
-            }
+            Some(handle) => match handle.register_child(child) {
+                Some(slot) => slot,
+                None => return Err(GalerError::Network("ACP turn cancelled".to_owned())),
+            },
             None => Arc::new(Mutex::new(Some(child))),
         };
 
@@ -2439,5 +2489,18 @@ mod tests {
             custom_deny.pointer("/result/outcome/optionId").unwrap(),
             &json!("reject_once")
         );
+    }
+
+    #[test]
+    fn macos_binary_search_dirs_include_homebrew_user_bins_and_antigravity_app() {
+        let home = std::path::Path::new("/Users/alice");
+        let dirs = binary_search_dirs(None, Some(home), true);
+        assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&std::path::PathBuf::from("/usr/local/bin")));
+        assert!(dirs.contains(&home.join(".local").join("bin")));
+        assert!(dirs.contains(&home.join(".bun").join("bin")));
+        assert!(dirs.contains(&std::path::PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin"
+        )));
     }
 }

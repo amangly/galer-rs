@@ -1591,6 +1591,17 @@ pub fn build_specialist_prompt(
     out.push_str(
         "\n\nRespond in 3-5 crisp institutional bullets from your specialist lens. Cite exact evidence ids [e1]..[e7], separate observed facts from inferences, and highlight any thesis-breaking trigger.",
     );
+    if spec.id == "quant" {
+        out.push_str(
+            "\n\nOPTIONAL PREDICTIVE CHART TOOLS: You may also append one ```galer-tools``` JSON array of extra chart-analysis overlays anchored to live prices and barOffsets (use negative toBarOffset like -12 to project into future bars). Allowed chart-analysis tools ONLY: draw_trendline, draw_horizontal_line, draw_ray, draw_fib_retracement, draw_fib_extension, draw_parallel_channel, draw_order_block, draw_fvg, draw_long_position, draw_short_position, draw_callout, draw_price_label, add_indicator. NEVER emit router:* or order-execution tools.\n\
+```galer-tools\n\
+[\n\
+  {\"tool\": \"draw_ray\", \"args\": {\"fromBarOffset\": 30, \"fromPrice\": 91200.0, \"toBarOffset\": -12, \"toPrice\": 96500.0, \"label\": \"Swarm Breakout Ray\"}},\n\
+  {\"tool\": \"draw_callout\", \"args\": {\"barOffset\": -10, \"price\": 96500.0, \"label\": \"Swarm Confluence Zone\"}}\n\
+]\n\
+```",
+        );
+    }
     out
 }
 

@@ -364,22 +364,31 @@ pub fn parse_sha256sums(contents: &str, target_filename: &str) -> Option<String>
     None
 }
 
-fn find_sha256sums_url(payload: &Value) -> Option<String> {
+fn find_sha256sums_url_for_target(payload: &Value, target_os: &str) -> Option<String> {
     let assets = payload.get("assets")?.as_array()?;
+    let mut generic_url: Option<String> = None;
     for asset in assets {
         let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-        if (name.eq_ignore_ascii_case("SHA256SUMS.txt")
-            || name.eq_ignore_ascii_case("SHA256SUMS"))
-            && let Some(url) = asset
-                .get("browser_download_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if target_os == "macos" && name.eq_ignore_ascii_case("SHA256SUMS-macos.txt") {
             return Some(url.to_owned());
         }
+        if name.eq_ignore_ascii_case("SHA256SUMS.txt") || name.eq_ignore_ascii_case("SHA256SUMS") {
+            generic_url = Some(url.to_owned());
+        }
     }
-    None
+    generic_url
+}
+
+fn find_sha256sums_url(payload: &Value) -> Option<String> {
+    find_sha256sums_url_for_target(payload, std::env::consts::OS)
 }
 
 fn is_preferred_windows_installer(name: &str) -> bool {
@@ -387,12 +396,36 @@ fn is_preferred_windows_installer(name: &str) -> bool {
     lower.starts_with("galer-setup-") && lower.ends_with("-x64.exe")
 }
 
-/// Pure parser for a GitHub `/releases/latest` JSON payload.
-/// Returns `Ok(Some(AvailableRelease))` if newer than `current_version`, `Ok(None)` if up to date.
-pub fn parse_github_release_json(
+fn macos_dmg_priority(name: &str, target_arch: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".dmg") {
+        return None;
+    }
+    if target_arch == "aarch64"
+        && (lower.contains("macos-arm64") || lower.contains("macos-aarch64"))
+    {
+        return Some(3);
+    }
+    if target_arch == "x86_64"
+        && (lower.contains("macos-x64") || lower.contains("macos-x86_64"))
+    {
+        return Some(3);
+    }
+    if lower.contains("macos-universal") {
+        return Some(2);
+    }
+    Some(1)
+}
+
+/// Platform-parameterized parser for a GitHub `/releases/latest` JSON payload.
+/// On Windows selects `GALER-Setup-*-x64.exe` (with `.exe` fallback); on macOS selects
+/// `GALER-*-macos-<arch>.dmg`, `GALER-*-macos-universal.dmg`, or fallback `.dmg`.
+pub fn parse_github_release_json_for_target(
     payload: &Value,
     current_version: &str,
     sha256sums_text: Option<&str>,
+    target_os: &str,
+    target_arch: &str,
 ) -> Result<Option<AvailableRelease>, String> {
     let tag_name = payload
         .get("tag_name")
@@ -447,43 +480,83 @@ pub fn parse_github_release_json(
         .and_then(Value::as_array)
         .ok_or_else(|| "GitHub release payload missing assets array".to_owned())?;
 
-    let mut preferred_installer: Option<(String, String)> = None;
-    let mut fallback_exe: Option<(String, String)> = None;
-    let mut portable_url: Option<String> = None;
-
-    for asset in assets {
-        let Some(name) = asset
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(url) = asset
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if is_preferred_windows_installer(name) {
-            preferred_installer = Some((name.to_owned(), url.to_owned()));
-        } else if name.to_ascii_lowercase().ends_with(".exe") && fallback_exe.is_none() {
-            fallback_exe = Some((name.to_owned(), url.to_owned()));
-        } else if name.to_ascii_lowercase().ends_with(".zip") && portable_url.is_none() {
-            portable_url = Some(url.to_owned());
+    let (installer_name, installer_url, portable_url) = if target_os == "macos" {
+        let mut best_dmg: Option<(u8, String, String)> = None;
+        let mut fallback_zip: Option<String> = None;
+        for asset in assets {
+            let Some(name) = asset
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(prio) = macos_dmg_priority(name, target_arch) {
+                if best_dmg.as_ref().is_none_or(|(best_p, _, _)| prio > *best_p) {
+                    best_dmg = Some((prio, name.to_owned(), url.to_owned()));
+                }
+            } else if name.to_ascii_lowercase().contains("macos")
+                && name.to_ascii_lowercase().ends_with(".zip")
+                && fallback_zip.is_none()
+            {
+                fallback_zip = Some(url.to_owned());
+            }
         }
-    }
-
-    let (installer_name, installer_url) = preferred_installer
-        .or(fallback_exe)
-        .ok_or_else(|| {
+        let (_, name, url) = best_dmg.ok_or_else(|| {
             format!(
-                "Release v{latest_version} does not contain a Windows installer asset (GALER-Setup-*-x64.exe)"
+                "Release v{latest_version} does not contain a macOS disk image asset (GALER-*-macos-*.dmg)"
             )
         })?;
+        (name, url, fallback_zip)
+    } else {
+        let mut preferred_installer: Option<(String, String)> = None;
+        let mut fallback_exe: Option<(String, String)> = None;
+        let mut portable: Option<String> = None;
+
+        for asset in assets {
+            let Some(name) = asset
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if is_preferred_windows_installer(name) {
+                preferred_installer = Some((name.to_owned(), url.to_owned()));
+            } else if name.to_ascii_lowercase().ends_with(".exe") && fallback_exe.is_none() {
+                fallback_exe = Some((name.to_owned(), url.to_owned()));
+            } else if name.to_ascii_lowercase().ends_with(".zip") && portable.is_none() {
+                portable = Some(url.to_owned());
+            }
+        }
+
+        let (name, url) = preferred_installer
+            .or(fallback_exe)
+            .ok_or_else(|| {
+                format!(
+                    "Release v{latest_version} does not contain a Windows installer asset (GALER-Setup-*-x64.exe)"
+                )
+            })?;
+        (name, url, portable)
+    };
 
     let installer_sha256 =
         sha256sums_text.and_then(|sums| parse_sha256sums(sums, &installer_name));
@@ -502,10 +575,28 @@ pub fn parse_github_release_json(
     }))
 }
 
+/// Pure parser for a GitHub `/releases/latest` JSON payload for the current OS & architecture.
+/// Returns `Ok(Some(AvailableRelease))` if newer than `current_version`, `Ok(None)` if up to date.
+pub fn parse_github_release_json(
+    payload: &Value,
+    current_version: &str,
+    sha256sums_text: Option<&str>,
+) -> Result<Option<AvailableRelease>, String> {
+    parse_github_release_json_for_target(
+        payload,
+        current_version,
+        sha256sums_text,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 /// Returns the default persistent updates cache directory:
-/// `%APPDATA%\GALER\updates` (Windows) or `$XDG_DATA_HOME/galer/updates` (non-Windows).
+/// - Windows: `%APPDATA%\GALER\updates`
+/// - macOS: `~/Library/Application Support/GALER/updates`
+/// - Linux/other Unix: `$XDG_DATA_HOME/galer/updates` (or `~/.local/share/galer/updates`)
 pub fn default_updates_dir() -> PathBuf {
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA")
             && !appdata.trim().is_empty()
@@ -519,7 +610,20 @@ pub fn default_updates_dir() -> PathBuf {
         }
         std::env::temp_dir().join("GALER").join("updates")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim())
+                .join("Library")
+                .join("Application Support")
+                .join("GALER")
+                .join("updates");
+        }
+        std::env::temp_dir().join("GALER").join("updates")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()
@@ -697,7 +801,7 @@ pub fn launch_windows_installer(installer_path: &Path) -> Result<(), String> {
             installer_path.display()
         ));
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -711,10 +815,57 @@ pub fn launch_windows_installer(installer_path: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to launch installer {}: {e}", installer_path.display()))?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(target_os = "windows"))]
     {
         Err(format!(
             "Windows installer launch unsupported on this OS ({})",
+            installer_path.display()
+        ))
+    }
+}
+
+/// Opens a downloaded macOS `.dmg` update image via `open <dmg_path>` so Finder mounts it cleanly.
+pub fn launch_macos_update(dmg_path: &Path) -> Result<(), String> {
+    if !dmg_path.exists() {
+        return Err(format!(
+            "macOS update disk image not found at {}",
+            dmg_path.display()
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dmg_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to open macOS update {}: {e}", dmg_path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(format!(
+            "macOS update launch unsupported on this OS ({})",
+            dmg_path.display()
+        ))
+    }
+}
+
+/// Cross-platform launcher for a downloaded update package (`.exe` on Windows, `.dmg` on macOS).
+pub fn launch_update_installer(installer_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        launch_windows_installer(installer_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        launch_macos_update(installer_path)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err(format!(
+            "automatic installer launch unsupported on this OS ({})",
             installer_path.display()
         ))
     }
@@ -784,37 +935,79 @@ mod tests {
                     "browser_download_url": "https://github.com/amangly/galer-rs/releases/download/v0.2.0/GALER-0.2.0-windows-x64-portable.zip"
                 },
                 {
+                    "name": "GALER-0.2.0-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/amangly/galer-rs/releases/download/v0.2.0/GALER-0.2.0-macos-arm64.dmg"
+                },
+                {
+                    "name": "GALER-0.2.0-macos-universal.dmg",
+                    "browser_download_url": "https://github.com/amangly/galer-rs/releases/download/v0.2.0/GALER-0.2.0-macos-universal.dmg"
+                },
+                {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": "https://github.com/amangly/galer-rs/releases/download/v0.2.0/SHA256SUMS.txt"
+                },
+                {
+                    "name": "SHA256SUMS-macos.txt",
+                    "browser_download_url": "https://github.com/amangly/galer-rs/releases/download/v0.2.0/SHA256SUMS-macos.txt"
                 }
             ]
         });
 
         let sums = "\
 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *GALER-Setup-0.2.0-x64.exe\n\
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GALER-0.2.0-windows-x64-portable.zip\n";
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GALER-0.2.0-windows-x64-portable.zip\n\
+248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1  GALER-0.2.0-macos-arm64.dmg\n\
+248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1  GALER-0.2.0-macos-universal.dmg\n";
 
         assert_eq!(
-            find_sha256sums_url(&payload).as_deref(),
+            find_sha256sums_url_for_target(&payload, "windows").as_deref(),
             Some("https://github.com/amangly/galer-rs/releases/download/v0.2.0/SHA256SUMS.txt")
+        );
+        assert_eq!(
+            find_sha256sums_url_for_target(&payload, "macos").as_deref(),
+            Some("https://github.com/amangly/galer-rs/releases/download/v0.2.0/SHA256SUMS-macos.txt")
         );
         assert_eq!(
             parse_sha256sums(sums, "GALER-Setup-0.2.0-x64.exe").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
 
-        // Newer release detected
-        let rel = parse_github_release_json(&payload, "0.1.0", Some(sums))
-            .unwrap()
-            .unwrap();
-        assert_eq!(rel.current_version, "0.1.0");
-        assert_eq!(rel.latest_version, "0.2.0");
-        assert_eq!(rel.installer_name, "GALER-Setup-0.2.0-x64.exe");
+        // Windows asset selection
+        let rel_win =
+            parse_github_release_json_for_target(&payload, "0.1.0", Some(sums), "windows", "x86_64")
+                .unwrap()
+                .unwrap();
+        assert_eq!(rel_win.current_version, "0.1.0");
+        assert_eq!(rel_win.latest_version, "0.2.0");
+        assert_eq!(rel_win.installer_name, "GALER-Setup-0.2.0-x64.exe");
         assert_eq!(
-            rel.installer_sha256.as_deref(),
+            rel_win.installer_sha256.as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
-        assert!(rel.portable_url.is_some());
+        assert!(rel_win.portable_url.is_some());
+
+        // macOS arm64 prefers arch-specific DMG; macOS x86_64 falls back to universal DMG
+        let rel_mac_arm =
+            parse_github_release_json_for_target(&payload, "0.1.0", Some(sums), "macos", "aarch64")
+                .unwrap()
+                .unwrap();
+        assert_eq!(rel_mac_arm.installer_name, "GALER-0.2.0-macos-arm64.dmg");
+        assert_eq!(
+            rel_mac_arm.installer_sha256.as_deref(),
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+
+        let rel_mac_x64 =
+            parse_github_release_json_for_target(&payload, "0.1.0", Some(sums), "macos", "x86_64")
+                .unwrap()
+                .unwrap();
+        assert_eq!(rel_mac_x64.installer_name, "GALER-0.2.0-macos-universal.dmg");
+
+        // Host platform parser succeeds cleanly on both Windows and macOS
+        let rel_host = parse_github_release_json(&payload, "0.1.0", Some(sums))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel_host.latest_version, "0.2.0");
 
         // Same version returns None (UpToDate)
         assert!(
@@ -822,5 +1015,8 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GALER-0.2.0-wi
                 .unwrap()
                 .is_none()
         );
+
+        // Missing file fails cleanly without spawning a process
+        assert!(launch_macos_update(Path::new("/nonexistent/GALER.dmg")).is_err());
     }
 }

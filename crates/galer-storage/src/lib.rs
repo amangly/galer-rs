@@ -81,6 +81,17 @@ fn resolve_data_dir_windows(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+fn resolve_data_dir_macos(home: Option<&str>, fallback_temp: &Path) -> PathBuf {
+    if let Some(dir) = non_empty_path(home) {
+        return dir
+            .join("Library")
+            .join("Application Support")
+            .join("GALER");
+    }
+    fallback_temp.join("GALER")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_data_dir_unix(
     xdg_data_home: Option<&str>,
     home: Option<&str>,
@@ -97,10 +108,11 @@ fn resolve_data_dir_unix(
 
 /// Returns the persistent platform data directory for GALER:
 /// - Windows: `%APPDATA%\GALER` (with `%LOCALAPPDATA%` / `%USERPROFILE%` fallbacks)
-/// - Non-Windows: `$XDG_DATA_HOME/galer` (or `$HOME/.local/share/galer`)
+/// - macOS: `~/Library/Application Support/GALER`
+/// - Linux/other Unix: `$XDG_DATA_HOME/galer` (or `$HOME/.local/share/galer`)
 pub fn default_data_dir() -> PathBuf {
     let temp = std::env::temp_dir();
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         let appdata = std::env::var("APPDATA").ok();
         let local_appdata = std::env::var("LOCALAPPDATA").ok();
@@ -112,7 +124,12 @@ pub fn default_data_dir() -> PathBuf {
             &temp,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").ok();
+        resolve_data_dir_macos(home.as_deref(), &temp)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let xdg = std::env::var("XDG_DATA_HOME").ok();
         let home = std::env::var("HOME").ok();
@@ -785,6 +802,17 @@ mod tests {
                 .join("share")
                 .join("galer")
         );
+
+        let mac_home = resolve_data_dir_macos(Some("/Users/alice"), &fallback);
+        assert_eq!(
+            mac_home,
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("GALER")
+        );
+        let mac_fallback = resolve_data_dir_macos(Some("   "), &fallback);
+        assert_eq!(mac_fallback, fallback.join("GALER"));
     }
 
     #[test]

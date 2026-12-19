@@ -9,12 +9,12 @@ use crate::input::{
 };
 use crate::state::{
     AgentSetupTab, IndicatorCategoryTab, InputTarget, PopoverKind, QuantPanelView, SettingsTab,
-    SymbolClassTab, WorkflowsScopeTab,
+    SymbolClassTab, TIMEZONE_PRESETS, WorkflowsScopeTab,
 };
 use galer_acp::{
     AgentModelOption, ProviderInstance, ProviderStatus, ReasoningEffort, RuntimePermissionMode,
     ThreadStatus, WorkflowQuestion, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    WorkflowTone, detect_mcp_clients, install_mcp_config, preview_mcp_install,
+    WorkflowTone,
 };
 use galer_data::{UpdateStatus, default_symbol_directory};
 use galer_drawings::catalog as drawing_catalog;
@@ -164,9 +164,74 @@ fn indicator_matches_tab(
     }
 }
 
+/// Applies full GPUI scroll + pointer occlusion to a modal card, dropdown popover, or floating bar
+/// so mouse-wheel scrolling and pointer movement inside overlays NEVER bleed through to the chart.
+fn isolate_overlay_surface(el: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    el.occlude()
+        .on_scroll(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_move(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+}
+
+/// Computes the exact filtered list of instrument IDs currently visible in Symbol Search
+/// (shared between `render_symbol_search_modal` and keyboard `↑`/`↓`/`Enter` navigation).
+pub(crate) fn filtered_symbol_search_ids(view: &GalerWorkstationView) -> Vec<String> {
+    let query = view.inputs.get(InputTarget::SymbolSearch).trim().to_lowercase();
+    let active_tab = view.symbol_tab;
+    let venue_filter = view.symbol_venue_filter.as_str();
+    let mut all_rows = extended_symbol_entries();
+    for live_sym in &view.live_search_results {
+        let sid = live_sym.id.as_str().to_owned();
+        if !all_rows.iter().any(|r| r.id == sid) {
+            let class_tab = match live_sym.asset_class {
+                AssetClass::Crypto => SymbolClassTab::Crypto,
+                AssetClass::Stocks => SymbolClassTab::Stocks,
+                AssetClass::Etfs => SymbolClassTab::Etfs,
+                AssetClass::Forex => SymbolClassTab::Forex,
+                AssetClass::Commodities => SymbolClassTab::Commodities,
+            };
+            all_rows.insert(
+                0,
+                DirectoryRow {
+                    id: sid,
+                    ticker: live_sym.ticker.clone(),
+                    name: live_sym.name.clone(),
+                    class_tab,
+                    class_label: live_sym.asset_class.label(),
+                    venue: live_sym.venue.as_str().to_uppercase(),
+                    base_price: live_sym.base_price,
+                },
+            );
+        }
+    }
+    all_rows
+        .into_iter()
+        .filter(|r| active_tab == SymbolClassTab::All || r.class_tab == active_tab)
+        .filter(|r| venue_filter == "All venues" || r.venue.eq_ignore_ascii_case(venue_filter))
+        .filter(|r| {
+            query.is_empty()
+                || r.id.to_lowercase().contains(&query)
+                || r.ticker.to_lowercase().contains(&query)
+                || r.name.to_lowercase().contains(&query)
+        })
+        .map(|r| r.id)
+        .collect()
+}
+
 fn close_all_popovers(this: &mut GalerWorkstationView) {
     this.active_popover = None;
     this.drawing_flyout_anchor_y = None;
+    this.price_axis_action = None;
+    this.symbol_search_cursor = 0;
     this.inputs.clear(InputTarget::DrawingFlyoutSearch);
     this.focused_input = None;
     this.model_picker_perms_open = false;
@@ -941,16 +1006,7 @@ impl GalerWorkstationView {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_modal = matches!(
-            kind,
-            PopoverKind::SymbolSearch
-                | PopoverKind::CompareSymbol
-                | PopoverKind::IndicatorsModal
-                | PopoverKind::ChartSettingsModal
-                | PopoverKind::ConnectAgentModal
-                | PopoverKind::WorkflowsModal
-                | PopoverKind::CommandPalette
-        );
+        let is_modal = kind.is_modal();
 
         let content: AnyElement = match kind {
             PopoverKind::SymbolSearch => self.render_symbol_search_modal(pal, cx),
@@ -987,15 +1043,34 @@ impl GalerWorkstationView {
                 self.render_provider_signin_menu(pid, pal, cx)
             }
             PopoverKind::UpdatePopover => self.render_update_popover(pal, cx),
+            PopoverKind::GoToDateModal => self.render_go_to_date_modal(pal, cx),
+            PopoverKind::TimezoneMenu => self.render_timezone_menu(pal, cx),
+            PopoverKind::PriceAxisActionMenu => self.render_price_axis_action_menu(pal, cx),
         };
 
         let mut backdrop = div()
             .id("popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_move(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    close_all_popovers(this);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     close_all_popovers(this);
                     cx.notify();
                 }),
@@ -1141,21 +1216,29 @@ impl GalerWorkstationView {
             );
         }
 
-        // Left symbol list
+        // Left symbol list — full scrollable GPUI container (no artificial 11-row truncation!)
+        let cursor_idx = if filtered.is_empty() {
+            0
+        } else {
+            self.symbol_search_cursor.min(filtered.len().saturating_sub(1))
+        };
         let mut list = div()
+            .id("sym-search-list")
             .flex()
             .flex_col()
             .flex_1()
+            .h(px(300.0))
+            .min_h(px(0.0))
             .gap(px(3.0))
             .pr(px(6.0))
-            .overflow_hidden();
+            .overflow_y_scroll();
 
-        for (idx, row) in filtered.iter().take(11).enumerate() {
+        for (idx, row) in filtered.iter().enumerate() {
             let sid = row.id.clone();
             let sid_star = row.id.clone();
             let sid_prev = row.id.clone();
             let in_wl = watchlist_syms.iter().any(|s| s == &row.id);
-            let is_prev = row.id == preview_id;
+            let is_prev = idx == cursor_idx || row.id == preview_id;
             let quote = self.engine.quotes.get(&row.id);
             let last_px = quote.map_or(row.base_price, |q| q.last);
             let pct = quote.map_or(0.0, |q| q.change_pct);
@@ -1249,14 +1332,14 @@ impl GalerWorkstationView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(11.0))
                                     .text_color(to_gpui_rgba(pal.fg_soft))
                                     .child(format_price(last_px)),
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(10.5))
                                     .text_color(to_gpui_rgba(if pct >= 0.0 {
                                         pal.up
@@ -1369,19 +1452,20 @@ impl GalerWorkstationView {
             );
         }
 
-        div()
-            .id("modal-symbol-search")
-            .w(px(740.0))
-            .max_h(px(540.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("modal-symbol-search")
+                .w(px(740.0))
+                .max_h(px(560.0))
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(9.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -1552,10 +1636,17 @@ impl GalerWorkstationView {
                     || r.ticker.to_lowercase().contains(&query)
                     || r.name.to_lowercase().contains(&query)
             })
-            .take(10)
             .collect();
 
-        let mut list = div().flex().flex_col().gap(px(4.0));
+        let mut list = div()
+            .id("cmp-search-list")
+            .flex()
+            .flex_col()
+            .h(px(300.0))
+            .min_h(px(0.0))
+            .pr(px(4.0))
+            .overflow_y_scroll()
+            .gap(px(4.0));
         for (idx, r) in rows.into_iter().enumerate() {
             let sid_same = r.id.clone();
             let sid_scale = r.id.clone();
@@ -1674,18 +1765,20 @@ impl GalerWorkstationView {
             );
         }
 
-        div()
-            .id("modal-compare")
-            .w(px(580.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("modal-compare")
+                .w(px(580.0))
+                .max_h(px(520.0))
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(9.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -1741,21 +1834,22 @@ impl GalerWorkstationView {
             ("Days and up", &[Timeframe::D1, Timeframe::W1, Timeframe::MO1]),
         ];
 
-        let mut panel = div()
-            .id("pop-tf-menu")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(160.0, false)))
-            .w(px(268.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-tf-menu")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(160.0, false)))
+                .w(px(268.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(6.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -1900,21 +1994,22 @@ impl GalerWorkstationView {
             .active_cell()
             .map_or(PriceStyle::Candles, |c| c.price_style);
 
-        let mut panel = div()
-            .id("pop-style-menu")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(340.0, true)))
-            .w(px(228.0))
-            .p(px(8.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-style-menu")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(340.0, true)))
+                .w(px(228.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(2.0)),
+        )
             .child(
                 div()
                     .px(px(6.0))
@@ -2059,21 +2154,22 @@ impl GalerWorkstationView {
             ));
         }
 
-        div()
-            .id("pop-layout-menu")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(430.0, true)))
-            .w(px(286.0))
-            .p(px(11.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("pop-layout-menu")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(430.0, true)))
+                .w(px(286.0))
+                .p(px(11.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(8.0)),
+        )
             .child(
                 div()
                     .text_size(px(11.0))
@@ -2359,19 +2455,20 @@ impl GalerWorkstationView {
         }
 
         let total_indicators = library_catalog().len();
-        div()
-            .id("modal-indicators")
-            .w(px(680.0))
-            .h(px(500.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("modal-indicators")
+                .w(px(680.0))
+                .h(px(500.0))
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(10.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -2438,21 +2535,22 @@ impl GalerWorkstationView {
         let catalog = library_catalog();
         let favs = &self.engine.workspace.favorite_indicators;
 
-        let mut panel = div()
-            .id("pop-fav-ind")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(500.0, true)))
-            .w(px(238.0))
-            .p(px(9.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-fav-ind")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(500.0, true)))
+                .w(px(238.0))
+                .p(px(9.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(4.0)),
+        )
             .child(
                 div()
                     .text_size(px(10.5))
@@ -2539,21 +2637,22 @@ impl GalerWorkstationView {
     fn render_templates_menu(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let templates = self.engine.workspace.indicator_templates.clone();
 
-        let mut panel = div()
-            .id("pop-tpl-menu")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(545.0, true)))
-            .w(px(284.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-tpl-menu")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(545.0, true)))
+                .w(px(284.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(6.0)),
+        )
             .child(
                 div()
                     .text_size(px(11.0))
@@ -2653,21 +2752,22 @@ impl GalerWorkstationView {
         let tabs = self.engine.workspace.tabs.clone();
         let active_id = self.engine.workspace.active_tab_id.clone();
 
-        let mut panel = div()
-            .id("pop-ws-menu")
-            .absolute()
-            .top(px(76.0))
-            .left(px(self.chart_toolbar_popover_x(600.0, true)))
-            .w(px(284.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-ws-menu")
+                .absolute()
+                .top(px(76.0))
+                .left(px(self.chart_toolbar_popover_x(600.0, true)))
+                .w(px(284.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(6.0)),
+        )
             .child(
                 div()
                     .text_size(px(11.0))
@@ -2869,21 +2969,23 @@ impl GalerWorkstationView {
             })
             .collect();
 
-        let mut panel = div()
-            .id("pop-draw-flyout")
-            .absolute()
-            .top(px(top_y))
-            .left(px(self.chart_left_rail_popover_x()))
-            .w(px(270.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let panel = isolate_overlay_surface(
+            div()
+                .id("pop-draw-flyout")
+                .absolute()
+                .top(px(top_y))
+                .left(px(self.chart_left_rail_popover_x()))
+                .w(px(270.0))
+                .max_h(px(420.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(5.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -2927,7 +3029,18 @@ impl GalerWorkstationView {
                 cx,
             ));
 
-        for (idx, spec) in tools.into_iter().take(12).enumerate() {
+        let mut tools_list = div()
+            .id("fly-tools-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .max_h(px(330.0))
+            .overflow_y_scroll()
+            .gap(px(4.0))
+            .pr(px(2.0));
+
+        for (idx, spec) in tools.into_iter().enumerate() {
             let is_armed = armed == Some(spec.id.as_str());
             let is_fav = favs.iter().any(|f| f == &spec.id);
             let tid = spec.id.clone();
@@ -2936,7 +3049,7 @@ impl GalerWorkstationView {
             let hk = tool_hotkey(&spec.id);
             let tool_ik = drawing_tool_icon(&spec.id);
 
-            panel = panel.child(
+            tools_list = tools_list.child(
                 div()
                     .id(SharedString::from(format!("fly-tool-{idx}")))
                     .flex()
@@ -3017,7 +3130,7 @@ impl GalerWorkstationView {
                             .when(!hk.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .child(hk),
@@ -3056,7 +3169,7 @@ impl GalerWorkstationView {
             );
         }
 
-        panel.into_any_element()
+        panel.child(tools_list).into_any_element()
     }
 
     // 11. Magnet Menu
@@ -3068,21 +3181,22 @@ impl GalerWorkstationView {
             ("strong", "Strong Magnet", SnapMode::Strong),
         ];
 
-        let mut panel = div()
-            .id("pop-magnet-menu")
-            .absolute()
-            .bottom(px(120.0))
-            .left(px(self.chart_left_rail_popover_x()))
-            .w(px(196.0))
-            .p(px(8.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-magnet-menu")
+                .absolute()
+                .bottom(px(120.0))
+                .left(px(self.chart_left_rail_popover_x()))
+                .w(px(196.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(3.0)),
+        )
             .child(
                 div()
                     .px(px(6.0))
@@ -3147,21 +3261,22 @@ impl GalerWorkstationView {
             ("kraken", "Kraken · Spot"),
         ];
 
-        let mut panel = div()
-            .id("pop-ob-venue")
-            .absolute()
-            .top(px(76.0))
-            .right(px(120.0))
-            .w(px(230.0))
-            .p(px(8.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-ob-venue")
+                .absolute()
+                .top(px(76.0))
+                .right(px(120.0))
+                .w(px(230.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(3.0)),
+        )
             .child(
                 div()
                     .px(px(6.0))
@@ -3217,21 +3332,22 @@ impl GalerWorkstationView {
         let cur = self.engine.workspace.orderbook_config.tick_group;
         let ticks = [0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0];
 
-        let mut panel = div()
-            .id("pop-ob-tick")
-            .absolute()
-            .top(px(76.0))
-            .right(px(90.0))
-            .w(px(148.0))
-            .p(px(7.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-ob-tick")
+                .absolute()
+                .top(px(76.0))
+                .right(px(90.0))
+                .w(px(148.0))
+                .p(px(7.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(2.0)),
+        )
             .child(
                 div()
                     .px(px(6.0))
@@ -3254,7 +3370,7 @@ impl GalerWorkstationView {
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(to_gpui_rgba(if sel { pal.selected_bg } else { pal.surface_elev }))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(11.0))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -3291,21 +3407,22 @@ impl GalerWorkstationView {
             OrderBookSubTab::Trades => "Trades Tape Settings",
         };
 
-        let mut panel = div()
-            .id("pop-ob-settings")
-            .absolute()
-            .top(px(76.0))
-            .right(px(62.0))
-            .w(px(252.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-ob-settings")
+                .absolute()
+                .top(px(76.0))
+                .right(px(62.0))
+                .w(px(252.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(7.0)),
+        )
             .child(
                 div()
                     .text_size(px(11.5))
@@ -3550,21 +3667,22 @@ impl GalerWorkstationView {
         let grp = cfg.group_by_asset;
         let det = cfg.show_details;
 
-        div()
-            .id("pop-wl-view")
-            .absolute()
-            .top(px(76.0))
-            .right(px(62.0))
-            .w(px(246.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("pop-wl-view")
+                .absolute()
+                .top(px(76.0))
+                .right(px(62.0))
+                .w(px(246.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(7.0)),
+        )
             .child(
                 div()
                     .text_size(px(11.5))
@@ -3674,20 +3792,21 @@ impl GalerWorkstationView {
             "Move Quant to right"
         };
 
-        let mut panel = div()
-            .id("pop-quant-opts")
-            .absolute()
-            .top(px(74.0))
-            .w(px(212.0))
-            .p(px(7.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-quant-opts")
+                .absolute()
+                .top(px(74.0))
+                .w(px(212.0))
+                .p(px(7.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(3.0)),
+        );
 
         panel = if on_right {
             panel.right(px(self.quant_right_popover_offset()))
@@ -3772,6 +3891,7 @@ impl GalerWorkstationView {
                             sync_provider_settings_inputs(this, &pid);
                             this.agent_setup_tab = AgentSetupTab::YourAgents;
                             this.active_popover = Some(PopoverKind::ConnectAgentModal);
+                            this.refresh_mcp_clients_async(false, cx);
                             cx.notify();
                         }),
                     )
@@ -3886,6 +4006,10 @@ impl GalerWorkstationView {
             .border_color(to_gpui_rgba(pal.border))
             .flex()
             .flex_col()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -4070,6 +4194,7 @@ impl GalerWorkstationView {
                     this.show_add_provider_menu = true;
                     this.model_picker_perms_open = false;
                     this.active_popover = Some(PopoverKind::ConnectAgentModal);
+                    this.refresh_mcp_clients_async(false, cx);
                     cx.notify();
                 }),
             )
@@ -4417,6 +4542,7 @@ impl GalerWorkstationView {
                                         this.model_picker_perms_open = false;
                                         this.active_popover =
                                             Some(PopoverKind::ConnectAgentModal);
+                                        this.refresh_mcp_clients_async(false, cx);
                                         cx.notify();
                                     }),
                                 )
@@ -5150,20 +5276,21 @@ impl GalerWorkstationView {
             .active_thread()
             .map_or(RuntimePermissionMode::ApprovalRequired, |t| t.permission_mode);
 
-        let mut panel = div()
-            .id("pop-quant-perms")
-            .absolute()
-            .bottom(px(96.0))
-            .w(px(344.0))
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.bg))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-quant-perms")
+                .absolute()
+                .bottom(px(96.0))
+                .w(px(344.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border))
+                .flex()
+                .flex_col()
+                .gap(px(10.0)),
+        );
 
         panel = if on_right {
             panel.right(px(self.quant_right_popover_offset()))
@@ -5255,20 +5382,21 @@ impl GalerWorkstationView {
         ];
 
         let on_right = self.engine.workspace.quant_on_right;
-        let mut panel = div()
-            .id("pop-quant-attach")
-            .absolute()
-            .bottom(px(96.0))
-            .w(px(244.0))
-            .p(px(8.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-quant-attach")
+                .absolute()
+                .bottom(px(96.0))
+                .w(px(244.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(4.0)),
+        );
 
         panel = if on_right {
             panel.right(px(self.quant_right_popover_offset()))
@@ -5410,20 +5538,21 @@ impl GalerWorkstationView {
         ];
 
         let on_right = self.engine.workspace.quant_on_right;
-        let mut panel = div()
-            .id("pop-quant-quick")
-            .absolute()
-            .bottom(px(96.0))
-            .w(px(254.0))
-            .p(px(8.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-quant-quick")
+                .absolute()
+                .bottom(px(96.0))
+                .w(px(254.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(4.0)),
+        );
 
         panel = if on_right {
             panel.right(px(self.quant_right_popover_offset()))
@@ -5534,7 +5663,15 @@ impl GalerWorkstationView {
             );
         }
 
-        let mut body = div().flex().flex_col().gap(px(7.0));
+        let mut body = div()
+            .id("cs-body-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .pr(px(4.0))
+            .gap(px(7.0));
         match tab {
             SettingsTab::Symbol => {
                 let mut style_chips = div().flex().flex_wrap().gap(px(4.0));
@@ -5632,12 +5769,64 @@ impl GalerWorkstationView {
                     .child(setting_switch_row(
                         "cs-ba",
                         "Bid / Ask Lines",
-                        cs.show_bid_ask,
+                        cs.show_bid_ask || cs.appearance.show_bid_ask_lines,
+                        pal,
+                        move |this, cx| {
+                            let next = !(cs.show_bid_ask || cs.appearance.show_bid_ask_lines);
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({ "key": "showBidAskLines", "value": next }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-sess-breaks",
+                        "Session Breaks",
+                        cs.appearance.show_session_breaks,
                         pal,
                         move |this, cx| {
                             this.dispatch_command(
                                 "chart:updateSettings",
-                                json!({ "key": "showBidAsk", "value": !cs.show_bid_ask }),
+                                json!({
+                                    "key": "showSessionBreaks",
+                                    "value": !cs.appearance.show_session_breaks
+                                }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-hl-marks",
+                        "High / Low Price Markers",
+                        cs.appearance.show_high_low_markers,
+                        pal,
+                        move |this, cx| {
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({
+                                    "key": "showHighLowMarkers",
+                                    "value": !cs.appearance.show_high_low_markers
+                                }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-vpvr",
+                        "VPVR Volume Profile (Visible Range)",
+                        cs.appearance.show_vpvr,
+                        pal,
+                        move |this, cx| {
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({
+                                    "key": "showVpvr",
+                                    "value": !cs.appearance.show_vpvr
+                                }),
                                 cx,
                             );
                         },
@@ -5779,6 +5968,30 @@ impl GalerWorkstationView {
                 }
 
                 body = body
+                    .child(setting_switch_row(
+                        "cs-auto-scale",
+                        "Auto-Scale Price Axis",
+                        cs.appearance.auto_scale,
+                        pal,
+                        move |this, cx| {
+                            let next = !cs.appearance.auto_scale;
+                            if next {
+                                let cell_idx = this
+                                    .engine
+                                    .workspace
+                                    .active_tab()
+                                    .map_or(0, |t| t.active_cell);
+                                this.auto_scale_by_cell.insert(cell_idx, true);
+                                this.manual_y_range_by_cell.remove(&cell_idx);
+                            }
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({ "key": "autoScale", "value": next }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
                     .child(setting_switch_row(
                         "cs-inv",
                         "Invert Price Scale",
@@ -5958,6 +6171,57 @@ impl GalerWorkstationView {
                         pal,
                         move |this, cx| {
                             this.dispatch_command("chart:setStay", json!({ "on": !stay }), cx);
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-sync-ch",
+                        "Sync Crosshair Across Panes",
+                        cs.appearance.sync_crosshair,
+                        pal,
+                        move |this, cx| {
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({
+                                    "key": "syncCrosshair",
+                                    "value": !cs.appearance.sync_crosshair
+                                }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-sync-sym",
+                        "Sync Symbol Across Panes",
+                        cs.appearance.sync_symbol,
+                        pal,
+                        move |this, cx| {
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({
+                                    "key": "syncSymbol",
+                                    "value": !cs.appearance.sync_symbol
+                                }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(setting_switch_row(
+                        "cs-sync-tf",
+                        "Sync Timeframe Across Panes",
+                        cs.appearance.sync_timeframe,
+                        pal,
+                        move |this, cx| {
+                            this.dispatch_command(
+                                "chart:updateSettings",
+                                json!({
+                                    "key": "syncTimeframe",
+                                    "value": !cs.appearance.sync_timeframe
+                                }),
+                                cx,
+                            );
                         },
                         cx,
                     ))
@@ -6148,24 +6412,27 @@ impl GalerWorkstationView {
             }
         }
 
-        div()
-            .id("modal-chart-settings")
-            .w(px(640.0))
-            .min_h(px(420.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .p(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
+        isolate_overlay_surface(
+            div()
+                .id("modal-chart-settings")
+                .w(px(640.0))
+                .h(px(470.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .overflow_hidden(),
+        )
+        .child(sidebar)
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
                     .child(
                         div()
                             .flex()
@@ -6304,18 +6571,19 @@ impl GalerWorkstationView {
             add_bar = strip;
         }
 
-        let mut modal = div()
-            .id("modal-connect-agent")
-            .w(px(880.0))
-            .h(px(680.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.bg))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut modal = isolate_overlay_surface(
+            div()
+                .id("modal-connect-agent")
+                .w(px(880.0))
+                .h(px(680.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border))
+                .flex()
+                .flex_col()
+                .overflow_hidden(),
+        )
             // 1. T3 Top Scope Strip: "Applying settings for [All workspaces ▾] on [DESKTOP-...]"
             .child(
                 div()
@@ -6601,7 +6869,7 @@ impl GalerWorkstationView {
             if !version_str.is_empty() {
                 title_row = title_row.child(
                     div()
-                        .font_family("Consolas")
+                        .font_family(crate::MONO_FONT)
                         .text_size(px(10.0))
                         .text_color(to_gpui_rgba(pal.fg_muted))
                         .whitespace_nowrap()
@@ -6788,11 +7056,10 @@ impl GalerWorkstationView {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    match galer_acp::launch_provider_signin(&prov_for_change) {
-                                        Ok(msg) => this.status_banner = msg,
-                                        Err(e) => this.status_banner = e,
-                                    }
-                                    cx.notify();
+                                    this.launch_provider_signin_async(
+                                        prov_for_change.clone(),
+                                        cx,
+                                    );
                                 }),
                             )
                             .child("Change account"),
@@ -6832,11 +7099,7 @@ impl GalerWorkstationView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            match galer_acp::launch_provider_signin(&prov_for_signin) {
-                                Ok(msg) => this.status_banner = msg,
-                                Err(e) => this.status_banner = e,
-                            }
-                            cx.notify();
+                            this.launch_provider_signin_async(prov_for_signin.clone(), cx);
                         }),
                     )
                     .child("Sign in")
@@ -6981,7 +7244,7 @@ impl GalerWorkstationView {
                                         )
                                         .child(
                                             div()
-                                                .font_family("Consolas")
+                                                .font_family(crate::MONO_FONT)
                                                 .text_size(px(11.0))
                                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                                 .child(ver_text),
@@ -7164,7 +7427,7 @@ impl GalerWorkstationView {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
+                                                    .font_family(crate::MONO_FONT)
                                                     .text_size(px(10.0))
                                                     .text_color(to_gpui_rgba(bar_col))
                                                     .child(format!("{:.0}%", usage_pct * 100.0)),
@@ -7232,7 +7495,7 @@ impl GalerWorkstationView {
                                 )
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(11.5))
                                         .text_color(to_gpui_rgba(pal.fg_soft))
                                         .child(hostname),
@@ -8037,7 +8300,7 @@ impl GalerWorkstationView {
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(to_gpui_rgba(pal.fg_bright))
@@ -8060,7 +8323,7 @@ impl GalerWorkstationView {
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(10.5))
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .whitespace_nowrap()
@@ -8508,7 +8771,7 @@ impl GalerWorkstationView {
                                     .child(title_line)
                                     .child(
                                         div()
-                                            .font_family("Consolas")
+                                            .font_family(crate::MONO_FONT)
                                             .text_size(px(10.0))
                                             .text_color(to_gpui_rgba(pal.fg_muted))
                                             .overflow_hidden()
@@ -9293,18 +9556,19 @@ impl GalerWorkstationView {
                 .into_any_element()
         };
 
-        div()
-            .id("modal-workflows")
-            .w(px(920.0))
-            .h(px(580.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.bg))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("modal-workflows")
+                .w(px(920.0))
+                .h(px(580.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.bg))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border))
+                .flex()
+                .flex_col()
+                .overflow_hidden(),
+        )
             .child(header)
             .child(body)
             .into_any_element()
@@ -9343,7 +9607,7 @@ impl GalerWorkstationView {
                 .flex()
                 .flex_col()
                 .gap(px(1.5))
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(10.5));
 
             for line in def.source_toml.lines() {
@@ -9421,18 +9685,8 @@ impl GalerWorkstationView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        let status = this.orchestrator.spawn_swarm(
-                                            &mut this.acp,
-                                            &mut this.engine,
-                                            &this.acp_session_id,
-                                            &run_goal,
-                                        );
-                                        if let Some(newest) = this.orchestrator.runs.first() {
-                                            this.selected_workflow_run_id = newest.run_id.clone();
-                                        }
                                         this.workflows_scope = WorkflowsScopeTab::NeedsYou;
-                                        this.status_banner = status;
-                                        cx.notify();
+                                        this.launch_async_swarm(&run_goal, cx);
                                     }),
                                 )
                                 .child("Run swarm"),
@@ -9641,7 +9895,7 @@ impl GalerWorkstationView {
                             ))
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(10.0))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
                                     .flex_shrink_0()
@@ -9872,7 +10126,7 @@ impl GalerWorkstationView {
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.5))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child(format!("{}/{}", run.done_steps(), run.steps.len())),
@@ -10048,7 +10302,7 @@ impl GalerWorkstationView {
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.5))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child(format!("{}", run.children.len())),
@@ -10345,10 +10599,17 @@ impl GalerWorkstationView {
                     || c.label.to_lowercase().contains(&q)
                     || c.category.to_lowercase().contains(&q)
             })
-            .take(14)
             .collect();
 
-        let mut list = div().flex().flex_col().gap(px(3.0));
+        let mut list = div()
+            .id("cp-list-scroll")
+            .flex()
+            .flex_col()
+            .h(px(340.0))
+            .min_h(px(0.0))
+            .pr(px(4.0))
+            .overflow_y_scroll()
+            .gap(px(3.0));
         for (idx, cmd) in filtered.iter().enumerate() {
             let cid = cmd.id;
             list = list.child(
@@ -10379,7 +10640,7 @@ impl GalerWorkstationView {
                             .flex_col()
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_gpui_rgba(pal.fg_bright))
@@ -10398,7 +10659,7 @@ impl GalerWorkstationView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(to_gpui_rgba(pal.surface_elev))
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.0))
                             .text_color(to_gpui_rgba(pal.quant_text))
                             .child(cmd.shortcut.unwrap_or(cmd.category)),
@@ -10406,18 +10667,20 @@ impl GalerWorkstationView {
             );
         }
 
-        div()
-            .id("modal-command-palette")
-            .w(px(548.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("modal-command-palette")
+                .w(px(548.0))
+                .max_h(px(480.0))
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(8.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -10466,21 +10729,22 @@ impl GalerWorkstationView {
             .as_ref()
             .map_or_else(|| "In-Memory Session".to_owned(), |p| p.display().to_string());
 
-        let mut panel = div()
-            .id("pop-tray")
-            .absolute()
-            .top(px(40.0))
-            .right(px(58.0))
-            .w(px(292.0))
-            .p(px(11.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-tray")
+                .absolute()
+                .top(px(40.0))
+                .right(px(58.0))
+                .w(px(292.0))
+                .p(px(11.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(7.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -10534,7 +10798,7 @@ impl GalerWorkstationView {
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .bg(to_gpui_rgba(pal.bg))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(11.0))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -10570,7 +10834,7 @@ impl GalerWorkstationView {
                     .p(px(7.0))
                     .rounded(px(6.0))
                     .bg(to_gpui_rgba(pal.bg))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.0))
                     .text_color(to_gpui_rgba(pal.fg_muted))
                     .flex()
@@ -10648,18 +10912,19 @@ impl GalerWorkstationView {
     ) -> impl IntoElement + use<> {
         let armed = self.engine.workspace.armed_tool.as_deref();
 
-        let mut bar = div()
-            .id("float-fav-draw-bar")
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(9.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut bar = isolate_overlay_surface(
+            div()
+                .id("float-fav-draw-bar")
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(9.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong)),
+        )
             .child(icon(IconKind::StarFilled, 12.0, to_gpui_rgba(pal.flare_warm)));
 
         for (idx, tid) in self.engine.workspace.favorite_tools.iter().enumerate() {
@@ -10731,29 +10996,71 @@ impl GalerWorkstationView {
             _ => 1,
         };
 
-        div()
-            .id("float-replay-bar")
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_gpui_rgba(pal.quant_text))
-                    .child(icon(IconKind::Replay, 13.0, to_gpui_rgba(pal.quant_text)))
-                    .child("Bar Replay"),
-            )
+        let pick_active = self.replay_pick_bar_mode;
+
+        isolate_overlay_surface(
+            div()
+                .id("float-replay-bar")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_gpui_rgba(pal.quant_text))
+                .child(icon(IconKind::Replay, 13.0, to_gpui_rgba(pal.quant_text)))
+                .child("Bar Replay"),
+        )
+        .child(
+            div()
+                .id("rpl-pick-bar")
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(to_gpui_rgba(if pick_active {
+                    pal.accent_bright
+                } else {
+                    pal.bg
+                }))
+                .text_size(px(10.5))
+                .font_weight(if pick_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(to_gpui_rgba(if pick_active {
+                    Rgba8::rgb(255, 255, 255)
+                } else {
+                    pal.fg
+                }))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.replay_pick_bar_mode = !this.replay_pick_bar_mode;
+                        this.status_banner = if this.replay_pick_bar_mode {
+                            "Bar Replay: click any candle on the chart to cut replay there"
+                                .to_owned()
+                        } else {
+                            "Exited Bar Replay bar picker".to_owned()
+                        };
+                        cx.notify();
+                    }),
+                )
+                .child(if pick_active { "Pick Bar…" } else { "Pick Bar" }),
+        )
             .child(
                 div()
                     .id("rpl-cut")
@@ -10837,7 +11144,7 @@ impl GalerWorkstationView {
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .bg(to_gpui_rgba(pal.bg))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(pal.fg_bright))
                     .cursor_pointer()
@@ -10856,7 +11163,7 @@ impl GalerWorkstationView {
             )
             .child(
                 div()
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(pal.fg_muted))
                     .child(format!("-{} bars", rp.cut_bars_from_end)),
@@ -10895,18 +11202,19 @@ impl GalerWorkstationView {
             .map_or_else(|| "BTCUSDT".to_owned(), |s| s.symbol_part().to_owned());
         let tf = self.engine.active_timeframe().label();
 
-        div()
-            .id("float-capture-pill")
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(99.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.quant_text))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("float-capture-pill")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(99.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.quant_text)),
+        )
             .child(icon(IconKind::CaptureFrame, 14.0, to_gpui_rgba(pal.quant_text)))
             .child(
                 div()
@@ -10969,11 +11277,7 @@ impl GalerWorkstationView {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let clients = if self.mcp_clients_cache.is_empty() {
-            detect_mcp_clients()
-        } else {
-            self.mcp_clients_cache.clone()
-        };
+        let clients = self.mcp_clients_cache.clone();
 
         let mut list = div()
             .flex()
@@ -11024,14 +11328,26 @@ impl GalerWorkstationView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.mcp_clients_cache = detect_mcp_clients();
-                                    this.status_banner = "Refreshed MCP client detection".to_owned();
-                                    cx.notify();
+                                    this.refresh_mcp_clients_async(true, cx);
                                 }),
                             )
                             .child("Detect"),
                     ),
             );
+
+        if clients.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(to_gpui_rgba(t3_card_bg(pal)))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border_faint))
+                    .text_size(px(11.0))
+                    .text_color(to_gpui_rgba(pal.fg_muted))
+                    .child("Scanning local MCP clients (Claude Code, Codex, Cursor)…"),
+            );
+        }
 
         for (idx, st) in clients.into_iter().enumerate() {
             let client = st.client;
@@ -11099,7 +11415,7 @@ impl GalerWorkstationView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("Consolas")
+                                            .font_family(crate::MONO_FONT)
                                             .text_size(px(9.5))
                                             .text_color(to_gpui_rgba(pal.fg_muted))
                                             .child(clip_str(&st.config_path, 54)),
@@ -11126,15 +11442,7 @@ impl GalerWorkstationView {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    if this.mcp_preview_client == Some(client) {
-                                                        this.mcp_preview_client = None;
-                                                        this.mcp_preview_data = None;
-                                                    } else {
-                                                        this.mcp_preview_client = Some(client);
-                                                        this.mcp_preview_data =
-                                                            Some(preview_mcp_install(client));
-                                                    }
-                                                    cx.notify();
+                                                    this.preview_mcp_client_async(client, cx);
                                                 }),
                                             )
                                             .child(if preview_open { "Hide" } else { "Preview" }),
@@ -11164,24 +11472,11 @@ impl GalerWorkstationView {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    match install_mcp_config(client) {
-                                                        Ok(updated) => {
-                                                            this.mcp_clients_cache =
-                                                                detect_mcp_clients();
-                                                            this.mcp_preview_data =
-                                                                Some(preview_mcp_install(client));
-                                                            this.status_banner = format!(
-                                                                "Installed GALER MCP into {lbl} ({})",
-                                                                updated.config_path
-                                                            );
-                                                        }
-                                                        Err(err) => {
-                                                            this.status_banner = format!(
-                                                                "MCP install for {lbl} failed: {err}"
-                                                            );
-                                                        }
-                                                    }
-                                                    cx.notify();
+                                                    this.install_mcp_client_async(
+                                                        client,
+                                                        lbl.clone(),
+                                                        cx,
+                                                    );
                                                 }),
                                             )
                                             .child(if st.galer_installed {
@@ -11196,7 +11491,7 @@ impl GalerWorkstationView {
                         let snippet = self
                             .mcp_preview_data
                             .as_ref()
-                            .map_or_else(String::new, |p| p.snippet.clone());
+                            .map_or_else(|| "Loading MCP config preview…".to_owned(), |p| p.snippet.clone());
                         el.child(
                             div()
                                 .p(px(8.0))
@@ -11204,7 +11499,7 @@ impl GalerWorkstationView {
                                 .bg(to_gpui_rgba(pal.bg))
                                 .border_1()
                                 .border_color(to_gpui_rgba(pal.border_faint))
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(9.5))
                                 .text_color(to_gpui_rgba(pal.fg_soft))
                                 .child(snippet),
@@ -11300,21 +11595,22 @@ impl GalerWorkstationView {
             );
         }
 
-        div()
-            .id("pop-indicator-params")
-            .absolute()
-            .top(px(124.0))
-            .left(px(self.chart_toolbar_popover_x(92.0, false)))
-            .w(px(286.0))
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        isolate_overlay_surface(
+            div()
+                .id("pop-indicator-params")
+                .absolute()
+                .top(px(124.0))
+                .left(px(self.chart_toolbar_popover_x(92.0, false)))
+                .w(px(286.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(8.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -11569,21 +11865,22 @@ impl GalerWorkstationView {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| vec![current.clone()]);
 
-        let mut panel = div()
-            .id("pop-provider-signin")
-            .absolute()
-            .top(px(120.0))
-            .right(px(160.0))
-            .w(px(220.0))
-            .p(px(6.0))
-            .rounded(px(8.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-provider-signin")
+                .absolute()
+                .top(px(120.0))
+                .right(px(160.0))
+                .w(px(220.0))
+                .p(px(6.0))
+                .rounded(px(8.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(2.0)),
+        );
 
         for (idx, method) in methods.into_iter().enumerate() {
             let sel = method == current;
@@ -11625,21 +11922,22 @@ impl GalerWorkstationView {
     /// T3-style GitHub Releases Auto-Update Popover anchored cleanly under the topbar update pill.
     fn render_update_popover(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let current_ver = env!("CARGO_PKG_VERSION");
-        let mut card = div()
-            .id("pop-auto-update")
-            .absolute()
-            .top(px(42.0))
-            .right(px(96.0))
-            .w(px(336.0))
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(to_gpui_rgba(pal.surface_elev))
-            .border_1()
-            .border_color(to_gpui_rgba(pal.border_strong))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        let mut card = isolate_overlay_surface(
+            div()
+                .id("pop-auto-update")
+                .absolute()
+                .top(px(42.0))
+                .right(px(96.0))
+                .w(px(336.0))
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(10.0)),
+        )
             .child(
                 div()
                     .flex()
@@ -11659,7 +11957,7 @@ impl GalerWorkstationView {
                             )
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(10.0))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
                                     .child(format!("v{current_ver}")),
@@ -11705,7 +12003,7 @@ impl GalerWorkstationView {
                             .border_color(to_gpui_rgba(pal.border_faint))
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_gpui_rgba(t3_emerald(pal)))
@@ -11798,18 +12096,7 @@ impl GalerWorkstationView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            url_copy.clone(),
-                                        ));
-                                        #[cfg(windows)]
-                                        {
-                                            let _ = std::process::Command::new("cmd")
-                                                .args(["/C", "start", "", &url_copy])
-                                                .spawn();
-                                        }
-                                        this.status_banner =
-                                            format!("Opened release URL: {url_copy}");
-                                        cx.notify();
+                                        this.open_external_url_async(url_copy.clone(), cx);
                                     }),
                                 )
                                 .child("View on GitHub ↗"),
@@ -11859,7 +12146,7 @@ impl GalerWorkstationView {
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.0))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child(stats_lbl),
@@ -11996,6 +12283,385 @@ impl GalerWorkstationView {
         }
 
         card.into_any_element()
+    }
+
+    /// TradingView `Alt+G` Go-To Date / Timestamp jump modal.
+    fn render_go_to_date_modal(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let active_key = self
+            .engine
+            .workspace
+            .active_cell()
+            .map(|c| (c.symbol.as_str().to_owned(), c.timeframe.seconds));
+        let latest_ms = active_key
+            .as_ref()
+            .and_then(|k| self.engine.series_cache.get(k))
+            .and_then(|s| s.last().map(|b| b.time_ms))
+            .or_else(|| self.engine.quotes.values().next().map(|q| q.timestamp_ms))
+            .unwrap_or(1_766_000_000_000);
+        let presets: [(&str, i64); 4] = [
+            ("Latest", latest_ms),
+            ("-1 Day", latest_ms.saturating_sub(86_400_000)),
+            ("-7 Days", latest_ms.saturating_sub(7 * 86_400_000)),
+            ("-30 Days", latest_ms.saturating_sub(30 * 86_400_000)),
+        ];
+        let mut quick_row = div().flex().items_center().gap(px(5.0));
+        for (idx, (lbl, target_ms)) in presets.into_iter().enumerate() {
+            quick_row = quick_row.child(
+                div()
+                    .id(SharedString::from(format!("goto-pre-{idx}")))
+                    .flex_1()
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(to_gpui_rgba(pal.bg))
+                    .border_1()
+                    .border_color(to_gpui_rgba(pal.border))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(to_gpui_rgba(pal.fg_soft))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            close_all_popovers(this);
+                            this.dispatch_command(
+                                "chart:goTo",
+                                json!({ "timestampMs": target_ms }),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(lbl),
+            );
+        }
+
+        isolate_overlay_surface(
+            div()
+                .id("modal-go-to-date")
+                .w(px(380.0))
+                .p(px(14.0))
+                .rounded(px(12.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(10.0)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(pal.fg_bright))
+                        .child("Go to Date / Timestamp (Alt+G)"),
+                )
+                .child(
+                    div()
+                        .id("goto-close")
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                close_all_popovers(this);
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon(IconKind::Close, 13.0, to_gpui_rgba(pal.fg_muted))),
+                ),
+        )
+        .child(render_text_input(
+            self,
+            "in-goto-date",
+            InputTarget::GoToDate,
+            "YYYY-MM-DD, YYYY-MM-DD HH:MM, or epoch ms…",
+            pal,
+            false,
+            cx,
+        ))
+        .child(quick_row)
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("goto-cancel")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(pal.bg))
+                        .border_1()
+                        .border_color(to_gpui_rgba(pal.border))
+                        .text_size(px(11.0))
+                        .text_color(to_gpui_rgba(pal.fg_soft))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                close_all_popovers(this);
+                                cx.notify();
+                            }),
+                        )
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("goto-submit")
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(to_gpui_rgba(pal.fg_bright))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_gpui_rgba(pal.bg))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                submit_input(this, InputTarget::GoToDate, cx);
+                            }),
+                        )
+                        .child("Go to"),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// TradingView bottom-bar Timezone Selector popover (`UTC`, `NY`, `LDN`, `FRA`, `SGP`, `TYO`).
+    fn render_timezone_menu(&self, pal: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = isolate_overlay_surface(
+            div()
+                .id("pop-timezone-menu")
+                .absolute()
+                .bottom(px(42.0))
+                .right(px(56.0))
+                .w(px(236.0))
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(3.0)),
+        )
+        .child(
+            div()
+                .px(px(6.0))
+                .pb(px(3.0))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_gpui_rgba(pal.fg_muted))
+                .child("Chart Display Timezone"),
+        );
+
+        let active_tz_offset = self
+            .engine
+            .workspace
+            .chart_settings
+            .appearance
+            .timezone_offset_mins;
+        for (idx, (_id, short_lbl, full_lbl, offset_mins)) in TIMEZONE_PRESETS.into_iter().enumerate()
+        {
+            let sel = active_tz_offset == offset_mins;
+            let short_owned = short_lbl.to_owned();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("tz-opt-{idx}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(to_gpui_rgba(if sel {
+                        pal.selected_bg
+                    } else {
+                        pal.surface_elev
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            close_all_popovers(this);
+                            this.set_timezone_offset(offset_mins, &short_owned, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(to_gpui_rgba(if sel { pal.fg_bright } else { pal.fg }))
+                            .child(full_lbl),
+                    )
+                    .when(sel, |el| {
+                        el.child(icon(IconKind::Check, 11.0, to_gpui_rgba(pal.accent_bright)))
+                    }),
+            );
+        }
+
+        panel.into_any_element()
+    }
+
+    /// TradingView price-axis hover `+` quick-action menu (`Add Alert`, `Buy Limit`, `Sell Limit`).
+    fn render_price_axis_action_menu(
+        &self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((cell_idx, price, y_frac)) = self.price_axis_action else {
+            return div().into_any_element();
+        };
+        let px_str = format_price(price);
+        let hover_bg = pal.selected_bg;
+        let top_px = (92.0 + y_frac * 460.0).clamp(92.0, 560.0);
+        let right_px = if self.engine.workspace.right_dock_open {
+            422.0
+        } else {
+            132.0
+        };
+        let qty = self.order_qty.max(0.01);
+
+        isolate_overlay_surface(
+            div()
+                .id("pop-price-axis-plus")
+                .absolute()
+                .top(px(top_px))
+                .right(px(right_px))
+                .w(px(216.0))
+                .p(px(6.0))
+                .rounded(px(9.0))
+                .bg(to_gpui_rgba(pal.surface_elev))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_strong))
+                .flex()
+                .flex_col()
+                .gap(px(2.0)),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(3.0))
+                .font_family(crate::MONO_FONT)
+                .text_size(px(10.0))
+                .text_color(to_gpui_rgba(pal.fg_muted))
+                .child(format!("Price Level · ${px_str}")),
+        )
+        .child(
+            div()
+                .id("pa-add-alert")
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_gpui_rgba(pal.flare_warm))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        close_all_popovers(this);
+                        this.set_active_cell(cell_idx, cx);
+                        this.dispatch_command(
+                            "alerts:create",
+                            json!({
+                                "condition": "crossing",
+                                "price": price,
+                                "message": format!("Price crossed ${}", format_price(price))
+                            }),
+                            cx,
+                        );
+                    }),
+                )
+                .child(format!("Add Alert @ ${px_str}")),
+        )
+        .child(
+            div()
+                .id("pa-buy-limit")
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_gpui_rgba(pal.up))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        close_all_popovers(this);
+                        this.set_active_cell(cell_idx, cx);
+                        this.dispatch_command(
+                            "router:executePaper",
+                            json!({
+                                "side": "buy",
+                                "quantity": qty,
+                                "orderType": "limit",
+                                "limitPrice": price,
+                                "timeInForce": "GTC"
+                            }),
+                            cx,
+                        );
+                        this.dispatch_command(
+                            "bottom:set",
+                            json!({ "tab": "orders", "open": true }),
+                            cx,
+                        );
+                    }),
+                )
+                .child(format!("Buy Limit ({qty:.2}) @ ${px_str}")),
+        )
+        .child(
+            div()
+                .id("pa-sell-limit")
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(to_gpui_rgba(hover_bg)))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_gpui_rgba(pal.down))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        close_all_popovers(this);
+                        this.set_active_cell(cell_idx, cx);
+                        this.dispatch_command(
+                            "router:executePaper",
+                            json!({
+                                "side": "sell",
+                                "quantity": qty,
+                                "orderType": "limit",
+                                "limitPrice": price,
+                                "timeInForce": "GTC"
+                            }),
+                            cx,
+                        );
+                        this.dispatch_command(
+                            "bottom:set",
+                            json!({ "tab": "orders", "open": true }),
+                            cx,
+                        );
+                    }),
+                )
+                .child(format!("Sell Limit ({qty:.2}) @ ${px_str}")),
+        )
+        .into_any_element()
     }
 }
 

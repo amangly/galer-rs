@@ -136,7 +136,12 @@ impl IndicatorParams {
                 p.period = 9;
                 p.fast_period = 26;
                 p.slow_period = 52;
+                p.signal_period = 26;
                 p.color_hex = Some(0x0038_BDF8);
+            }
+            "pivots" | "pivot-points" => {
+                p.period = 1;
+                p.color_hex = Some(0x00F5_9E0B);
             }
             "psar" => {
                 p.std_dev = 0.02;
@@ -190,6 +195,11 @@ impl IndicatorParams {
                 p.source = PriceSource::Hlc3;
                 p.color_hex = Some(0x00FF_8A1A);
             }
+            "vwap-bands" => {
+                p.std_dev = 1.0;
+                p.source = PriceSource::Hlc3;
+                p.color_hex = Some(0x00FF_8A1A);
+            }
             "obv" => {
                 p.color_hex = Some(0x0038_BDF8);
             }
@@ -233,7 +243,7 @@ fn meta(
     }
 }
 
-/// Built-in library catalog (27 Vela / LuxAlgo indicators across 6 categories).
+/// Built-in library catalog (29 TradingView / Vela / LuxAlgo indicators across 6 categories).
 pub fn library_catalog() -> Vec<IndicatorMeta> {
     vec![
         // Trend (11)
@@ -305,7 +315,7 @@ pub fn library_catalog() -> Vec<IndicatorMeta> {
             "Ichimoku Cloud (9, 26, 52)",
             "Trend",
             true,
-            "Ichimoku Kinko Hyo Tenkan-sen, Kijun-sen, and Senkou Span A/B cloud",
+            "Ichimoku Kinko Hyo Tenkan-sen (9), Kijun-sen (26), Senkou Span A/B cloud, and Chikou Span (26)",
         ),
         meta(
             "psar",
@@ -388,6 +398,13 @@ pub fn library_catalog() -> Vec<IndicatorMeta> {
             "Volume-Weighted Average Price with +/-1 sigma standard deviation bands",
         ),
         meta(
+            "vwap-bands",
+            "VWAP ±1σ / ±2σ Bands",
+            "Liquidity",
+            true,
+            "Session Volume-Weighted Average Price with ±1σ and ±2σ standard deviation envelopes",
+        ),
+        meta(
             "obv",
             "On-Balance Volume (OBV)",
             "Volume",
@@ -429,6 +446,13 @@ pub fn library_catalog() -> Vec<IndicatorMeta> {
             "Structure",
             true,
             "Institutional bullish and bearish origin zones preceding impulse displacement",
+        ),
+        meta(
+            "pivots",
+            "Pivot Points Standard",
+            "Structure",
+            true,
+            "Classic floor Pivot Points (P, R1-R3, S1-S3) derived from prior session High/Low/Close",
         ),
     ]
 }
@@ -803,6 +827,90 @@ pub fn vwap(bars: &[Bar]) -> ValueSeries {
     v
 }
 
+/// Session VWAP with ±1σ and ±2σ volume-weighted standard deviation envelopes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VwapBandsOutput {
+    pub vwap: ValueSeries,
+    pub upper_1: ValueSeries,
+    pub lower_1: ValueSeries,
+    pub upper_2: ValueSeries,
+    pub lower_2: ValueSeries,
+}
+
+/// Computes Session VWAP with ±`sigma1` and ±`sigma2` standard deviation bands (optional UTC daily reset).
+pub fn vwap_multi_bands(
+    bars: &[Bar],
+    source: PriceSource,
+    sigma1: f64,
+    sigma2: f64,
+    reset_daily: bool,
+) -> VwapBandsOutput {
+    let s1 = if sigma1.is_finite() && sigma1 > 0.0 {
+        sigma1
+    } else {
+        1.0
+    };
+    let s2 = if sigma2.is_finite() && sigma2 > 0.0 {
+        sigma2
+    } else {
+        s1 * 2.0
+    };
+    let n = bars.len();
+    let mut vwap = Vec::with_capacity(n);
+    let mut upper_1 = Vec::with_capacity(n);
+    let mut lower_1 = Vec::with_capacity(n);
+    let mut upper_2 = Vec::with_capacity(n);
+    let mut lower_2 = Vec::with_capacity(n);
+    let mut cum_pv = 0.0_f64;
+    let mut cum_p2v = 0.0_f64;
+    let mut cum_v = 0.0_f64;
+    let mut prev_day: Option<i64> = None;
+
+    for b in bars {
+        if reset_daily {
+            let day = b.time_ms.div_euclid(86_400_000);
+            if prev_day.is_some_and(|pd| pd != day) {
+                cum_pv = 0.0;
+                cum_p2v = 0.0;
+                cum_v = 0.0;
+            }
+            prev_day = Some(day);
+        }
+        let px = source.extract(b);
+        let vol = if b.volume.is_finite() && b.volume > 0.0 {
+            b.volume
+        } else {
+            0.0
+        };
+        cum_pv += px * vol;
+        cum_p2v += px * px * vol;
+        cum_v += vol;
+        if cum_v > 0.0 {
+            let v = cum_pv / cum_v;
+            let sd = (cum_p2v / cum_v - v * v).max(0.0).sqrt();
+            vwap.push(Some(v));
+            upper_1.push(Some(v + s1 * sd));
+            lower_1.push(Some(v - s1 * sd));
+            upper_2.push(Some(v + s2 * sd));
+            lower_2.push(Some(v - s2 * sd));
+        } else {
+            vwap.push(Some(px));
+            upper_1.push(Some(px));
+            lower_1.push(Some(px));
+            upper_2.push(Some(px));
+            lower_2.push(Some(px));
+        }
+    }
+
+    VwapBandsOutput {
+        vwap,
+        upper_1,
+        lower_1,
+        upper_2,
+        lower_2,
+    }
+}
+
 /// Session VWAP with +/- `mult` volume-weighted standard deviation bands `(vwap, upper, lower)`.
 pub fn vwap_bands(bars: &[Bar], mult: f64) -> (ValueSeries, ValueSeries, ValueSeries) {
     let mut line = Vec::with_capacity(bars.len());
@@ -993,19 +1101,30 @@ pub fn supertrend(bars: &[Bar], atr_period: usize, factor: f64) -> (ValueSeries,
     (st_out, dir_out)
 }
 
-/// Ichimoku Cloud `(tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b)`.
-pub fn ichimoku(
+/// Complete TradingView Ichimoku Kinko Hyo output including Chikou Span (lagging span).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IchimokuOutput {
+    pub tenkan_sen: ValueSeries,
+    pub kijun_sen: ValueSeries,
+    pub senkou_span_a: ValueSeries,
+    pub senkou_span_b: ValueSeries,
+    pub chikou_span: ValueSeries,
+}
+
+/// Computes full TradingView Ichimoku Cloud (`Tenkan-sen`, `Kijun-sen`, displaced `Senkou Span A/B`, and lagging `Chikou Span`).
+pub fn ichimoku_full(
     bars: &[Bar],
     tenkan: usize,
     kijun: usize,
     senkou_b: usize,
-) -> (ValueSeries, ValueSeries, ValueSeries, ValueSeries) {
+    displacement: usize,
+) -> IchimokuOutput {
     let highs: ValueSeries = bars.iter().map(|b| Some(b.high)).collect();
     let lows: ValueSeries = bars.iter().map(|b| Some(b.low)).collect();
 
     let mid_for = |len: usize| -> ValueSeries {
-        let hi = highest_values(&highs, len);
-        let lo = lowest_values(&lows, len);
+        let hi = highest_values(&highs, len.max(1));
+        let lo = lowest_values(&lows, len.max(1));
         hi.into_iter()
             .zip(lo)
             .map(|(h, l)| match (h, l) {
@@ -1028,11 +1147,11 @@ pub fn ichimoku(
         })
         .collect();
 
-    let displacement = kijun;
+    let disp = displacement;
     let mut senkou_span_a = vec![None; bars.len()];
     let mut senkou_span_b = vec![None; bars.len()];
-    for idx in displacement..bars.len() {
-        let src = idx - displacement;
+    for idx in disp..bars.len() {
+        let src = idx - disp;
         if let Some(slot) = senkou_span_a.get_mut(idx) {
             *slot = raw_span_a.get(src).and_then(|v| *v);
         }
@@ -1041,7 +1160,171 @@ pub fn ichimoku(
         }
     }
 
-    (tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b)
+    let mut chikou_span = vec![None; bars.len()];
+    for idx in 0..bars.len() {
+        if let Some(future_bar) = bars.get(idx.saturating_add(disp))
+            && let Some(slot) = chikou_span.get_mut(idx)
+        {
+            *slot = Some(future_bar.close);
+        }
+    }
+
+    IchimokuOutput {
+        tenkan_sen,
+        kijun_sen,
+        senkou_span_a,
+        senkou_span_b,
+        chikou_span,
+    }
+}
+
+/// Ichimoku Cloud `(tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b)`.
+pub fn ichimoku(
+    bars: &[Bar],
+    tenkan: usize,
+    kijun: usize,
+    senkou_b: usize,
+) -> (ValueSeries, ValueSeries, ValueSeries, ValueSeries) {
+    let full = ichimoku_full(bars, tenkan, kijun, senkou_b, kijun);
+    (
+        full.tenkan_sen,
+        full.kijun_sen,
+        full.senkou_span_a,
+        full.senkou_span_b,
+    )
+}
+
+/// Classic TradingView Pivot Points Standard (`P`, `R1..R3`, `S1..S3`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PivotPointsOutput {
+    pub p: ValueSeries,
+    pub r1: ValueSeries,
+    pub r2: ValueSeries,
+    pub r3: ValueSeries,
+    pub s1: ValueSeries,
+    pub s2: ValueSeries,
+    pub s3: ValueSeries,
+}
+
+/// Computes Standard Floor Pivot Points (`P, R1, R2, R3, S1, S2, S3`) from the prior completed session.
+///
+/// When `period <= 1`, bars are grouped by UTC day (falling back to fixed intraday chunks if all bars
+/// fall on a single UTC day). When `period > 1`, bars are grouped into contiguous `period`-bar sessions.
+pub fn pivot_points_standard(bars: &[Bar], period: usize) -> PivotPointsOutput {
+    let n = bars.len();
+    let mut p = vec![None; n];
+    let mut r1 = vec![None; n];
+    let mut r2 = vec![None; n];
+    let mut r3 = vec![None; n];
+    let mut s1 = vec![None; n];
+    let mut s2 = vec![None; n];
+    let mut s3 = vec![None; n];
+
+    if n < 2 {
+        return PivotPointsOutput {
+            p,
+            r1,
+            r2,
+            r3,
+            s1,
+            s2,
+            s3,
+        };
+    }
+
+    let mut use_utc_days = false;
+    if period <= 1
+        && let Some(first) = bars.first()
+    {
+        let first_day = first.time_ms.div_euclid(86_400_000);
+        use_utc_days = bars
+            .iter()
+            .any(|b| b.time_ms.div_euclid(86_400_000) != first_day);
+    }
+    let chunk_len = if period > 1 {
+        period.min(n.saturating_sub(1).max(1))
+    } else {
+        (n / 2).clamp(1, 24)
+    };
+
+    let session_key = |idx: usize, bar: &Bar| -> i64 {
+        if use_utc_days {
+            bar.time_ms.div_euclid(86_400_000)
+        } else {
+            (idx / chunk_len) as i64
+        }
+    };
+
+    let mut cur_key: Option<i64> = None;
+    let mut cur_hi = f64::NEG_INFINITY;
+    let mut cur_lo = f64::INFINITY;
+    let mut cur_close = 0.0_f64;
+    let mut prev_levels: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
+
+    for (idx, bar) in bars.iter().enumerate() {
+        let key = session_key(idx, bar);
+        if cur_key.is_some_and(|ck| ck != key) {
+            if cur_hi.is_finite() && cur_lo.is_finite() && cur_close.is_finite() {
+                let pp = (cur_hi + cur_lo + cur_close) / 3.0;
+                let range = cur_hi - cur_lo;
+                let lv_r1 = 2.0 * pp - cur_lo;
+                let lv_s1 = 2.0 * pp - cur_hi;
+                let lv_r2 = pp + range;
+                let lv_s2 = pp - range;
+                let lv_r3 = cur_hi + 2.0 * (pp - cur_lo);
+                let lv_s3 = cur_lo - 2.0 * (cur_hi - pp);
+                prev_levels = Some((pp, lv_r1, lv_r2, lv_r3, lv_s1, lv_s2, lv_s3));
+            }
+            cur_hi = bar.high;
+            cur_lo = bar.low;
+            cur_close = bar.close;
+            cur_key = Some(key);
+        } else {
+            if cur_key.is_none() {
+                cur_key = Some(key);
+                cur_hi = bar.high;
+                cur_lo = bar.low;
+            } else {
+                cur_hi = cur_hi.max(bar.high);
+                cur_lo = cur_lo.min(bar.low);
+            }
+            cur_close = bar.close;
+        }
+
+        if let Some((pp, lv_r1, lv_r2, lv_r3, lv_s1, lv_s2, lv_s3)) = prev_levels {
+            if let Some(slot) = p.get_mut(idx) {
+                *slot = Some(pp);
+            }
+            if let Some(slot) = r1.get_mut(idx) {
+                *slot = Some(lv_r1);
+            }
+            if let Some(slot) = r2.get_mut(idx) {
+                *slot = Some(lv_r2);
+            }
+            if let Some(slot) = r3.get_mut(idx) {
+                *slot = Some(lv_r3);
+            }
+            if let Some(slot) = s1.get_mut(idx) {
+                *slot = Some(lv_s1);
+            }
+            if let Some(slot) = s2.get_mut(idx) {
+                *slot = Some(lv_s2);
+            }
+            if let Some(slot) = s3.get_mut(idx) {
+                *slot = Some(lv_s3);
+            }
+        }
+    }
+
+    PivotPointsOutput {
+        p,
+        r1,
+        r2,
+        r3,
+        s1,
+        s2,
+        s3,
+    }
 }
 
 /// Parabolic SAR using Wilder's acceleration factor (`step`, `max_af`).
@@ -1583,12 +1866,30 @@ pub fn evaluate_with_params(
             ]
         }
         "ichimoku" => {
-            let (tenkan, kijun, span_a, span_b) = ichimoku(&bars, period, fast_p, slow_p);
+            let disp = if params.signal_period > 0 {
+                params.signal_period
+            } else {
+                fast_p
+            };
+            let out = ichimoku_full(&bars, period, fast_p, slow_p, disp);
             vec![
-                plot("Tenkan-sen", primary_color(0x0038_BDF8), true, tenkan),
-                plot("Kijun-sen", 0x00F9_5F6B, true, kijun),
-                plot("Senkou Span A", 0x0022_AB94, true, span_a),
-                plot("Senkou Span B", 0x00F5_9E0B, true, span_b),
+                plot("Tenkan-sen", primary_color(0x0038_BDF8), true, out.tenkan_sen),
+                plot("Kijun-sen", 0x00F9_5F6B, true, out.kijun_sen),
+                plot("Senkou Span A", 0x0022_AB94, true, out.senkou_span_a),
+                plot("Senkou Span B", 0x00F2_3645, true, out.senkou_span_b),
+                plot("Chikou Span", 0x00A7_8BFA, true, out.chikou_span),
+            ]
+        }
+        "pivots" | "pivot-points" => {
+            let out = pivot_points_standard(&bars, params.period);
+            vec![
+                plot("Pivot P", primary_color(0x00F5_9E0B), true, out.p),
+                plot("Pivot R1", 0x00F2_3645, true, out.r1),
+                plot("Pivot R2", 0x00FB_7185, true, out.r2),
+                plot("Pivot R3", 0x00E1_1D48, true, out.r3),
+                plot("Pivot S1", 0x0022_AB94, true, out.s1),
+                plot("Pivot S2", 0x0034_D399, true, out.s2),
+                plot("Pivot S3", 0x0010_B981, true, out.s3),
             ]
         }
         "psar" => {
@@ -1742,6 +2043,18 @@ pub fn evaluate_with_params(
                 plot(&format!("VWAP -{mult:.1}σ"), 0x00FD_BA74, true, lower),
             ]
         }
+        "vwap-bands" => {
+            let s1 = mult;
+            let s2 = mult * 2.0;
+            let out = vwap_multi_bands(&bars, params.source, s1, s2, true);
+            vec![
+                plot("VWAP", primary_color(0x00FF_8A1A), true, out.vwap),
+                plot(&format!("VWAP +{s1:.1}σ"), 0x0038_BDF8, true, out.upper_1),
+                plot(&format!("VWAP -{s1:.1}σ"), 0x0038_BDF8, true, out.lower_1),
+                plot(&format!("VWAP +{s2:.1}σ"), 0x00A7_8BFA, true, out.upper_2),
+                plot(&format!("VWAP -{s2:.1}σ"), 0x00A7_8BFA, true, out.lower_2),
+            ]
+        }
         "obv" => vec![plot("OBV", primary_color(0x0038_BDF8), false, obv(&bars))],
         "cvd" => vec![plot("CVD", primary_color(0x0034_D399), false, cvd(&bars))],
         "mfi-14" | "mfi" => vec![plot(
@@ -1841,7 +2154,7 @@ mod tests {
             "expected at least 26 indicators in catalog, found {}",
             catalog.len()
         );
-        assert_eq!(catalog.len(), 27);
+        assert_eq!(catalog.len(), 29);
 
         let series = synthetic_market_series(260);
         for meta in &catalog {
@@ -2044,5 +2357,61 @@ mod tests {
         let r_custom = evaluate_with_params(&series, "rsi-14", &rsi_7);
         assert_eq!(r_custom.first().unwrap().name, "RSI 7");
         assert!(r_custom.first().unwrap().values.get(7).unwrap().is_some());
+    }
+
+    #[test]
+    fn ichimoku_chikou_pivots_and_vwap_bands_respect_invariants() {
+        let series = synthetic_market_series(260);
+        let bars: Vec<Bar> = series.iter().collect();
+
+        // Ichimoku full includes Chikou Span shifted back by 26 bars
+        let ichi = evaluate_slug(&series, "ichimoku");
+        assert_eq!(ichi.len(), 5);
+        assert_eq!(ichi.get(4).unwrap().name, "Chikou Span");
+        assert_eq!(
+            ichi.get(4).unwrap().values.first().copied().flatten(),
+            bars.get(26).map(|b| b.close)
+        );
+        assert!(ichi.get(4).unwrap().values.last().copied().flatten().is_none());
+
+        // Pivot Points Standard strictly ordered R3 >= R2 >= R1 >= P >= S1 >= S2 >= S3
+        let piv = pivot_points_standard(&bars, 1);
+        let mut checked = 0_usize;
+        for i in 0..bars.len() {
+            if let (
+                Some(p),
+                Some(r1),
+                Some(r2),
+                Some(r3),
+                Some(s1),
+                Some(s2),
+                Some(s3),
+            ) = (
+                piv.p.get(i).and_then(|v| *v),
+                piv.r1.get(i).and_then(|v| *v),
+                piv.r2.get(i).and_then(|v| *v),
+                piv.r3.get(i).and_then(|v| *v),
+                piv.s1.get(i).and_then(|v| *v),
+                piv.s2.get(i).and_then(|v| *v),
+                piv.s3.get(i).and_then(|v| *v),
+            ) {
+                assert!(r3 >= r2 && r2 >= r1 && r1 >= p && p >= s1 && s1 >= s2 && s2 >= s3);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100);
+        assert_eq!(evaluate_slug(&series, "pivots").len(), 7);
+
+        // VWAP ±1σ/±2σ Bands strictly ordered +2σ >= +1σ >= VWAP >= -1σ >= -2σ
+        let vb = evaluate_slug(&series, "vwap-bands");
+        assert_eq!(vb.len(), 5);
+        for i in 0..bars.len() {
+            let v = vb.first().unwrap().values.get(i).and_then(|x| *x).unwrap();
+            let u1 = vb.get(1).unwrap().values.get(i).and_then(|x| *x).unwrap();
+            let l1 = vb.get(2).unwrap().values.get(i).and_then(|x| *x).unwrap();
+            let u2 = vb.get(3).unwrap().values.get(i).and_then(|x| *x).unwrap();
+            let l2 = vb.get(4).unwrap().values.get(i).and_then(|x| *x).unwrap();
+            assert!(u2 >= u1 - 1e-9 && u1 >= v - 1e-9 && v >= l1 - 1e-9 && l1 >= l2 - 1e-9);
+        }
     }
 }

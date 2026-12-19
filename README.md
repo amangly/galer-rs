@@ -52,14 +52,35 @@ Uninstall at any time:
 
 Download `GALER-0.1.1-windows-x64-portable.zip` from the [latest release](https://github.com/amangly/galer-rs/releases/latest), unzip it anywhere, and launch `galer-desktop.exe`.
 
+## macOS (Build from Source)
+
+Requires macOS 13+, Rust (2024 edition), and Xcode Command Line Tools (`xcode-select --install`).
+
+Clone the repository and build a native `.app` bundle and drag-to-install `.dmg`:
+
+```bash
+git clone https://github.com/amangly/galer-rs.git
+cd galer-rs
+chmod +x packaging/macos/build-macos.sh && ./packaging/macos/build-macos.sh
+```
+
+The script generates `GALER.icns` from `assets/galer-logo.png`, compiles release binaries for `galer-desktop` and `galer-cli`, ad-hoc signs `dist/GALER.app`, and writes `dist/GALER-0.1.1-macos-<arch>.dmg` and `dist/SHA256SUMS-macos.txt`. Pass `--universal` (with both `aarch64-apple-darwin` and `x86_64-apple-darwin` rustup targets installed) to package a universal binary, or run directly without packaging:
+
+```bash
+cargo run --release -p galer-desktop
+```
+
+On macOS, GALER stores its `galer.redb` database, window bounds, lock file, and downloaded updates in `~/Library/Application Support/GALER`, registers `galer://` deep links in `Info.plist`, and uses `Cmd` shortcuts.
+
 ## What it includes
 
-- Live GPUI charting with 12 price styles, 13 grid layouts (including asymmetric `2+1`, `1+2`, and `3+1`), stacked oscillator subpanes, 26 styled drawing tools, left-pan historical backfill, custom timeframe resampling, and bar replay. Real-time WebSocket feeds stream Binance, Bybit, OKX, and Kraken v2 orderbooks and trades with quote-currency separation and live DOM trade deltas.
-- Local AI trading desk with incremental streaming, Markdown chat rendering, multi-turn session resume, multiline soft-wrapping composer with `/` and `@` autocomplete, and persistent decision memory. Uses your installed Antigravity, Claude Code, Codex, and OpenCode CLIs over ACP, plus an MCP `2024-11-05` server (`galer-cli mcp`) and one-click client config installer.
-- Paper smart order router (`ExecutionMode::Paper` by default) supporting Market, Limit, Stop, Stop-Limit, and Trailing Stop orders, GTC/IOC/FOK, Reduce-Only, Post-Only, draggable chart SL/TP overlays, multi-watchlist and journal management, Pine Script v6 backtesting (`switch`, `input.*`, Buy-and-Hold benchmark), and persistent `%APPDATA%\GALER\galer.redb` storage.
-- 20 pure-Rust crates with `#![forbid(unsafe_code)]`, native Windows GUI startup with single-instance locking, window bounds restore, `galer://` deep links, in-app SHA-256 verified auto-updates, no background console windows, and no Electron or browser runtime.
+- Live GPUI charting with 12 price styles, 13 grid layouts (including asymmetric `2+1`, `1+2`, and `3+1`), 29 indicators with shaded GPU clouds (Ichimoku Kumo, Bollinger, Keltner, Donchian, VWAP bands, Pivot Points) and stacked oscillator subpanes, VPVR volume profile, session breaks, bid/ask lines, visible high/low markers, timezone selector, Go-To Date (`Alt+G`) with historical candle loading, bottom-bar `1D..ALL` range presets, price-axis drag scaling with hover `+` quick orders/alerts, Ruler Measure (`Shift+Click`), magnifier zoom, multi-pane crosshair sync, isolated modal scrolling, and click-to-cut Bar Replay.
+- 26 styled drawing tools with dedicated 50-step Undo/Redo, Lock All, Hide All, Duplicate, OHLC Magnet snap (`Off`/`Weak`/`Strong`), left-pan historical backfill, and real-time WebSocket feeds across Binance, Bybit, OKX, and Kraken v2 with quote-currency separation and live DOM trade deltas.
+- Local AI trading desk with incremental streaming, Markdown chat rendering, multi-turn session resume, multiline soft-wrapping composer with `/` and `@` autocomplete, persistent decision memory, and non-blocking `/swarm` 4-specialist analysis pinned strictly to your selected model that plots predictive chart markups (forward trendlines, S/R levels, Fibonacci retracements, Order Blocks, FVGs, and Long/Short projections) without ever bypassing order approval. Uses your installed Antigravity, Claude Code, Codex, and OpenCode CLIs over ACP, plus an MCP `2024-11-05` server (`galer-cli mcp`) and one-click client config installer.
+- Paper smart order router (`ExecutionMode::Paper` by default) supporting Market, Limit, Stop, Stop-Limit, and Trailing Stop orders, GTC/IOC/FOK, Reduce-Only, Post-Only, draggable chart SL/TP overlays, multi-watchlist and journal management, Pine Script v6 backtesting (`switch`, `input.*`, Buy-and-Hold benchmark), and persistent local `galer.redb` storage (`%APPDATA%\GALER` on Windows, `~/Library/Application Support/GALER` on macOS).
+- 20 pure-Rust crates with `#![forbid(unsafe_code)]`, single-instance locking, window bounds restore, `galer://` deep links, in-app SHA-256 verified auto-updates, no background console windows, and no Electron or browser runtime.
 
-## Build from source
+## Build from source (Windows)
 
 Requires Rust (2024 edition) and the Windows MSVC build tools.
 

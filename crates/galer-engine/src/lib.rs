@@ -4,10 +4,13 @@ use galer_alerts::{AlertCondition, AlertEvent, AlertOptions, AlertStore};
 use galer_backtest::{BacktestConfig, BacktestResult, run_ema_crossover, run_pine_script};
 use galer_data::{
     LiveTradeTick, LiveVenueFeedSnapshot, TradeBatchSummary, default_symbol_directory,
-    fetch_live_instrument_snapshot, generate_deterministic_series, is_crypto_instrument,
-    quote_from_series, seed_multi_venue_liquidity,
+    fetch_candles_around, fetch_live_instrument_snapshot, generate_deterministic_series,
+    is_crypto_instrument, parse_iso_timestamp_ms, quote_from_series, seed_multi_venue_liquidity,
 };
-use galer_drawings::{ChartPoint, DrawingKind, DrawingStore, catalog as drawing_catalog};
+use galer_drawings::{
+    ChartPoint, DrawingKind, DrawingObject, DrawingStore, DrawingStyle,
+    catalog as drawing_catalog,
+};
 use galer_indicators::{IndicatorPlot, evaluate_slug, library_catalog};
 use galer_liquidity::{
     DomDeltaTracker, LiquidityAggregator, PriceLevel, PriceLevelDelta, VenueBook,
@@ -45,6 +48,71 @@ pub struct TabDragState {
     pub drag_id: String,
     pub tab_id: String,
     pub title: String,
+}
+
+/// Maximum drawing-only undo/redo snapshots retained per engine instance.
+pub const MAX_DRAWING_UNDO_SNAPSHOTS: usize = 50;
+
+/// Parses a TradingView Go-To Date input (`"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM"`,
+/// `"YYYY-MM-DD HH:MM:SS"`, ISO-8601, or epoch ms string) into UTC epoch milliseconds.
+pub fn parse_goto_timestamp_ms(input: &str) -> GalerResult<i64> {
+    parse_iso_timestamp_ms(input)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+fn ytd_bars_for_timestamp(reference_ms: i64) -> usize {
+    let days = reference_ms.div_euclid(86_400_000);
+    let (year, _, _) = civil_from_days(days);
+    let jan1_ms = parse_iso_timestamp_ms(&format!("{year:04}-01-01")).unwrap_or(reference_ms);
+    let elapsed_days = reference_ms
+        .saturating_sub(jan1_ms)
+        .div_euclid(86_400_000)
+        .saturating_add(1);
+    elapsed_days.clamp(30, 366) as usize
+}
+
+/// Maps a TradingView bottom-bar range preset (`1D`, `5D`, `7D`, `1M`, `3M`, `6M`, `YTD`, `1Y`,
+/// `5Y`, `ALL`) to its canonical `(Timeframe, visible_bars)` pair.
+pub fn tradingview_range_preset(range: &str, reference_ms: i64) -> Option<(Timeframe, usize)> {
+    match range.trim().to_ascii_uppercase().as_str() {
+        "1D" => Some((Timeframe::M5, 288)),
+        "5D" => Some((Timeframe::M15, 320)),
+        "7D" => Some((Timeframe::M30, 336)),
+        "1M" => Some((Timeframe::H1, 240)),
+        "3M" => Some((Timeframe::H4, 270)),
+        "6M" => Some((Timeframe::H4, 420)),
+        "YTD" => Some((Timeframe::D1, ytd_bars_for_timestamp(reference_ms))),
+        "1Y" => Some((Timeframe::D1, 365)),
+        "5Y" => Some((Timeframe::D1, 500)),
+        "ALL" => Some((Timeframe::D1, 600)),
+        _ => None,
+    }
+}
+
+fn compute_centered_right_offset(total_bars: usize, visible_bars: usize, target_idx: usize) -> i32 {
+    if total_bars == 0 {
+        return 0;
+    }
+    let vis = visible_bars.clamp(15, total_bars.max(15));
+    let clamped_target = target_idx.min(total_bars.saturating_sub(1));
+    let desired_end = clamped_target
+        .saturating_add(vis / 2)
+        .clamp(vis.min(total_bars), total_bars);
+    let back_shift = total_bars.saturating_sub(desired_end);
+    -(back_shift.min(i32::MAX as usize) as i32)
 }
 
 /// Undoable snapshot of workspace + drawings.
@@ -148,6 +216,8 @@ pub struct GalerEngine {
     live_series_keys: BTreeSet<(String, u32)>,
     undo_stack: Vec<HistorySnapshot>,
     redo_stack: Vec<HistorySnapshot>,
+    drawing_undo_stack: Vec<DrawingStore>,
+    drawing_redo_stack: Vec<DrawingStore>,
     sim_clock_ms: i64,
     tick_counter: u64,
     next_run_seq: u64,
@@ -186,6 +256,8 @@ impl GalerEngine {
             live_series_keys: BTreeSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            drawing_undo_stack: Vec::new(),
+            drawing_redo_stack: Vec::new(),
             sim_clock_ms,
             tick_counter: 0,
             next_run_seq: 1,
@@ -244,6 +316,12 @@ impl GalerEngine {
         if let Some(rtr) = storage.load_router()? {
             self.router = rtr;
         }
+        if self.workspace.drawings_hidden || self.drawings.are_all_hidden() {
+            self.workspace.drawings_hidden = true;
+            self.drawings.set_all_hidden(true);
+        }
+        self.drawing_undo_stack.clear();
+        self.drawing_redo_stack.clear();
         self.storage_dirty = false;
         Ok(())
     }
@@ -388,6 +466,121 @@ impl GalerEngine {
         Ok(added)
     }
 
+    /// Merges fetched historical OHLCV bars (older, newer, or centered around a Go-To date)
+    /// into the cached series while preserving ascending timestamps and preferring existing
+    /// live bars on timestamp overlap. Returns the count of newly inserted bars.
+    pub fn merge_historical_bars(
+        &mut self,
+        instrument: &InstrumentId,
+        timeframe: Timeframe,
+        historical_bars: Vec<Bar>,
+    ) -> GalerResult<usize> {
+        self.prepend_historical_bars(instrument, timeframe, historical_bars)
+    }
+
+    /// Ensures a cached series exists for `(instrument, timeframe)` with at least `min_bars`
+    /// bars when using offline deterministic seed data (never overwrites live exchange data).
+    pub fn ensure_series_min_bars(
+        &mut self,
+        instrument: &InstrumentId,
+        timeframe: Timeframe,
+        min_bars: usize,
+    ) -> GalerResult<&BarSeries> {
+        let key = (instrument.as_str().to_owned(), timeframe.seconds);
+        let desired = min_bars.clamp(240, 1_000);
+        let needs_generate = match self.series_cache.get(&key) {
+            None => true,
+            Some(existing) => !self.live_series_keys.contains(&key) && existing.len() < desired,
+        };
+        if needs_generate {
+            let end_ms = self
+                .series_cache
+                .get(&key)
+                .and_then(BarSeries::last)
+                .map_or(self.sim_clock_ms, |b| b.time_ms);
+            let series = generate_deterministic_series(instrument, timeframe, desired, end_ms)?;
+            if let Some(q) = quote_from_series(&series) {
+                if is_crypto_instrument(instrument) && !self.live_depth_instruments.contains(instrument.as_str()) {
+                    let _ = seed_multi_venue_liquidity(
+                        &mut self.liquidity,
+                        instrument,
+                        q.last,
+                        q.timestamp_ms,
+                    );
+                }
+                self.quotes.entry(instrument.as_str().to_owned()).or_insert(q);
+            }
+            self.series_cache.insert(key.clone(), series);
+        }
+        self.series_cache
+            .get(&key)
+            .ok_or_else(|| GalerError::NotFound(format!("series missing for {instrument}")))
+    }
+
+    /// Centers the active chart cell's `right_offset` on the bar nearest to `target_ms`
+    /// (and propagates to sibling cells when time/date-range sync is enabled).
+    /// Returns `Some((nearest_bar_index, nearest_bar_time_ms, right_offset))`.
+    pub fn center_viewport_on_timestamp(&mut self, target_ms: i64) -> Option<(usize, i64, i32)> {
+        let (sym, tf, visible_bars) = self
+            .workspace
+            .active_cell()
+            .map(|c| (c.symbol.clone(), c.timeframe, c.visible_bars))?;
+        let key = (sym.as_str().to_owned(), tf.seconds);
+        let series = self.series_cache.get(&key)?;
+        if series.is_empty() {
+            return None;
+        }
+        let (nearest_idx, nearest_bar) = series
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.time_ms.abs_diff(target_ms))?;
+        let total = series.len();
+        let right_offset = compute_centered_right_offset(total, visible_bars, nearest_idx);
+        if let Some(cell) = self.workspace.active_cell_mut() {
+            cell.right_offset = right_offset;
+        }
+        let sync_time = self.workspace.layout_sync.time || self.workspace.layout_sync.date_range;
+        if sync_time {
+            let cell_specs: Vec<(usize, InstrumentId, Timeframe, usize)> = self
+                .workspace
+                .active_tab()
+                .map(|tab| {
+                    tab.cells
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (i, c.symbol.clone(), c.timeframe, c.visible_bars))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut offsets: Vec<(usize, i32)> = Vec::with_capacity(cell_specs.len());
+            for (idx, c_sym, c_tf, c_vis) in cell_specs {
+                let c_key = (c_sym.as_str().to_owned(), c_tf.seconds);
+                let c_off = if let Some(c_ser) = self.series_cache.get(&c_key)
+                    && !c_ser.is_empty()
+                {
+                    let c_nearest = c_ser
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, b)| b.time_ms.abs_diff(target_ms))
+                        .map_or(0, |(i, _)| i);
+                    compute_centered_right_offset(c_ser.len(), c_vis, c_nearest)
+                } else {
+                    right_offset
+                };
+                offsets.push((idx, c_off));
+            }
+            if let Some(tab) = self.workspace.active_tab_mut() {
+                for (idx, off) in offsets {
+                    if let Some(cell) = tab.cells.get_mut(idx) {
+                        cell.right_offset = off;
+                    }
+                }
+            }
+        }
+        self.storage_dirty = true;
+        Some((nearest_idx, nearest_bar.time_ms, right_offset))
+    }
+
     /// Persists workspace, settings, watchlists, drawings, alerts, and router state.
     pub fn persist_snapshot(&self) -> PersistSnapshot {
         PersistSnapshot {
@@ -453,6 +646,14 @@ impl GalerEngine {
         Ok(self.ensure_series(&sym, tf)?.clone())
     }
 
+    /// Non-mutating lookup of the active cell's currently cached [`BarSeries`], if present.
+    pub fn cached_active_series(&self) -> Option<&BarSeries> {
+        let sym = self.active_symbol()?;
+        let tf = self.active_timeframe();
+        self.series_cache
+            .get(&(sym.as_str().to_owned(), tf.seconds))
+    }
+
     pub fn active_indicator_plots(&mut self) -> GalerResult<Vec<IndicatorPlot>> {
         let slugs = self
             .workspace
@@ -473,6 +674,264 @@ impl GalerEngine {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// Returns `true` when at least one drawing history snapshot can be undone via `drawings:undo`.
+    pub fn can_undo_drawing(&self) -> bool {
+        !self.drawing_undo_stack.is_empty()
+    }
+
+    /// Returns `true` when at least one undone drawing snapshot can be redone via `drawings:redo`.
+    pub fn can_redo_drawing(&self) -> bool {
+        !self.drawing_redo_stack.is_empty()
+    }
+
+    /// Current depth of the per-engine drawing undo stack (bounded to [`MAX_DRAWING_UNDO_SNAPSHOTS`]).
+    pub fn drawing_undo_depth(&self) -> usize {
+        self.drawing_undo_stack.len()
+    }
+
+    /// Current depth of the per-engine drawing redo stack (bounded to [`MAX_DRAWING_UNDO_SNAPSHOTS`]).
+    pub fn drawing_redo_depth(&self) -> usize {
+        self.drawing_redo_stack.len()
+    }
+
+    fn push_drawing_undo_snapshot(&mut self, snapshot: DrawingStore) {
+        self.drawing_undo_stack.push(snapshot);
+        if self.drawing_undo_stack.len() > MAX_DRAWING_UNDO_SNAPSHOTS {
+            let overflow = self
+                .drawing_undo_stack
+                .len()
+                .saturating_sub(MAX_DRAWING_UNDO_SNAPSHOTS);
+            self.drawing_undo_stack.drain(0..overflow);
+        }
+        self.drawing_redo_stack.clear();
+        self.workspace.revision = self.workspace.revision.saturating_add(1);
+        self.storage_dirty = true;
+    }
+
+    /// Captures the current `DrawingStore` onto the bounded drawing undo stack before an
+    /// interactive UI drawing mutation (e.g. start of drag/move/resize/brush stroke).
+    pub fn record_drawing_undo_snapshot(&mut self) {
+        let snap = self.drawings.clone();
+        self.push_drawing_undo_snapshot(snap);
+    }
+
+    /// Reverts `self.drawings` to the most recent drawing undo snapshot without touching symbol,
+    /// timeframe, or panel state. Returns `true` if a snapshot was restored.
+    pub fn undo_drawing(&mut self) -> bool {
+        let Some(prev) = self.drawing_undo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.drawings, prev);
+        self.drawing_redo_stack.push(current);
+        if self.drawing_redo_stack.len() > MAX_DRAWING_UNDO_SNAPSHOTS {
+            let overflow = self
+                .drawing_redo_stack
+                .len()
+                .saturating_sub(MAX_DRAWING_UNDO_SNAPSHOTS);
+            self.drawing_redo_stack.drain(0..overflow);
+        }
+        self.workspace.drawings_locked_all = self.drawings.are_all_locked();
+        self.workspace.drawings_hidden = self.drawings.are_all_hidden();
+        self.workspace.revision = self.workspace.revision.saturating_add(1);
+        self.storage_dirty = true;
+        true
+    }
+
+    /// Reapplies the most recently undone drawing snapshot. Returns `true` if restored.
+    pub fn redo_drawing(&mut self) -> bool {
+        let Some(next) = self.drawing_redo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.drawings, next);
+        self.drawing_undo_stack.push(current);
+        if self.drawing_undo_stack.len() > MAX_DRAWING_UNDO_SNAPSHOTS {
+            let overflow = self
+                .drawing_undo_stack
+                .len()
+                .saturating_sub(MAX_DRAWING_UNDO_SNAPSHOTS);
+            self.drawing_undo_stack.drain(0..overflow);
+        }
+        self.workspace.drawings_locked_all = self.drawings.are_all_locked();
+        self.workspace.drawings_hidden = self.drawings.are_all_hidden();
+        self.workspace.revision = self.workspace.revision.saturating_add(1);
+        self.storage_dirty = true;
+        true
+    }
+
+    /// Returns `true` when all drawings are globally hidden (`drawings:hideAll`).
+    pub fn are_drawings_hidden(&self) -> bool {
+        self.workspace.drawings_hidden || self.drawings.are_all_hidden()
+    }
+
+    /// Returns `true` when global lock-all is active or every existing drawing is locked.
+    pub fn are_all_drawings_locked(&self) -> bool {
+        if self.drawings.objects.is_empty() {
+            self.workspace.drawings_locked_all
+        } else {
+            self.drawings.are_all_locked()
+        }
+    }
+
+    /// Returns visible drawings for `instrument` (respecting both `drawings:hideAll` and per-object hidden flags).
+    pub fn visible_drawings_for_instrument(&self, instrument: &InstrumentId) -> Vec<&DrawingObject> {
+        if self.are_drawings_hidden() {
+            Vec::new()
+        } else {
+            self.drawings.visible_for_instrument(instrument)
+        }
+    }
+
+    /// Moves a drawing by `(delta_time_ms, delta_price)`, recording a drawing undo snapshot if mutated.
+    pub fn move_drawing(&mut self, id: &str, delta_time_ms: i64, delta_price: f64) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.move_by_delta(id, delta_time_ms, delta_price) {
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resizes a drawing anchor handle, recording a drawing undo snapshot if mutated.
+    pub fn resize_drawing_anchor(
+        &mut self,
+        id: &str,
+        anchor_idx: usize,
+        new_point: ChartPoint,
+    ) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.resize_anchor(id, anchor_idx, new_point) {
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a drawing's color, recording a drawing undo snapshot if mutated.
+    pub fn set_drawing_color(&mut self, id: &str, color_hex: u32) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.set_color(id, color_hex) {
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a drawing's label, recording a drawing undo snapshot if mutated.
+    pub fn set_drawing_label(&mut self, id: &str, label: Option<String>) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.set_label(id, label) {
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a drawing's stroke/fill style, recording a drawing undo snapshot if mutated.
+    pub fn set_drawing_style(&mut self, id: &str, style: DrawingStyle) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.set_style(id, style) {
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Locks or unlocks a single drawing, recording a drawing undo snapshot if mutated.
+    pub fn set_drawing_locked(&mut self, id: &str, locked: bool) -> bool {
+        let snap = self.drawings.clone();
+        if self.drawings.set_locked(id, locked) {
+            self.workspace.drawings_locked_all = !self.drawings.objects.is_empty()
+                && self.drawings.objects.iter().all(|o| o.locked);
+            self.push_drawing_undo_snapshot(snap);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes all drawings on `instrument`, recording a drawing undo snapshot if any were removed.
+    pub fn clear_drawings_for_instrument(&mut self, instrument: &InstrumentId) -> usize {
+        let snap = self.drawings.clone();
+        let removed = self.drawings.remove_for_instrument(instrument);
+        if removed > 0 {
+            self.push_drawing_undo_snapshot(snap);
+        }
+        removed
+    }
+
+    /// Removes all drawings across all instruments, recording a drawing undo snapshot if non-empty.
+    pub fn clear_all_drawings(&mut self) -> usize {
+        if self.drawings.objects.is_empty() {
+            return 0;
+        }
+        let snap = self.drawings.clone();
+        let removed = self.drawings.objects.len();
+        self.drawings.objects.clear();
+        self.workspace.drawings_locked_all = false;
+        self.push_drawing_undo_snapshot(snap);
+        removed
+    }
+
+    /// Duplicates drawing `id` with an optional `price_offset` and `time_offset_ms`, recording a
+    /// drawing undo snapshot beforehand. Returns `(cloned_drawing, applied_price_offset)`.
+    pub fn duplicate_drawing(
+        &mut self,
+        id: &str,
+        price_offset: Option<f64>,
+        time_offset_ms: i64,
+    ) -> GalerResult<(DrawingObject, f64)> {
+        let orig = self
+            .drawings
+            .get(id)
+            .cloned()
+            .ok_or_else(|| GalerError::NotFound(format!("drawing not found: {id}")))?;
+        let offset = match price_offset {
+            Some(v) if v.is_finite() => v,
+            Some(_) => {
+                return Err(GalerError::InvalidPayload(
+                    "priceOffset must be a finite number".to_owned(),
+                ));
+            }
+            None => {
+                let ref_px = orig.points.first().map_or(0.0, |p| p.price.abs());
+                (ref_px * 0.005).max(1e-6)
+            }
+        };
+        let shifted_points: Vec<ChartPoint> = orig
+            .points
+            .iter()
+            .map(|pt| {
+                let raw_px = pt.price + offset;
+                let safe_px = if pt.price > 0.0 {
+                    raw_px.max(1e-9)
+                } else {
+                    raw_px
+                };
+                ChartPoint {
+                    time_ms: pt.time_ms.saturating_add(time_offset_ms),
+                    price: safe_px,
+                }
+            })
+            .collect();
+        let snap = self.drawings.clone();
+        let cloned = self.drawings.add_with_style(
+            orig.instrument,
+            orig.kind,
+            shifted_points,
+            orig.label,
+            orig.color_hex,
+            orig.style,
+        );
+        self.workspace.drawings_locked_all = false;
+        self.push_drawing_undo_snapshot(snap);
+        Ok((cloned, offset))
     }
 
     fn push_undo(&mut self) {
@@ -1329,33 +1788,72 @@ impl GalerEngine {
                 Ok(json!({ "ok": true, "timeframe": tf.label() }))
             }
             "chart:goTo" => {
-                let from_ms = payload
-                    .get("fromMs")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(self.sim_clock_ms.saturating_sub(86_400_000));
-                let to_ms = payload
-                    .get("toMs")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(self.sim_clock_ms);
-                let mark_time = payload.get("markTime").and_then(Value::as_i64);
-                let mark_label = payload
-                    .get("markLabel")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let explicit_ts = payload
+                    .get("timestampMs")
+                    .or_else(|| payload.get("timestamp_ms"))
+                    .or_else(|| payload.get("targetMs"))
+                    .and_then(Value::as_i64);
+                let parsed_date_ts = match payload.get("date").and_then(Value::as_str) {
+                    Some(raw_date) => Some(parse_goto_timestamp_ms(raw_date)?),
+                    None => None,
+                };
+                let explicit_from = payload.get("fromMs").and_then(Value::as_i64);
+                let explicit_to = payload.get("toMs").and_then(Value::as_i64);
+                let fetch_historical = payload
+                    .get("fetchHistorical")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let opt_sym = payload
                     .get("symbol")
                     .and_then(Value::as_str)
                     .map(InstrumentId::new)
                     .transpose()?;
+
+                let (active_sym_before, active_tf, active_vis) = self
+                    .workspace
+                    .active_cell()
+                    .map(|c| (c.symbol.clone(), c.timeframe, c.visible_bars))
+                    .ok_or_else(|| GalerError::NotFound("no active chart cell".to_owned()))?;
+                let target_sym = opt_sym.clone().unwrap_or(active_sym_before);
+                let tf_ms = i64::from(active_tf.seconds).saturating_mul(1_000).max(1_000);
+                let half_span_ms = tf_ms.saturating_mul(((active_vis / 2).max(10)) as i64);
+
+                let target_ms = explicit_ts
+                    .or(parsed_date_ts)
+                    .or_else(|| match (explicit_from, explicit_to) {
+                        (Some(f), Some(t)) => Some(f.saturating_add(t.saturating_sub(f) / 2)),
+                        (Some(f), None) => Some(f),
+                        (None, Some(t)) => Some(t),
+                        (None, None) => None,
+                    })
+                    .unwrap_or(self.sim_clock_ms);
+
+                let from_ms = explicit_from.unwrap_or_else(|| target_ms.saturating_sub(half_span_ms));
+                let to_ms = explicit_to.unwrap_or_else(|| target_ms.saturating_add(half_span_ms));
+                let mark_time = payload
+                    .get("markTime")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        if explicit_ts.is_some() || parsed_date_ts.is_some() {
+                            Some(target_ms)
+                        } else {
+                            None
+                        }
+                    });
+                let mark_label = payload
+                    .get("markLabel")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+
                 self.push_undo();
                 let sync_time =
                     self.workspace.layout_sync.time || self.workspace.layout_sync.date_range;
                 let sync_symbol = self.workspace.layout_sync.symbol;
-                let mut pairs_to_ensure: Vec<(InstrumentId, Timeframe)> = Vec::new();
+                let mut pairs_to_ensure: Vec<(InstrumentId, Timeframe)> =
+                    vec![(target_sym.clone(), active_tf)];
                 if let Some(cell) = self.workspace.active_cell_mut() {
                     if let Some(ref s) = opt_sym {
                         cell.symbol = s.clone();
-                        pairs_to_ensure.push((s.clone(), cell.timeframe));
                     }
                     cell.goto_range_ms = Some((from_ms, to_ms));
                     cell.mark_time_ms = mark_time;
@@ -1379,14 +1877,56 @@ impl GalerEngine {
                 for (s, t) in pairs_to_ensure {
                     let _ = self.ensure_series(&s, t)?;
                 }
-                Ok(json!({ "ok": true, "fromMs": from_ms, "toMs": to_ms }))
+
+                let key = (target_sym.as_str().to_owned(), active_tf.seconds);
+                let mut loaded_historical_bars = 0_usize;
+                let mut needs_historical_fetch = self.series_cache.get(&key).is_some_and(|ser| {
+                    let oldest = ser.get(0).map(|b| b.time_ms);
+                    let newest = ser.last().map(|b| b.time_ms);
+                    match (oldest, newest) {
+                        (Some(o), Some(n)) => {
+                            target_ms < o.saturating_sub(tf_ms)
+                                || target_ms > n.saturating_add(tf_ms)
+                        }
+                        _ => true,
+                    }
+                });
+
+                if needs_historical_fetch && fetch_historical {
+                    let limit = (self.workspace.chart_settings.bars_to_fetch as usize)
+                        .clamp(120, 500);
+                    if let Ok(bars) = fetch_candles_around(&target_sym, active_tf, target_ms, limit)
+                        && !bars.is_empty()
+                        && let Ok(added) =
+                            self.merge_historical_bars(&target_sym, active_tf, bars)
+                    {
+                        loaded_historical_bars = added;
+                        needs_historical_fetch = false;
+                    }
+                }
+
+                let (nearest_idx, nearest_bar_ms, right_offset) = self
+                    .center_viewport_on_timestamp(target_ms)
+                    .unwrap_or((0, target_ms, 0));
+
+                Ok(json!({
+                    "ok": true,
+                    "targetMs": target_ms,
+                    "nearestBarIndex": nearest_idx,
+                    "nearestBarTimeMs": nearest_bar_ms,
+                    "rightOffset": right_offset,
+                    "fromMs": from_ms,
+                    "toMs": to_ms,
+                    "needsHistoricalFetch": needs_historical_fetch,
+                    "loadedHistoricalBars": loaded_historical_bars,
+                }))
             }
             "chart:zoom" => {
                 let delta = payload.get("delta").and_then(Value::as_i64).unwrap_or(-16);
                 let sync_time =
                     self.workspace.layout_sync.time || self.workspace.layout_sync.date_range;
                 let visible = if let Some(cell) = self.workspace.active_cell_mut() {
-                    let next = (cell.visible_bars as i64).saturating_add(delta).clamp(20, 400);
+                    let next = (cell.visible_bars as i64).saturating_add(delta).clamp(15, 1_000);
                     cell.visible_bars = next as usize;
                     cell.visible_bars
                 } else {
@@ -1409,11 +1949,19 @@ impl GalerEngine {
                     .unwrap_or(0);
                 let sync_time =
                     self.workspace.layout_sync.time || self.workspace.layout_sync.date_range;
+                let max_back = self
+                    .workspace
+                    .active_cell()
+                    .and_then(|c| {
+                        self.series_cache
+                            .get(&(c.symbol.as_str().to_owned(), c.timeframe.seconds))
+                    })
+                    .map_or(400_i32, |s| (s.len().max(400).min(i32::MAX as usize)) as i32);
                 let offset = if let Some(cell) = self.workspace.active_cell_mut() {
                     cell.right_offset = cell
                         .right_offset
                         .saturating_add(delta as i32)
-                        .clamp(-400, 120);
+                        .clamp(-max_back, 120);
                     cell.right_offset
                 } else {
                     0
@@ -1635,7 +2183,7 @@ impl GalerEngine {
             }
             "chart:setSnap" => {
                 let mode_str = payload.get("mode").and_then(Value::as_str).unwrap_or("off");
-                let mode = match mode_str {
+                let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
                     "off" => SnapMode::Off,
                     "weak" => SnapMode::Weak,
                     "strong" => SnapMode::Strong,
@@ -1647,7 +2195,12 @@ impl GalerEngine {
                 };
                 self.push_undo();
                 self.workspace.snap = mode;
-                Ok(json!({ "ok": true, "snap": mode }))
+                self.workspace.chart_settings.appearance.set_snap_mode(mode);
+                Ok(json!({
+                    "ok": true,
+                    "snap": mode,
+                    "magnetMode": self.workspace.chart_settings.appearance.magnet_mode
+                }))
             }
             "chart:setStay" => {
                 let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
@@ -1718,6 +2271,7 @@ impl GalerEngine {
                     .get("colorHex")
                     .and_then(Value::as_u64)
                     .map_or(0x00B6_D2F9, |c| c as u32);
+                let drawing_snap = self.drawings.clone();
                 self.push_undo();
                 let obj = self
                     .drawings
@@ -1741,6 +2295,8 @@ impl GalerEngine {
                         );
                     }
                 }
+                self.workspace.drawings_locked_all = false;
+                self.push_drawing_undo_snapshot(drawing_snap);
                 if !self.workspace.stay_in_drawing {
                     self.workspace.armed_tool = None;
                 }
@@ -1769,6 +2325,7 @@ impl GalerEngine {
                 } else {
                     None
                 };
+                let drawing_snap = self.drawings.clone();
                 self.push_undo();
                 let removed = self.drawings.remove(id);
                 let mut mirrored_removed = 0_usize;
@@ -1801,6 +2358,9 @@ impl GalerEngine {
                             mirrored_removed = mirrored_removed.saturating_add(1);
                         }
                     }
+                }
+                if removed {
+                    self.push_drawing_undo_snapshot(drawing_snap);
                 }
                 Ok(json!({ "ok": removed, "id": id, "mirroredRemoved": mirrored_removed }))
             }
@@ -1932,31 +2492,71 @@ impl GalerEngine {
                     .get("range")
                     .and_then(Value::as_str)
                     .unwrap_or("7D")
-                    .to_uppercase();
-                let bars = match range.as_str() {
-                    "1D" => 48,
-                    "7D" => 96,
-                    "1M" => 130,
-                    "3M" => 165,
-                    "6M" => 190,
-                    "YTD" => 205,
-                    "1Y" => 220,
-                    "5Y" | "ALL" => 240,
-                    _ => 120,
-                };
+                    .trim()
+                    .to_ascii_uppercase();
+                let prev_tf = self.active_timeframe();
+                let ref_ms = self
+                    .active_symbol()
+                    .and_then(|sym| {
+                        self.series_cache
+                            .get(&(sym.as_str().to_owned(), prev_tf.seconds))
+                            .and_then(BarSeries::last)
+                            .map(|b| b.time_ms)
+                    })
+                    .unwrap_or(self.sim_clock_ms);
+                let (target_tf, bars) = tradingview_range_preset(&range, ref_ms)
+                    .unwrap_or((prev_tf, 120));
                 let sync_time =
                     self.workspace.layout_sync.time || self.workspace.layout_sync.date_range;
+                let sync_interval = self.workspace.layout_sync.interval;
                 self.workspace.active_range = range.clone();
-                if sync_time {
+
+                let mut pairs_to_ensure: Vec<(InstrumentId, Timeframe)> = Vec::new();
+                let active_sym = self.active_symbol();
+                if sync_time || sync_interval {
                     if let Some(tab) = self.workspace.active_tab_mut() {
-                        for cell in &mut tab.cells {
-                            cell.visible_bars = bars;
+                        let active_idx = tab.active_cell;
+                        let cell_len = tab.cells.len();
+                        for (idx, cell) in tab.cells.iter_mut().enumerate() {
+                            let is_active =
+                                idx == active_idx || (idx == 0 && active_idx >= cell_len);
+                            if is_active || sync_interval || sync_time {
+                                cell.timeframe = target_tf;
+                            }
+                            if is_active || sync_time {
+                                cell.visible_bars = bars;
+                                cell.right_offset = 0;
+                                cell.goto_range_ms = None;
+                            }
+                            pairs_to_ensure.push((cell.symbol.clone(), cell.timeframe));
                         }
                     }
                 } else if let Some(cell) = self.workspace.active_cell_mut() {
+                    cell.timeframe = target_tf;
                     cell.visible_bars = bars;
+                    cell.right_offset = 0;
+                    cell.goto_range_ms = None;
+                    pairs_to_ensure.push((cell.symbol.clone(), target_tf));
                 }
-                Ok(json!({ "ok": true, "range": range, "visibleBars": bars }))
+
+                if let Some(sym) = active_sym
+                    && let Some(tab) = self.workspace.active_tab_mut()
+                {
+                    tab.title = format!("{} · {}", sym.symbol_part(), target_tf.label());
+                }
+                for (s, t) in pairs_to_ensure {
+                    let _ = self.ensure_series_min_bars(&s, t, bars)?;
+                }
+                self.sync_active_feed_status_after_switch();
+                self.storage_dirty = true;
+                Ok(json!({
+                    "ok": true,
+                    "range": range,
+                    "timeframe": target_tf.label(),
+                    "visibleBars": bars,
+                    "rightOffset": 0,
+                    "timeframeChanged": target_tf != prev_tf,
+                }))
             }
             "orderbook:subtab" => {
                 let sub = match payload.get("subtab").and_then(Value::as_str).unwrap_or("book") {
@@ -1989,6 +2589,96 @@ impl GalerEngine {
             "drawings:toggleRail" => {
                 self.workspace.drawing_rail_collapsed = !self.workspace.drawing_rail_collapsed;
                 Ok(json!({ "ok": true, "collapsed": self.workspace.drawing_rail_collapsed }))
+            }
+            "drawings:undo" => {
+                let undone = self.undo_drawing();
+                Ok(json!({
+                    "ok": undone,
+                    "undone": undone,
+                    "canUndo": self.can_undo_drawing(),
+                    "canRedo": self.can_redo_drawing(),
+                    "count": self.drawings.objects.len(),
+                }))
+            }
+            "drawings:redo" => {
+                let redone = self.redo_drawing();
+                Ok(json!({
+                    "ok": redone,
+                    "redone": redone,
+                    "canUndo": self.can_undo_drawing(),
+                    "canRedo": self.can_redo_drawing(),
+                    "count": self.drawings.objects.len(),
+                }))
+            }
+            "drawings:lockAll" => {
+                let target_locked = payload
+                    .get("locked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| !self.are_all_drawings_locked());
+                let any_changed = self
+                    .drawings
+                    .objects
+                    .iter()
+                    .any(|obj| obj.locked != target_locked);
+                let drawing_snap = self.drawings.clone();
+                self.drawings.set_all_locked(target_locked);
+                self.workspace.drawings_locked_all = target_locked;
+                if any_changed {
+                    self.push_drawing_undo_snapshot(drawing_snap);
+                } else {
+                    self.workspace.revision = self.workspace.revision.saturating_add(1);
+                    self.storage_dirty = true;
+                }
+                Ok(json!({
+                    "ok": true,
+                    "locked": target_locked,
+                    "count": self.drawings.objects.len(),
+                    "canUndo": self.can_undo_drawing(),
+                    "canRedo": self.can_redo_drawing(),
+                }))
+            }
+            "drawings:hideAll" => {
+                let target_hidden = payload
+                    .get("hidden")
+                    .and_then(Value::as_bool)
+                    .or_else(|| payload.get("visible").and_then(Value::as_bool).map(|v| !v))
+                    .unwrap_or_else(|| !self.are_drawings_hidden());
+                self.workspace.drawings_hidden = target_hidden;
+                self.drawings.set_all_hidden(target_hidden);
+                self.workspace.revision = self.workspace.revision.saturating_add(1);
+                self.storage_dirty = true;
+                Ok(json!({
+                    "ok": true,
+                    "hidden": target_hidden,
+                    "visible": !target_hidden,
+                    "count": self.drawings.objects.len(),
+                }))
+            }
+            "drawings:duplicate" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| GalerError::InvalidPayload("missing 'id'".to_owned()))?;
+                let price_offset = payload
+                    .get("priceOffset")
+                    .or_else(|| payload.get("price_offset"))
+                    .and_then(Value::as_f64);
+                let time_offset_ms = payload
+                    .get("timeOffsetMs")
+                    .or_else(|| payload.get("time_offset_ms"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let (cloned, applied_offset) =
+                    self.duplicate_drawing(id, price_offset, time_offset_ms)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": cloned.id,
+                    "sourceId": id,
+                    "priceOffset": applied_offset,
+                    "drawing": cloned,
+                    "canUndo": self.can_undo_drawing(),
+                    "canRedo": self.can_redo_drawing(),
+                }))
             }
             "bottom:set" => {
                 if let Some(open) = payload.get("open").and_then(Value::as_bool) {
@@ -3017,7 +3707,13 @@ impl GalerEngine {
                 if let Some(cell) = self.workspace.active_cell_mut() {
                     cell.y_scale_zoom = zoom;
                 }
-                Ok(json!({ "ok": true, "zoom": zoom }))
+                self.workspace.chart_settings.appearance.auto_scale = (zoom - 1.0).abs() <= 1e-6;
+                self.storage_dirty = true;
+                Ok(json!({
+                    "ok": true,
+                    "zoom": zoom,
+                    "autoScale": self.workspace.chart_settings.appearance.auto_scale
+                }))
             }
             "chart:toggleIndicatorVisibility" => {
                 let slug = payload
@@ -3117,21 +3813,62 @@ impl GalerEngine {
                     .get("key")
                     .and_then(Value::as_str)
                     .ok_or_else(|| GalerError::InvalidPayload("missing 'key'".to_owned()))?;
-                let cs = &mut self.workspace.chart_settings;
-                if let Some(b) = payload.get("value").and_then(Value::as_bool) {
+                let val = payload
+                    .get("value")
+                    .ok_or_else(|| GalerError::InvalidPayload("missing 'value'".to_owned()))?;
+                if let Some(b) = val.as_bool() {
                     match key {
-                        "showWatermark" => cs.show_watermark = b,
-                        "showSymbolName" => cs.show_symbol_name = b,
-                        "showOhlc" => cs.show_ohlc = b,
-                        "showBarChange" => cs.show_bar_change = b,
-                        "showIndicatorTitles" => cs.show_indicator_titles = b,
-                        "showGridV" => cs.show_grid_v = b,
-                        "showGridH" => cs.show_grid_h = b,
-                        "showLastPriceLine" => cs.show_last_price_line = b,
-                        "showLastPriceLabel" => cs.show_last_price_label = b,
-                        "showCountdown" => cs.show_countdown = b,
-                        "showBidAsk" => cs.show_bid_ask = b,
-                        "invertScale" => cs.invert_scale = b,
+                        "showWatermark" => self.workspace.chart_settings.show_watermark = b,
+                        "showSymbolName" => self.workspace.chart_settings.show_symbol_name = b,
+                        "showOhlc" => self.workspace.chart_settings.show_ohlc = b,
+                        "showBarChange" => self.workspace.chart_settings.show_bar_change = b,
+                        "showIndicatorTitles" => {
+                            self.workspace.chart_settings.show_indicator_titles = b;
+                        }
+                        "showGridV" => self.workspace.chart_settings.show_grid_v = b,
+                        "showGridH" => self.workspace.chart_settings.show_grid_h = b,
+                        "showLastPriceLine" => {
+                            self.workspace.chart_settings.show_last_price_line = b;
+                        }
+                        "showLastPriceLabel" => {
+                            self.workspace.chart_settings.show_last_price_label = b;
+                        }
+                        "showCountdown" | "show_countdown" => {
+                            self.workspace.chart_settings.show_countdown = b;
+                            self.workspace.chart_settings.appearance.show_countdown = b;
+                        }
+                        "showBidAsk" | "showBidAskLines" | "show_bid_ask_lines" => {
+                            self.workspace.chart_settings.show_bid_ask = b;
+                            self.workspace.chart_settings.appearance.show_bid_ask_lines = b;
+                        }
+                        "showSessionBreaks" | "show_session_breaks" => {
+                            self.workspace.chart_settings.appearance.show_session_breaks = b;
+                        }
+                        "showHighLowMarkers" | "show_high_low_markers" => {
+                            self.workspace.chart_settings.appearance.show_high_low_markers = b;
+                        }
+                        "showVpvr" | "show_vpvr" => {
+                            self.workspace.chart_settings.appearance.show_vpvr = b;
+                        }
+                        "syncCrosshair" | "sync_crosshair" => {
+                            self.workspace.chart_settings.appearance.sync_crosshair = b;
+                            self.workspace.layout_sync.crosshair = b;
+                        }
+                        "syncSymbol" | "sync_symbol" => {
+                            self.workspace.chart_settings.appearance.sync_symbol = b;
+                            self.workspace.layout_sync.symbol = b;
+                        }
+                        "syncTimeframe" | "sync_timeframe" => {
+                            self.workspace.chart_settings.appearance.sync_timeframe = b;
+                            self.workspace.layout_sync.interval = b;
+                        }
+                        "autoScale" | "auto_scale" => {
+                            self.workspace.chart_settings.appearance.auto_scale = b;
+                            if b && let Some(cell) = self.workspace.active_cell_mut() {
+                                cell.y_scale_zoom = 1.0;
+                            }
+                        }
+                        "invertScale" => self.workspace.chart_settings.invert_scale = b,
                         "syncDrawings" => self.workspace.sync_drawings_all_charts = b,
                         "quantOnRight" => self.workspace.quant_on_right = b,
                         other => {
@@ -3140,72 +3877,207 @@ impl GalerEngine {
                             )));
                         }
                     }
-                } else if let Some(n) = payload.get("value").and_then(Value::as_u64) {
+                } else if let Some(n) = val.as_i64() {
                     match key {
-                        "rightMarginBars" => cs.right_margin_bars = (n as u32).clamp(0, 40),
-                        "barsToFetch" => cs.bars_to_fetch = (n as u32).clamp(100, 5_000),
+                        "rightMarginBars" => {
+                            self.workspace.chart_settings.right_margin_bars =
+                                n.clamp(0, 40) as u32;
+                        }
+                        "barsToFetch" => {
+                            self.workspace.chart_settings.bars_to_fetch =
+                                n.clamp(100, 5_000) as u32;
+                        }
+                        "timezoneOffsetMins" | "timezone_offset_mins" => {
+                            self.workspace.chart_settings.appearance.timezone_offset_mins =
+                                n.clamp(-720, 840) as i32;
+                        }
                         other => {
                             return Err(GalerError::InvalidPayload(format!(
                                 "unknown numeric chart setting key: {other}"
                             )));
                         }
                     }
+                } else if let Some(s) = val.as_str() {
+                    match key {
+                        "magnetMode" | "magnet_mode" => {
+                            let norm = s.trim().to_ascii_lowercase();
+                            let snap = match norm.as_str() {
+                                "off" => SnapMode::Off,
+                                "weak" => SnapMode::Weak,
+                                "strong" => SnapMode::Strong,
+                                other => {
+                                    return Err(GalerError::InvalidPayload(format!(
+                                        "invalid magnetMode: {other}"
+                                    )));
+                                }
+                            };
+                            self.workspace.snap = snap;
+                            self.workspace.chart_settings.appearance.magnet_mode = norm;
+                        }
+                        other => {
+                            return Err(GalerError::InvalidPayload(format!(
+                                "unknown string chart setting key: {other}"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(GalerError::InvalidPayload(format!(
+                        "unsupported value type for chart setting: {key}"
+                    )));
                 }
+                self.workspace.revision = self.workspace.revision.saturating_add(1);
                 self.storage_dirty = true;
-                Ok(json!({ "ok": true, "key": key }))
+                Ok(json!({
+                    "ok": true,
+                    "key": key,
+                    "appearance": self.workspace.chart_settings.appearance,
+                }))
             }
             "replay:control" => {
                 let action = payload.get("action").and_then(Value::as_str).unwrap_or("toggle");
-                let rp = &mut self.workspace.replay;
-                match action {
-                    "toggle" => {
-                        rp.active = !rp.active;
-                        if rp.active {
+                let active_len = self
+                    .active_symbol()
+                    .and_then(|sym| {
+                        self.series_cache
+                            .get(&(sym.as_str().to_owned(), self.active_timeframe().seconds))
+                            .map(BarSeries::len)
+                    })
+                    .unwrap_or(240);
+                let max_cut = active_len.saturating_sub(1);
+                {
+                    let rp = &mut self.workspace.replay;
+                    match action {
+                        "toggle" => {
+                            rp.active = !rp.active;
+                            if rp.active {
+                                rp.playing = false;
+                                rp.cut_bars_from_end = 45_usize.min(max_cut);
+                            } else {
+                                rp.playing = false;
+                                rp.cut_bars_from_end = 0;
+                                rp.cut_timestamp_ms = None;
+                            }
+                        }
+                        "play" => {
+                            rp.active = true;
+                            rp.playing = true;
+                        }
+                        "pause" => {
                             rp.playing = false;
-                            rp.cut_bars_from_end = 45;
-                        } else {
+                        }
+                        "step" => {
+                            rp.active = true;
+                            let step =
+                                payload.get("bars").and_then(Value::as_u64).unwrap_or(1) as usize;
+                            rp.cut_bars_from_end = rp.cut_bars_from_end.saturating_sub(step);
+                            if rp.cut_bars_from_end == 0 {
+                                rp.playing = false;
+                            }
+                        }
+                        "cut" => {
+                            rp.active = true;
+                            rp.playing = false;
+                            let cut = payload
+                                .get("cutBars")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(60) as usize;
+                            rp.cut_bars_from_end = cut.min(max_cut);
+                        }
+                        "speed" => {
+                            let spd =
+                                payload.get("speed").and_then(Value::as_u64).unwrap_or(1) as u32;
+                            rp.speed_x = spd.clamp(1, 10);
+                        }
+                        "exit" => {
+                            rp.active = false;
                             rp.playing = false;
                             rp.cut_bars_from_end = 0;
+                            rp.cut_timestamp_ms = None;
                         }
+                        _ => {}
                     }
-                    "play" => {
-                        rp.active = true;
-                        rp.playing = true;
-                    }
-                    "pause" => {
-                        rp.playing = false;
-                    }
-                    "step" => {
-                        rp.active = true;
-                        let step = payload.get("bars").and_then(Value::as_u64).unwrap_or(1) as usize;
-                        rp.cut_bars_from_end = rp.cut_bars_from_end.saturating_sub(step);
-                        if rp.cut_bars_from_end == 0 {
-                            rp.playing = false;
-                        }
-                    }
-                    "cut" => {
-                        rp.active = true;
-                        rp.playing = false;
-                        let cut = payload.get("cutBars").and_then(Value::as_u64).unwrap_or(60) as usize;
-                        rp.cut_bars_from_end = cut.min(200);
-                    }
-                    "speed" => {
-                        let spd = payload.get("speed").and_then(Value::as_u64).unwrap_or(1) as u32;
-                        rp.speed_x = spd.clamp(1, 10);
-                    }
-                    "exit" => {
-                        rp.active = false;
-                        rp.playing = false;
-                        rp.cut_bars_from_end = 0;
-                    }
-                    _ => {}
                 }
+                if self.workspace.replay.active {
+                    let cut = self.workspace.replay.cut_bars_from_end;
+                    let ts_opt = self.active_symbol().and_then(|sym| {
+                        let ser = self
+                            .series_cache
+                            .get(&(sym.as_str().to_owned(), self.active_timeframe().seconds))?;
+                        let keep = ser.len().saturating_sub(cut).max(1.min(ser.len()));
+                        ser.get(keep.saturating_sub(1)).map(|b| b.time_ms)
+                    });
+                    self.workspace.replay.cut_timestamp_ms = ts_opt;
+                }
+                let rp = &self.workspace.replay;
                 Ok(json!({
                     "ok": true,
                     "active": rp.active,
                     "playing": rp.playing,
                     "cutBarsFromEnd": rp.cut_bars_from_end,
+                    "cutTimestampMs": rp.cut_timestamp_ms,
                     "speed": rp.speed_x
+                }))
+            }
+            "replay:startAt" => {
+                let ts_opt = payload
+                    .get("timestampMs")
+                    .or_else(|| payload.get("timestamp_ms"))
+                    .and_then(Value::as_i64);
+                let idx_opt = payload
+                    .get("barIndex")
+                    .or_else(|| payload.get("bar_index"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if ts_opt.is_none() && idx_opt.is_none() {
+                    return Err(GalerError::InvalidPayload(
+                        "replay:startAt requires 'timestampMs' or 'barIndex'".to_owned(),
+                    ));
+                }
+                let series = self.active_series()?;
+                let total_bars = series.len();
+                if total_bars == 0 {
+                    return Err(GalerError::NotFound(
+                        "active series has no bars for Bar Replay".to_owned(),
+                    ));
+                }
+                let picked_idx = if let Some(target_ts) = ts_opt {
+                    series
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, b)| b.time_ms.abs_diff(target_ts))
+                        .map_or(0, |(i, _)| i)
+                } else {
+                    idx_opt.unwrap_or(0).min(total_bars.saturating_sub(1))
+                };
+                let picked_bar_ts = series.get(picked_idx).map_or(self.sim_clock_ms, |b| b.time_ms);
+                let keep_count = picked_idx.saturating_add(1).min(total_bars);
+                let cut_bars = total_bars.saturating_sub(keep_count);
+                let start_playing = payload
+                    .get("playing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(spd) = payload.get("speed").and_then(Value::as_u64) {
+                    self.workspace.replay.speed_x = (spd as u32).clamp(1, 10);
+                }
+                self.workspace.replay.active = true;
+                self.workspace.replay.playing = start_playing && cut_bars > 0;
+                self.workspace.replay.cut_bars_from_end = cut_bars;
+                self.workspace.replay.cut_timestamp_ms = Some(picked_bar_ts);
+                if let Some(cell) = self.workspace.active_cell_mut() {
+                    cell.right_offset = 0;
+                }
+                self.storage_dirty = true;
+                let rp = &self.workspace.replay;
+                Ok(json!({
+                    "ok": true,
+                    "active": rp.active,
+                    "playing": rp.playing,
+                    "barIndex": picked_idx,
+                    "timestampMs": picked_bar_ts,
+                    "cutBarsFromEnd": rp.cut_bars_from_end,
+                    "remainingBars": rp.cut_bars_from_end,
+                    "totalBars": total_bars,
+                    "speed": rp.speed_x,
                 }))
             }
             "orderbook:config" => {
@@ -3412,14 +4284,22 @@ impl GalerEngine {
             "layout:setSync" => {
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let val = payload.get("value").and_then(Value::as_bool).unwrap_or(false);
-                let sync = &mut self.workspace.layout_sync;
                 match key {
-                    "symbol" => sync.symbol = val,
-                    "interval" => sync.interval = val,
-                    "crosshair" => sync.crosshair = val,
-                    "time" => sync.time = val,
-                    "dateRange" => sync.date_range = val,
-                    "style" => sync.style = val,
+                    "symbol" => {
+                        self.workspace.layout_sync.symbol = val;
+                        self.workspace.chart_settings.appearance.sync_symbol = val;
+                    }
+                    "interval" | "timeframe" => {
+                        self.workspace.layout_sync.interval = val;
+                        self.workspace.chart_settings.appearance.sync_timeframe = val;
+                    }
+                    "crosshair" => {
+                        self.workspace.layout_sync.crosshair = val;
+                        self.workspace.chart_settings.appearance.sync_crosshair = val;
+                    }
+                    "time" => self.workspace.layout_sync.time = val,
+                    "dateRange" => self.workspace.layout_sync.date_range = val,
+                    "style" => self.workspace.layout_sync.style = val,
                     _ => {}
                 }
                 self.storage_dirty = true;
@@ -3700,7 +4580,11 @@ mod tests {
             .unwrap();
         {
             let tab = engine.workspace.active_tab().unwrap();
-            assert!(tab.cells.iter().all(|c| c.visible_bars == 130));
+            assert!(
+                tab.cells
+                    .iter()
+                    .all(|c| c.timeframe == Timeframe::H1 && c.visible_bars == 240)
+            );
         }
 
         engine
@@ -4737,5 +5621,303 @@ mod tests {
             true,
         );
         assert_eq!(evs_closed.len(), 1);
+    }
+
+    #[test]
+    fn tradingview_drawing_undo_redo_lock_hide_and_duplicate_work() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let sym = engine.active_symbol().unwrap();
+        assert!(!engine.can_undo_drawing());
+        assert!(!engine.can_redo_drawing());
+        assert!(!engine.are_drawings_hidden());
+        assert!(!engine.are_all_drawings_locked());
+
+        // 1. Add two drawings -> undo stack records both
+        let d1 = engine
+            .dispatch(
+                "chart:addDrawing",
+                json!({
+                    "type": "hline",
+                    "points": [{ "time_ms": 1_766_050_484_000_i64, "price": 90_000.0 }],
+                    "label": "Support",
+                    "colorHex": 0x0022_C55E_u64
+                }),
+            )
+            .unwrap();
+        let d1_id = d1.get("id").and_then(Value::as_str).unwrap().to_owned();
+        let d2 = engine
+            .dispatch(
+                "chart:addDrawing",
+                json!({
+                    "type": "hline",
+                    "points": [{ "time_ms": 1_766_050_484_000_i64, "price": 95_000.0 }],
+                    "label": "Resistance"
+                }),
+            )
+            .unwrap();
+        let d2_id = d2.get("id").and_then(Value::as_str).unwrap().to_owned();
+        assert_eq!(engine.drawings.objects.len(), 2);
+        assert_eq!(engine.drawing_undo_depth(), 2);
+
+        // 2. Duplicate d1 with explicit priceOffset
+        let dup = engine
+            .dispatch(
+                "drawings:duplicate",
+                json!({ "id": d1_id, "priceOffset": 500.0 }),
+            )
+            .unwrap();
+        assert_eq!(dup.get("ok").and_then(Value::as_bool), Some(true));
+        let dup_id = dup.get("id").and_then(Value::as_str).unwrap().to_owned();
+        assert_ne!(dup_id, d1_id);
+        let dup_obj = engine.drawings.get(&dup_id).unwrap();
+        assert!((dup_obj.points.first().unwrap().price - 90_500.0).abs() < 1e-6);
+        assert_eq!(dup_obj.color_hex, 0x0022_C55E);
+        assert_eq!(engine.drawings.objects.len(), 3);
+
+        // 3. Move & resize record undo snapshots cleanly
+        assert!(engine.move_drawing(&dup_id, 900_000, 100.0));
+        assert!((engine.drawings.get(&dup_id).unwrap().points.first().unwrap().price - 90_600.0).abs() < 1e-6);
+
+        // 4. drawings:undo reverts move -> duplicate -> d2, and drawings:redo reapplies
+        let u1 = engine.dispatch("drawings:undo", json!({})).unwrap();
+        assert_eq!(u1.get("undone").and_then(Value::as_bool), Some(true));
+        assert!((engine.drawings.get(&dup_id).unwrap().points.first().unwrap().price - 90_500.0).abs() < 1e-6);
+
+        let u2 = engine.dispatch("drawings:undo", json!({})).unwrap();
+        assert_eq!(u2.get("count").and_then(Value::as_u64), Some(2));
+        assert!(engine.drawings.get(&dup_id).is_none());
+
+        let r1 = engine.dispatch("drawings:redo", json!({})).unwrap();
+        assert_eq!(r1.get("redone").and_then(Value::as_bool), Some(true));
+        assert_eq!(engine.drawings.objects.len(), 3);
+
+        // 5. drawings:lockAll toggles / sets lock on all drawings
+        let lock_res = engine.dispatch("drawings:lockAll", json!({})).unwrap();
+        assert_eq!(lock_res.get("locked").and_then(Value::as_bool), Some(true));
+        assert!(engine.drawings.objects.iter().all(|o| o.locked));
+        assert!(engine.are_all_drawings_locked());
+        // Locked drawings refuse moves without polluting undo stack
+        let depth_before_noop = engine.drawing_undo_depth();
+        assert!(!engine.move_drawing(&d2_id, 0, 50.0));
+        assert_eq!(engine.drawing_undo_depth(), depth_before_noop);
+
+        let unlock_res = engine
+            .dispatch("drawings:lockAll", json!({ "locked": false }))
+            .unwrap();
+        assert_eq!(unlock_res.get("locked").and_then(Value::as_bool), Some(false));
+        assert!(engine.drawings.objects.iter().all(|o| !o.locked));
+
+        // 6. drawings:hideAll toggles / sets visibility (synced with DrawingStore::all_hidden)
+        let hide_res = engine.dispatch("drawings:hideAll", json!({})).unwrap();
+        assert_eq!(hide_res.get("hidden").and_then(Value::as_bool), Some(true));
+        assert!(engine.drawings.are_all_hidden());
+        assert!(engine.visible_drawings_for_instrument(&sym).is_empty());
+        assert!(engine.drawings.visible_for_instrument(&sym).is_empty());
+        let show_res = engine
+            .dispatch("drawings:hideAll", json!({ "hidden": false }))
+            .unwrap();
+        assert_eq!(show_res.get("hidden").and_then(Value::as_bool), Some(false));
+        assert!(!engine.drawings.are_all_hidden());
+        assert_eq!(engine.visible_drawings_for_instrument(&sym).len(), 3);
+
+        // 7. Bounded to MAX_DRAWING_UNDO_SNAPSHOTS (50)
+        for i in 0..70_u32 {
+            let _ = engine
+                .dispatch(
+                    "chart:addDrawing",
+                    json!({
+                        "type": "hline",
+                        "points": [{ "time_ms": 1_766_050_484_000_i64, "price": 90_000.0 + f64::from(i) }]
+                    }),
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.drawing_undo_depth(), MAX_DRAWING_UNDO_SNAPSHOTS);
+    }
+
+    #[test]
+    fn chart_appearance_settings_update_and_persist_in_redb() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let updates = [
+            ("showSessionBreaks", json!(true)),
+            ("showHighLowMarkers", json!(true)),
+            ("showBidAskLines", json!(true)),
+            ("showCountdown", json!(false)),
+            ("showVpvr", json!(true)),
+            ("magnetMode", json!("strong")),
+            ("timezoneOffsetMins", json!(-300)),
+            ("syncCrosshair", json!(false)),
+            ("syncSymbol", json!(true)),
+            ("syncTimeframe", json!(true)),
+            ("autoScale", json!(false)),
+        ];
+        for (key, value) in updates {
+            let res = engine
+                .dispatch("chart:updateSettings", json!({ "key": key, "value": value }))
+                .unwrap();
+            assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        }
+        let app = engine.workspace.appearance();
+        assert!(app.show_session_breaks);
+        assert!(app.show_high_low_markers);
+        assert!(app.show_bid_ask_lines);
+        assert!(engine.workspace.chart_settings.show_bid_ask);
+        assert!(!app.show_countdown);
+        assert!(!engine.workspace.chart_settings.show_countdown);
+        assert!(app.show_vpvr);
+        assert_eq!(app.magnet_mode, "strong");
+        assert_eq!(engine.workspace.snap, SnapMode::Strong);
+        assert_eq!(app.timezone_offset_mins, -300);
+        assert!(!app.sync_crosshair);
+        assert!(!engine.workspace.layout_sync.crosshair);
+        assert!(app.sync_symbol);
+        assert!(engine.workspace.layout_sync.symbol);
+        assert!(app.sync_timeframe);
+        assert!(engine.workspace.layout_sync.interval);
+        assert!(!app.auto_scale);
+
+        // Round-trip through real redb storage
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir()
+            .join("galer-rs-tests")
+            .join(format!("appearance-{nanos}.redb"));
+        let storage = GalerStorage::open(&db_path).unwrap();
+        engine.persist_to_storage(&storage).unwrap();
+
+        let mut reloaded = GalerEngine::new_seeded().unwrap();
+        reloaded.hydrate_from_storage(&storage).unwrap();
+        assert_eq!(reloaded.workspace.appearance(), engine.workspace.appearance());
+        assert_eq!(reloaded.workspace.appearance().timezone_offset_mins, -300);
+        assert_eq!(reloaded.workspace.appearance().magnet_mode, "strong");
+        assert!(reloaded.workspace.appearance().show_vpvr);
+        let _ = std::fs::remove_file(&db_path);
+
+        // Legacy WorkspaceDocument JSON omitting new fields must deserialize cleanly via #[serde(default)]
+        let mut legacy_val = serde_json::to_value(&engine.workspace).unwrap();
+        if let Some(obj) = legacy_val.as_object_mut() {
+            obj.remove("drawings_hidden");
+            obj.remove("drawings_locked_all");
+            if let Some(cs) = obj.get_mut("chart_settings").and_then(Value::as_object_mut) {
+                cs.remove("appearance");
+            }
+            if let Some(rp) = obj.get_mut("replay").and_then(Value::as_object_mut) {
+                rp.remove("cut_timestamp_ms");
+            }
+        }
+        let hydrated: WorkspaceDocument = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(
+            hydrated.chart_settings.appearance,
+            galer_workspace::ChartAppearanceSettings::default()
+        );
+        assert!(!hydrated.drawings_hidden);
+        assert!(!hydrated.drawings_locked_all);
+        assert_eq!(hydrated.replay.cut_timestamp_ms, None);
+    }
+
+    #[test]
+    fn tradingview_goto_date_and_range_presets_work() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let series = engine.active_series().unwrap();
+        let mid_idx = 100_usize;
+        let mid_bar = series.get(mid_idx).unwrap();
+
+        // 1. Go-To by exact timestampMs centers viewport on mid_idx
+        let res = engine
+            .dispatch("chart:goTo", json!({ "timestampMs": mid_bar.time_ms }))
+            .unwrap();
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(res.get("nearestBarIndex").and_then(Value::as_u64), Some(mid_idx as u64));
+        assert_eq!(res.get("needsHistoricalFetch").and_then(Value::as_bool), Some(false));
+        let off = engine.workspace.active_cell().unwrap().right_offset;
+        assert_eq!(off, -80);
+
+        // 2. Go-To by ISO date string older than cached series flags needsHistoricalFetch = true
+        let old_res = engine
+            .dispatch("chart:goTo", json!({ "date": "2024-06-15 12:00" }))
+            .unwrap();
+        assert_eq!(old_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(old_res.get("needsHistoricalFetch").and_then(Value::as_bool), Some(true));
+        assert!(engine.dispatch("chart:goTo", json!({ "date": "bad-date" })).is_err());
+
+        // 3. All TradingView bottom-bar ranges select canonical timeframes + visible bar spans
+        let expected: &[(&str, Timeframe, usize)] = &[
+            ("1D", Timeframe::M5, 288),
+            ("5D", Timeframe::M15, 320),
+            ("7D", Timeframe::M30, 336),
+            ("1M", Timeframe::H1, 240),
+            ("3M", Timeframe::H4, 270),
+            ("6M", Timeframe::H4, 420),
+            ("1Y", Timeframe::D1, 365),
+            ("5Y", Timeframe::D1, 500),
+            ("ALL", Timeframe::D1, 600),
+        ];
+        for &(rng, exp_tf, exp_vis) in expected {
+            let out = engine
+                .dispatch("chart:setRange", json!({ "range": rng }))
+                .unwrap();
+            assert_eq!(out.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(out.get("timeframe").and_then(Value::as_str), Some(exp_tf.label().as_str()));
+            let cell = engine.workspace.active_cell().unwrap();
+            assert_eq!(cell.timeframe, exp_tf);
+            assert_eq!(cell.visible_bars, exp_vis);
+            assert_eq!(cell.right_offset, 0);
+        }
+        let ytd = engine
+            .dispatch("chart:setRange", json!({ "range": "YTD" }))
+            .unwrap();
+        assert_eq!(ytd.get("timeframe").and_then(Value::as_str), Some("1D"));
+        let ytd_vis = engine.workspace.active_cell().unwrap().visible_bars;
+        assert!((30..=366).contains(&ytd_vis));
+    }
+
+    #[test]
+    fn replay_start_at_anchors_exact_bar_by_index_and_timestamp() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let series = engine.active_series().unwrap();
+        let total = series.len();
+        assert_eq!(total, 240);
+
+        // Pick bar 100 by timestampMs
+        let target_bar = series.get(100).unwrap();
+        let res = engine
+            .dispatch("replay:startAt", json!({ "timestampMs": target_bar.time_ms }))
+            .unwrap();
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(res.get("barIndex").and_then(Value::as_u64), Some(100));
+        assert_eq!(res.get("timestampMs").and_then(Value::as_i64), Some(target_bar.time_ms));
+        assert_eq!(res.get("cutBarsFromEnd").and_then(Value::as_u64), Some(139));
+        assert!(engine.workspace.replay.active);
+        assert!(!engine.workspace.replay.playing);
+        assert_eq!(engine.workspace.replay.cut_bars_from_end, 139);
+        assert_eq!(engine.workspace.replay.cut_timestamp_ms, Some(target_bar.time_ms));
+        assert_eq!(engine.workspace.active_cell().unwrap().right_offset, 0);
+
+        // Pick bar 150 by barIndex with playing = true and speed = 5
+        let res2 = engine
+            .dispatch(
+                "replay:startAt",
+                json!({ "barIndex": 150, "playing": true, "speed": 5 }),
+            )
+            .unwrap();
+        assert_eq!(res2.get("barIndex").and_then(Value::as_u64), Some(150));
+        assert_eq!(res2.get("cutBarsFromEnd").and_then(Value::as_u64), Some(89));
+        assert!(engine.workspace.replay.playing);
+        assert_eq!(engine.workspace.replay.speed_x, 5);
+
+        // Stepping advances cut_timestamp_ms cleanly to bar 151
+        let _ = engine
+            .dispatch("replay:control", json!({ "action": "step", "bars": 1 }))
+            .unwrap();
+        assert_eq!(engine.workspace.replay.cut_bars_from_end, 88);
+        assert_eq!(
+            engine.workspace.replay.cut_timestamp_ms,
+            Some(series.get(151).unwrap().time_ms)
+        );
+
+        // Missing both timestampMs and barIndex errors cleanly
+        assert!(engine.dispatch("replay:startAt", json!({})).is_err());
     }
 }

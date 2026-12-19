@@ -482,7 +482,7 @@ fn render_metric_pill(metric: &ToolMetricBadge, pal: ThemePalette) -> AnyElement
         .py(px(2.5))
         .rounded(px(4.0))
         .bg(to_gpui_rgba(bg))
-        .font_family("Consolas")
+        .font_family(crate::MONO_FONT)
         .text_size(px(9.5))
         .line_height(px(13.0))
         .text_color(to_gpui_rgba(fg))
@@ -574,7 +574,7 @@ fn render_tool_preview_table(table: &ToolPreviewTable, pal: ThemePalette) -> Any
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(to_gpui_rgba(pal.fg_muted));
@@ -600,7 +600,7 @@ fn render_tool_preview_table(table: &ToolPreviewTable, pal: ThemePalette) -> Any
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.5))
                 .text_color(to_gpui_rgba(if col_idx == 0 {
                     pal.fg
@@ -622,7 +622,7 @@ fn render_tool_preview_table(table: &ToolPreviewTable, pal: ThemePalette) -> Any
         wrap = wrap.child(
             div()
                 .pt(px(2.0))
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.0))
                 .text_color(to_gpui_rgba(pal.fg_muted))
                 .child(format!("+{hidden_rows} more rows")),
@@ -702,7 +702,7 @@ fn render_tool_call_card(
                 .py(px(0.5))
                 .rounded(px(3.5))
                 .bg(to_gpui_rgba(pal.surface_elev))
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.0))
                 .text_color(to_gpui_rgba(t3_calm_blue(pal)))
                 .whitespace_nowrap()
@@ -714,7 +714,7 @@ fn render_tool_call_card(
     if tc.elapsed_ms > 0 {
         right_cluster = right_cluster.child(
             div()
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.5))
                 .text_color(to_gpui_rgba(pal.fg_muted))
                 .whitespace_nowrap()
@@ -825,7 +825,7 @@ fn render_tool_call_card(
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(9.5))
                             .text_color(to_gpui_rgba(pal.fg_muted))
                             .child(caption),
@@ -866,7 +866,7 @@ fn render_tool_call_card(
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(9.5))
                             .text_color(to_gpui_rgba(pal.fg_soft))
                             .child(truncate_chars(&args_str, 180)),
@@ -894,7 +894,7 @@ fn render_tool_call_card(
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(9.5))
                             .text_color(to_gpui_rgba(pal.fg_soft))
                             .child(truncate_chars(&out_str, 220)),
@@ -916,7 +916,7 @@ fn render_tool_call_card(
         if !has_body && !tc.detail.is_empty() {
             detail_box = detail_box.child(
                 div()
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.0))
                     .text_color(to_gpui_rgba(pal.fg_soft))
                     .child(tc.detail.clone()),
@@ -1537,7 +1537,7 @@ fn render_inline_markdown_row(text: &str, size_px: f32, pal: ThemePalette) -> An
                         .bg(to_gpui_rgba(pal.surface_elev))
                         .border_1()
                         .border_color(to_gpui_rgba(t3_hairline(pal)))
-                        .font_family("Consolas")
+                        .font_family(crate::MONO_FONT)
                         .text_size(px((size_px - 1.0).max(9.5)))
                         .text_color(to_gpui_rgba(pal.quant_text))
                         .child(s),
@@ -1618,7 +1618,7 @@ fn render_markdown_message(
                             .gap(px(5.0))
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(10.5))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
                                     .child(num),
@@ -1652,7 +1652,7 @@ fn render_markdown_message(
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.0));
                 let mut hdr_row = div()
                     .flex()
@@ -1711,7 +1711,7 @@ fn render_markdown_message(
                     .gap(px(1.5))
                     .px(px(8.0))
                     .py(px(6.0))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(pal.fg_bright));
                 for ln in code.lines() {
@@ -1743,7 +1743,7 @@ fn render_markdown_message(
                                 .bg(to_gpui_rgba(pal.bg))
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(to_gpui_rgba(pal.fg_muted))
                                         .child(lang_lbl),
@@ -1867,21 +1867,8 @@ fn spawn_quant_swarm(
     this: &mut GalerWorkstationView,
     cx: &mut Context<GalerWorkstationView>,
 ) {
-    let status = this.orchestrator.spawn_swarm(
-        &mut this.acp,
-        &mut this.engine,
-        &this.acp_session_id,
-        "Analyze chart liquidity & route",
-    );
-    this.materialize_pending_snapshots();
-    this.sync_thread_activity_timestamps();
-    if let Some(first_run) = this.orchestrator.runs.first() {
-        this.selected_workflow_run_id = first_run.run_id.clone();
-    }
-    this.flush_storage_async(cx);
-    this.persist_orchestrator();
-    this.status_banner = status;
-    cx.notify();
+    this.quant_panel_view = QuantPanelView::Chat;
+    this.launch_async_swarm("Analyze chart liquidity & route", cx);
 }
 
 fn render_workflow_progress_track(
@@ -2352,6 +2339,7 @@ impl GalerWorkstationView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             spawn_quant_swarm(this, cx);
                         }),
                     )
@@ -2539,7 +2527,7 @@ impl GalerWorkstationView {
                             .when(!entry.model_badge.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(to_gpui_rgba(pal.border_strong))
                                         .child(truncate_chars(&entry.model_badge, 24)),
@@ -2591,7 +2579,7 @@ impl GalerWorkstationView {
                                 })
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(9.5))
                                         .text_color(to_gpui_rgba(pal.border_strong))
                                         .child(format!("{} chars", thought.len())),
@@ -2992,7 +2980,7 @@ impl GalerWorkstationView {
                         .bg(to_gpui_rgba(pal.surface))
                         .border_1()
                         .border_color(to_gpui_rgba(hairline))
-                        .font_family("Consolas")
+                        .font_family(crate::MONO_FONT)
                         .text_size(px(10.0))
                         .child(
                             div()
@@ -3409,7 +3397,7 @@ impl GalerWorkstationView {
             )
             .child(
                 div()
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.5))
                     .text_color(to_gpui_rgba(pal.fg_soft))
                     .overflow_hidden()
@@ -3716,7 +3704,7 @@ impl GalerWorkstationView {
                     .py(px(0.5))
                     .rounded(px(3.5))
                     .bg(to_gpui_rgba(pal.bg))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(9.5))
                     .text_color(to_gpui_rgba(pal.fg_muted))
                     .child(cw.clone()),
@@ -3811,7 +3799,7 @@ impl GalerWorkstationView {
                         )
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(to_gpui_rgba(badge_col))
@@ -3970,7 +3958,7 @@ impl GalerWorkstationView {
                             .child(
                                 div()
                                     .px(px(4.0))
-                                    .font_family("Consolas")
+                                    .font_family(crate::MONO_FONT)
                                     .text_size(px(9.0))
                                     .text_color(to_gpui_rgba(pal.fg_muted))
                                     .whitespace_nowrap()
@@ -4002,6 +3990,7 @@ impl GalerWorkstationView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 submit_input(this, InputTarget::QuantPrompt, cx);
                                             }),
                                         )
@@ -4026,7 +4015,12 @@ impl GalerWorkstationView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            if is_working {
+                                            cx.stop_propagation();
+                                            let active_working = this
+                                                .orchestrator
+                                                .active_thread()
+                                                .is_some_and(|t| t.status == ThreadStatus::Working);
+                                            if active_working {
                                                 this.cancel_active_turn(cx);
                                             } else {
                                                 submit_input(this, InputTarget::QuantPrompt, cx);
@@ -4103,6 +4097,7 @@ impl GalerWorkstationView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     spawn_quant_swarm(this, cx);
                                 }),
                             )
@@ -5276,7 +5271,7 @@ impl GalerWorkstationView {
                             .bg(to_gpui_rgba(pal.surface_elev))
                             .border_1()
                             .border_color(to_gpui_rgba(pal.border_faint))
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.5))
                             .text_color(to_gpui_rgba(pal.fg_soft))
                             .cursor_pointer()
@@ -5404,7 +5399,7 @@ impl GalerWorkstationView {
             .flex()
             .flex_col()
             .flex_1()
-            .font_family("Consolas")
+            .font_family(crate::MONO_FONT)
             .overflow_hidden();
 
         match sub {
@@ -6061,7 +6056,7 @@ impl GalerWorkstationView {
             .px(px(10.0))
             .border_t_1()
             .border_color(to_gpui_rgba(pal.chrome_line))
-            .font_family("Consolas")
+            .font_family(crate::MONO_FONT)
             .text_size(px(11.0))
             .child(
                 div()
@@ -6635,7 +6630,7 @@ impl GalerWorkstationView {
                                 .flex()
                                 .flex_col()
                                 .items_end()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .child(
                                     div()
                                         .text_size(px(10.5))
@@ -6780,7 +6775,7 @@ impl GalerWorkstationView {
                         .text_size(px(9.5))
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child(age),
                         )
@@ -6823,7 +6818,7 @@ impl GalerWorkstationView {
                         )
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(9.5))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child("00:14:25 left"),
@@ -6838,7 +6833,7 @@ impl GalerWorkstationView {
                             div()
                                 .flex()
                                 .justify_between()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(9.5))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child(format!(
@@ -6927,7 +6922,7 @@ impl GalerWorkstationView {
                             div()
                                 .flex()
                                 .justify_between()
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(9.5))
                                 .text_color(to_gpui_rgba(pal.fg_muted))
                                 .child(format!(
@@ -6988,7 +6983,7 @@ impl GalerWorkstationView {
             .bg(to_gpui_rgba(pal.surface_elev))
             .border_1()
             .border_color(to_gpui_rgba(pal.border))
-            .font_family("Consolas")
+            .font_family(crate::MONO_FONT)
             .child(
                 div()
                     .flex()
@@ -7150,7 +7145,7 @@ impl GalerWorkstationView {
                     .bg(to_gpui_rgba(if sel { pal.fg_bright } else { pal.bg }))
                     .border_1()
                     .border_color(to_gpui_rgba(pal.border_faint))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(9.0))
                     .text_color(to_gpui_rgba(if sel { pal.bg } else { pal.fg_muted }))
                     .cursor_pointer()
@@ -7256,7 +7251,7 @@ impl GalerWorkstationView {
                     } else {
                         pal.surface_elev
                     }))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.0))
                     .text_color(to_gpui_rgba(if active { pal.bg } else { pal.fg_soft }))
                     .flex()
@@ -7601,7 +7596,7 @@ impl GalerWorkstationView {
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -7641,7 +7636,7 @@ impl GalerWorkstationView {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .child(
                         div()
                             .flex()
@@ -7854,7 +7849,7 @@ impl GalerWorkstationView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("Consolas")
+                                            .font_family(crate::MONO_FONT)
                                             .text_size(px(9.5))
                                             .text_color(to_gpui_rgba(pal.fg_muted))
                                             .child(format!(
@@ -8026,7 +8021,7 @@ impl GalerWorkstationView {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .font_family("Consolas")
+                                            .font_family(crate::MONO_FONT)
                                             .text_color(to_gpui_rgba(pal.fg_muted))
                                             .child(entry.symbol.clone()),
                                     )
@@ -8078,7 +8073,7 @@ impl GalerWorkstationView {
                         .bg(to_gpui_rgba(pal.bg))
                         .border_1()
                         .border_color(to_gpui_rgba(pal.border_faint))
-                        .font_family("Consolas")
+                        .font_family(crate::MONO_FONT)
                         .text_size(px(10.0))
                         .text_color(to_gpui_rgba(pal.fg_soft))
                         .child(format!(
@@ -8327,7 +8322,7 @@ impl GalerWorkstationView {
                 .gap(px(2.0))
                 .px(px(9.0))
                 .pb(px(8.0))
-                .font_family("Consolas")
+                .font_family(crate::MONO_FONT)
                 .text_size(px(9.5));
             for line in self.pine_logs.iter().rev().take(6).rev() {
                 log_rows = log_rows.child(
@@ -8406,7 +8401,7 @@ impl GalerWorkstationView {
                     .child("Main chart")
                     .child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::MONO_FONT)
                             .text_size(px(10.0))
                             .text_color(to_gpui_rgba(pal.quant_text))
                             .child(sym_lbl),
@@ -8802,7 +8797,7 @@ impl GalerWorkstationView {
             .flex_col()
             .p(px(9.0))
             .gap(px(4.0))
-            .font_family("Consolas")
+            .font_family(crate::MONO_FONT)
             .overflow_hidden();
 
         for (k, v, col_opt) in rows {
@@ -8855,7 +8850,7 @@ impl GalerWorkstationView {
                     .bg(to_gpui_rgba(pal.surface_elev))
                     .border_1()
                     .border_color(to_gpui_rgba(pal.border))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
@@ -8930,7 +8925,7 @@ impl GalerWorkstationView {
                     .flex()
                     .justify_between()
                     .px(px(5.0))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(9.5))
                     .text_color(to_gpui_rgba(pal.fg_muted))
                     .child("Sym")
@@ -8975,7 +8970,7 @@ impl GalerWorkstationView {
                     .py(px(4.0))
                     .rounded(px(4.0))
                     .bg(to_gpui_rgba(pal.surface_elev))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(9.5))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -9079,18 +9074,33 @@ impl GalerWorkstationView {
     ) -> impl IntoElement + use<> {
         let active_range = self.engine.workspace.active_range.as_str();
         let quant_open = self.engine.workspace.quant_chat_open;
+        let tz_offset_mins = self
+            .engine
+            .workspace
+            .chart_settings
+            .appearance
+            .timezone_offset_mins;
+        let tz_label = crate::state::TIMEZONE_PRESETS
+            .iter()
+            .find(|(_, _, _, off)| *off == tz_offset_mins)
+            .map_or_else(
+                || self.engine.workspace.chart_settings.appearance.timezone_label(),
+                |(_, short, _, _)| (*short).to_owned(),
+            );
         let utc_secs = (self
             .engine
             .quotes
             .values()
             .next()
             .map_or(34_484, |q| q.timestamp_ms / 1_000))
+        .saturating_add(i64::from(tz_offset_mins).saturating_mul(60))
         .rem_euclid(86_400);
         let clock = format!(
-            "{:02}:{:02}:{:02} UTC",
+            "{:02}:{:02}:{:02} {}",
             utc_secs / 3_600,
             (utc_secs % 3_600) / 60,
-            utc_secs % 60
+            utc_secs % 60,
+            tz_label
         );
 
         let mut bar = div()
@@ -9171,6 +9181,39 @@ impl GalerWorkstationView {
             );
         }
 
+        bar = bar.child(
+            div()
+                .id("bot-goto-date-btn")
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .bg(to_gpui_rgba(
+                    if self.active_popover == Some(PopoverKind::GoToDateModal) {
+                        pal.selected_bg
+                    } else {
+                        pal.bg
+                    },
+                ))
+                .border_1()
+                .border_color(to_gpui_rgba(pal.border_faint))
+                .text_size(px(11.0))
+                .text_color(to_gpui_rgba(pal.fg_soft))
+                .hover(move |s| s.text_color(to_gpui_rgba(pal.fg_bright)))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_popover(
+                            PopoverKind::GoToDateModal,
+                            Some(InputTarget::GoToDate),
+                            cx,
+                        );
+                    }),
+                )
+                .child("Go to…"),
+        );
+
         let active_scale_mode = self.active_cell_scale_mode();
         let mut scale_strip = div().flex().items_center().gap(px(3.0));
         for (s_idx, mode) in PriceScaleMode::ALL.into_iter().enumerate() {
@@ -9188,7 +9231,7 @@ impl GalerWorkstationView {
                     } else {
                         pal.bg
                     }))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.0))
                     .font_weight(if sel {
                         FontWeight::SEMIBOLD
@@ -9204,6 +9247,22 @@ impl GalerWorkstationView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if mode == PriceScaleMode::Linear {
+                                let cell_idx = this
+                                    .engine
+                                    .workspace
+                                    .active_tab()
+                                    .map_or(0, |t| t.active_cell);
+                                this.auto_scale_by_cell.insert(cell_idx, true);
+                                this.manual_y_range_by_cell.remove(&cell_idx);
+                                this.dispatch_command(
+                                    "chart:updateSettings",
+                                    json!({ "key": "autoScale", "value": true }),
+                                    cx,
+                                );
+                                this.dispatch_command("chart:setYZoom", json!({ "zoom": 1.0 }), cx);
+                            }
                             this.set_active_cell_scale_mode(mode, cx);
                         }),
                     )
@@ -9216,10 +9275,29 @@ impl GalerWorkstationView {
             .child(div().w(px(1.0)).h(px(14.0)).bg(to_gpui_rgba(pal.chrome_line)))
             .child(
                 div()
-                    .font_family("Consolas")
+                    .id("bot-tz-btn")
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(to_gpui_rgba(
+                        if self.active_popover == Some(PopoverKind::TimezoneMenu) {
+                            pal.selected_bg
+                        } else {
+                            pal.bg
+                        },
+                    ))
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_gpui_rgba(pal.fg_bright))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            toggle_popover(this, PopoverKind::TimezoneMenu, cx);
+                        }),
+                    )
                     .child(clock),
             )
     }
@@ -9290,7 +9368,7 @@ impl GalerWorkstationView {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .text_size(px(10.5))
                     .child(
                         div()
@@ -9457,7 +9535,7 @@ impl GalerWorkstationView {
                                         .py(px(2.0))
                                         .rounded(px(4.0))
                                         .bg(to_gpui_rgba(pal.surface_elev))
-                                        .font_family("Consolas")
+                                        .font_family(crate::MONO_FONT)
                                         .text_size(px(10.0))
                                         .text_color(to_gpui_rgba(if t.delta >= 0.0 {
                                             pal.up
@@ -9594,7 +9672,7 @@ impl GalerWorkstationView {
                                         )
                                         .child(
                                             div()
-                                                .font_family("Consolas")
+                                                .font_family(crate::MONO_FONT)
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(to_gpui_rgba(
@@ -9615,7 +9693,7 @@ impl GalerWorkstationView {
                                 .min_h(px(0.0))
                                 .overflow_y_scroll()
                                 .gap(px(2.5))
-                                .font_family("Consolas")
+                                .font_family(crate::MONO_FONT)
                                 .text_size(px(10.0));
                             if !bt.trade_records.is_empty() {
                                 for rec in bt.trade_records.iter().rev() {
@@ -9691,7 +9769,7 @@ impl GalerWorkstationView {
                     .gap(px(4.0))
                     .h_full()
                     .overflow_y_scroll()
-                    .font_family("Consolas");
+                    .font_family(crate::MONO_FONT);
                 let open_pos: Vec<_> = self
                     .engine
                     .router
@@ -9929,7 +10007,7 @@ impl GalerWorkstationView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .font_family("Consolas")
+                    .font_family(crate::MONO_FONT)
                     .child(
                         div()
                             .flex()

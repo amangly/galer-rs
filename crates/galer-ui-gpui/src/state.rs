@@ -40,7 +40,51 @@ pub enum PopoverKind {
     ProviderSignInMenu(String),
     /// T3-style GitHub Releases Auto-Update popover anchored under the topbar update pill.
     UpdatePopover,
+    /// TradingView `Alt+G` Go-To Date & Timestamp jump modal.
+    GoToDateModal,
+    /// TradingView bottom-bar Timezone selector popover (`UTC`, `NY`, `LDN`, `TYO`, `SGP`, `FRA`).
+    TimezoneMenu,
+    /// TradingView price-axis hover `+` quick-action menu (`Add Alert`, `Buy Limit`, `Sell Limit`).
+    PriceAxisActionMenu,
 }
+
+impl PopoverKind {
+    /// Returns `true` for large modal dialogs that dim the workstation and strictly isolate
+    /// mouse-wheel scroll, drag, and pointer interactions from the chart canvas behind them.
+    pub const fn is_modal(&self) -> bool {
+        matches!(
+            self,
+            Self::SymbolSearch
+                | Self::CompareSymbol
+                | Self::IndicatorsModal
+                | Self::ChartSettingsModal
+                | Self::ConnectAgentModal
+                | Self::WorkflowsModal
+                | Self::CommandPalette
+                | Self::GoToDateModal
+        )
+    }
+}
+
+/// Drag-zoom selection rectangle for the TradingView Magnifier Zoom-In mode.
+#[derive(Debug, Clone, Copy)]
+pub struct ZoomBoxRect {
+    pub cell_idx: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+/// Supported TradingView chart display timezone presets `(id, short_label, full_label, offset_mins)`.
+pub const TIMEZONE_PRESETS: [(&str, &str, &str, i32); 6] = [
+    ("utc", "UTC", "UTC (Coordinated Universal Time)", 0),
+    ("ny", "UTC-5 NY", "New York (UTC-5)", -300),
+    ("ldn", "UTC+0 LDN", "London (UTC+0)", 0),
+    ("fra", "UTC+1 FRA", "Frankfurt (UTC+1)", 60),
+    ("sgp", "UTC+8 SGP", "Singapore / Hong Kong (UTC+8)", 480),
+    ("tyo", "UTC+9 TYO", "Tokyo (UTC+9)", 540),
+];
 
 /// Which editable text input currently holds keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,6 +132,7 @@ pub enum InputTarget {
     IndicatorSlowPeriod,
     IndicatorSignalPeriod,
     IndicatorStdDev,
+    GoToDate,
 }
 
 /// Active sub-view inside the T3-style Agentic Quant control panel.
@@ -436,6 +481,7 @@ pub struct InputStore {
     pub carets: BTreeMap<InputTarget, usize>,
     pub select_all_active: BTreeMap<InputTarget, bool>,
     pub undo_stacks: BTreeMap<InputTarget, Vec<String>>,
+    pub redo_stacks: BTreeMap<InputTarget, Vec<String>>,
     pub prompt_history: Vec<String>,
     pub prompt_history_idx: Option<usize>,
     pub prompt_draft_before_history: String,
@@ -460,6 +506,7 @@ impl Default for InputStore {
             carets: BTreeMap::new(),
             select_all_active: BTreeMap::new(),
             undo_stacks: BTreeMap::new(),
+            redo_stacks: BTreeMap::new(),
             prompt_history: Vec::new(),
             prompt_history_idx: None,
             prompt_draft_before_history: String::new(),
@@ -510,6 +557,9 @@ impl InputStore {
         if stack.len() > 64 {
             let excess = stack.len().saturating_sub(64);
             let _ = stack.drain(0..excess);
+        }
+        if let Some(redo) = self.redo_stacks.get_mut(&target) {
+            redo.clear();
         }
     }
 
@@ -606,8 +656,33 @@ impl InputStore {
         let Some(prev) = self.undo_stacks.get_mut(&target).and_then(Vec::pop) else {
             return false;
         };
+        let current = self.get(target).to_owned();
+        let redo_stack = self.redo_stacks.entry(target).or_default();
+        redo_stack.push(current);
+        if redo_stack.len() > 64 {
+            let excess = redo_stack.len().saturating_sub(64);
+            let _ = redo_stack.drain(0..excess);
+        }
         let len = prev.len();
         self.buffers.insert(target, prev);
+        self.carets.insert(target, len);
+        self.select_all_active.insert(target, false);
+        true
+    }
+
+    pub fn redo(&mut self, target: InputTarget) -> bool {
+        let Some(next) = self.redo_stacks.get_mut(&target).and_then(Vec::pop) else {
+            return false;
+        };
+        let current = self.get(target).to_owned();
+        let undo_stack = self.undo_stacks.entry(target).or_default();
+        undo_stack.push(current);
+        if undo_stack.len() > 64 {
+            let excess = undo_stack.len().saturating_sub(64);
+            let _ = undo_stack.drain(0..excess);
+        }
+        let len = next.len();
+        self.buffers.insert(target, next);
         self.carets.insert(target, len);
         self.select_all_active.insert(target, false);
         true
