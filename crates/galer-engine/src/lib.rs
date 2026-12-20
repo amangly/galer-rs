@@ -1639,6 +1639,7 @@ impl GalerEngine {
     ) -> (Vec<AlertEvent>, Vec<ExecutionReceipt>) {
         let key = (instrument.as_str().to_owned(), timeframe.seconds);
         let was_offline = self.is_offline_feed();
+        let was_live_series = self.live_series_keys.contains(&key);
         let tf_ms = i64::from(timeframe.seconds).saturating_mul(1_000).max(1_000);
         let bucket_ms = bar.time_ms - bar.time_ms.rem_euclid(tf_ms);
         {
@@ -1646,6 +1647,14 @@ impl GalerEngine {
                 .series_cache
                 .entry(key.clone())
                 .or_insert_with(|| BarSeries::new(instrument.clone(), timeframe));
+            let mock_discontinuity = !was_live_series
+                && series.last().is_some_and(|last| {
+                    bucket_ms < last.time_ms
+                        || bucket_ms.saturating_sub(last.time_ms) > tf_ms.saturating_mul(64)
+                });
+            if mock_discontinuity {
+                *series = BarSeries::new(instrument.clone(), timeframe);
+            }
             let is_sub_bar = bucket_ms != bar.time_ms;
             if is_sub_bar {
                 if let Some(last) = series.last() {
@@ -1986,8 +1995,11 @@ impl GalerEngine {
                     let _ = series.push(next_bar);
                     candle_updated = true;
                 }
-            } else if bucket_ms >= last.time_ms.saturating_sub(tf_ms) {
-                // In-place update of the active forming candle
+            } else if bucket_ms >= last.time_ms.saturating_sub(tf_ms)
+                && bucket_ms <= last.time_ms.saturating_add(tf_ms)
+            {
+                // In-place update of the active forming candle (bounded to +/-1 bar so a
+                // 2026 live trade never overwrites an unhydrated 2025 offline mock candle).
                 let hi = last.high.max(sum.high).max(sum.close);
                 let lo = last.low.min(sum.low).min(sum.close);
                 let vol = (last.volume + sum.total_volume.max(0.0)).max(0.0);
@@ -7379,5 +7391,52 @@ mod tests {
         let rst_val = engine.dispatch("shadow:reset", json!({})).unwrap();
         assert_eq!(rst_val.get("cleared").and_then(Value::as_u64), Some(2));
         assert!(engine.shadow_ledger.records.is_empty());
+    }
+
+    #[test]
+    fn ws_bar_and_trade_batch_never_corrupt_offline_mock_seed_with_live_ticks() {
+        let mut engine = GalerEngine::new_seeded().unwrap();
+        let btc = InstrumentId::new("BINANCE:BTCUSDT").unwrap();
+        let key = (btc.as_str().to_owned(), Timeframe::M15.seconds);
+        let mock_last = engine.series_cache.get(&key).unwrap().last().unwrap();
+        assert!(!engine.has_live_series(&btc, Timeframe::M15));
+
+        // 1. A 2026 live trade batch arriving before REST klines MUST NOT overwrite the 2025 mock candle
+        //    or falsely mark the mock series as live, while still updating the live quote price.
+        let live_ts_2026 = mock_last.time_ms + 365 * 86_400_000_i64;
+        let _ = engine.ingest_ws_trade_batch(
+            &btc,
+            Timeframe::M15,
+            &[],
+            Some(&TradeBatchSummary {
+                instrument: btc.clone(),
+                high: 47_050.0,
+                low: 46_950.0,
+                close: 47_000.0,
+                total_volume: 1.25,
+                last_timestamp_ms: live_ts_2026,
+                trade_count: 4,
+            }),
+            false,
+        );
+        let after_trade = engine.series_cache.get(&key).unwrap().last().unwrap();
+        assert_eq!(after_trade.time_ms, mock_last.time_ms);
+        assert!((after_trade.close - mock_last.close).abs() < 1e-6);
+        assert!(!engine.has_live_series(&btc, Timeframe::M15));
+        assert!((engine.quotes.get(btc.as_str()).unwrap().last - 47_000.0).abs() < 1e-6);
+
+        // 2. A 2026 live @kline_ arriving on top of a 2025 mock seed MUST replace the mock series
+        //    cleanly (len == 1) rather than appending a $47k bar onto 240 mock $94k bars.
+        let live_bar_ts = live_ts_2026 - live_ts_2026.rem_euclid(900_000);
+        let live_bar = Bar::new(live_bar_ts, 46_980.0, 47_080.0, 46_920.0, 47_050.0, 12.5).unwrap();
+        let _ = engine.ingest_ws_bar_closed(&btc, Timeframe::M15, live_bar, false);
+        let live_series = engine.series_cache.get(&key).unwrap();
+        assert_eq!(
+            live_series.len(),
+            1,
+            "mock 2025 candles must be replaced cleanly on live WS discontinuity"
+        );
+        assert_eq!(live_series.last().unwrap().time_ms, live_bar_ts);
+        assert!(engine.has_live_series(&btc, Timeframe::M15));
     }
 }

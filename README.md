@@ -32,7 +32,7 @@
 
 ### Installer (recommended)
 
-Download `GALER-Setup-0.1.5-x64.exe` from the [latest release](https://github.com/amangly/galer-rs/releases/latest) and run it. It installs to `%LOCALAPPDATA%\Programs\GALER` without administrator privileges, adds an entry in Windows Installed Apps for clean removal, and creates Start Menu and Desktop shortcuts. Existing installs check GitHub Releases automatically (falling back to direct release redirects if `api.github.com` rate-limits), verify `SHA256SUMS.txt` before installing, and offer an in-app update button when a new version ships.
+Download `GALER-Setup-0.1.6-x64.exe` from the [latest release](https://github.com/amangly/galer-rs/releases/latest) and run it. It installs to `%LOCALAPPDATA%\Programs\GALER` without administrator privileges, adds an entry in Windows Installed Apps for clean removal, and creates Start Menu and Desktop shortcuts. Existing installs check GitHub Releases automatically (falling back to direct release redirects if `api.github.com` rate-limits), verify `SHA256SUMS.txt` before installing, and offer an in-app update button when a new version ships.
 
 ### PowerShell
 
@@ -50,7 +50,7 @@ Uninstall at any time:
 
 ### Portable zip
 
-Download `GALER-0.1.5-windows-x64-portable.zip` from the [latest release](https://github.com/amangly/galer-rs/releases/latest), unzip it anywhere, and launch `galer-desktop.exe`.
+Download `GALER-0.1.6-windows-x64-portable.zip` from the [latest release](https://github.com/amangly/galer-rs/releases/latest), unzip it anywhere, and launch `galer-desktop.exe`.
 
 ## macOS (Build from Source)
 
@@ -64,7 +64,7 @@ cd galer-rs
 chmod +x packaging/macos/build-macos.sh && ./packaging/macos/build-macos.sh
 ```
 
-The script generates `GALER.icns` from `assets/galer-logo.png`, compiles release binaries for `galer-desktop` and `galer-cli`, ad-hoc signs `dist/GALER.app`, and writes `dist/GALER-0.1.5-macos-<arch>.dmg` and `dist/SHA256SUMS-macos.txt`. Pass `--universal` (with both `aarch64-apple-darwin` and `x86_64-apple-darwin` rustup targets installed) to package a universal binary, or run directly without packaging:
+The script generates `GALER.icns` from `assets/galer-logo.png`, compiles release binaries for `galer-desktop` and `galer-cli`, ad-hoc signs `dist/GALER.app`, and writes `dist/GALER-0.1.6-macos-<arch>.dmg` and `dist/SHA256SUMS-macos.txt`. Pass `--universal` (with both `aarch64-apple-darwin` and `x86_64-apple-darwin` rustup targets installed) to package a universal binary, or run directly without packaging:
 
 ```bash
 cargo run --release -p galer-desktop
@@ -102,7 +102,7 @@ cargo test --workspace
 Build the Windows installer and portable zip locally (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
-.\packaging\windows\build-release.ps1 -Version 0.1.5
+.\packaging\windows\build-release.ps1 -Version 0.1.6
 ```
 
 ## License

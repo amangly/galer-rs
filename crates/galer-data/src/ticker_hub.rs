@@ -1,6 +1,6 @@
 use crate::stream::{
-    MarketSession, configure_low_latency_socket, is_crypto_or_perp_instrument,
-    stream_normalize_binance_symbol,
+    MarketSession, WS_CONNECT_TIMEOUT, configure_low_latency_socket, connect_ws_with_timeout,
+    is_crypto_or_perp_instrument, stream_normalize_binance_symbol,
 };
 use crate::yahoo_ws::{
     YAHOO_WS_URLS, YahooPricingData, decode_yahoo_pricing_protobuf, decode_yahoo_ws_message,
@@ -18,11 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::Message;
 
-const BINANCE_MINI_TICKER_URLS: [&str; 3] = [
+const BINANCE_MINI_TICKER_URLS: [&str; 4] = [
+    "wss://data-stream.binance.vision:443/ws/!miniTicker@arr",
+    "wss://data-stream.binance.vision:9443/ws/!miniTicker@arr",
     "wss://stream.binance.com:9443/ws/!miniTicker@arr",
     "wss://stream.binance.com:443/ws/!miniTicker@arr",
-    "wss://data-stream.binance.vision:9443/ws/!miniTicker@arr",
 ];
+static PREFERRED_MINI_TICKER_HOST: AtomicUsize = AtomicUsize::new(0);
 
 const RECONNECT_SLICE_MS: u64 = 50;
 const INITIAL_BACKOFF_MS: u64 = 150;
@@ -260,17 +262,20 @@ fn spawn_binance_mini_ticker_worker(
     let _ = std::thread::Builder::new()
         .name("galer-hub-binance".to_owned())
         .spawn(move || {
-            let mut host_idx: usize = 0;
+            let mut host_idx: usize =
+                PREFERRED_MINI_TICKER_HOST.load(Ordering::Relaxed) % BINANCE_MINI_TICKER_URLS.len();
             let mut backoff_ms = INITIAL_BACKOFF_MS;
 
             while !stop.load(Ordering::Acquire) {
+                let active_idx = host_idx % BINANCE_MINI_TICKER_URLS.len();
                 let url = BINANCE_MINI_TICKER_URLS
-                    .get(host_idx % BINANCE_MINI_TICKER_URLS.len())
+                    .get(active_idx)
                     .copied()
-                    .unwrap_or("wss://stream.binance.com:9443/ws/!miniTicker@arr");
+                    .unwrap_or("wss://data-stream.binance.vision:443/ws/!miniTicker@arr");
 
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _)) => {
+                        PREFERRED_MINI_TICKER_HOST.store(active_idx, Ordering::Relaxed);
                         configure_low_latency_socket(socket.get_mut());
                         backoff_ms = INITIAL_BACKOFF_MS;
                         connected.store(true, Ordering::Release);
@@ -370,7 +375,7 @@ fn spawn_yahoo_hub_worker(
                     .copied()
                     .unwrap_or("wss://streamer.finance.yahoo.com/");
 
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _)) => {
                         configure_low_latency_socket(socket.get_mut());
                         backoff_ms = INITIAL_BACKOFF_MS;

@@ -1,5 +1,6 @@
 use crate::stream::{
-    LiveStreamEvent, MarketSession, StreamTelemetry, configure_low_latency_socket,
+    LiveStreamEvent, MarketSession, StreamTelemetry, WS_CONNECT_TIMEOUT,
+    configure_low_latency_socket, connect_ws_with_timeout,
 };
 use crate::now_ms;
 use galer_types::InstrumentId;
@@ -770,7 +771,7 @@ pub fn start_yahoo_ws(initial_tickers: Vec<String>) -> Option<YahooWsHandle> {
                     .copied()
                     .unwrap_or("wss://streamer.finance.yahoo.com/");
 
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &w_stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _)) => {
                         configure_low_latency_socket(socket.get_mut());
                         backoff_ms = INITIAL_BACKOFF_MS;
@@ -914,7 +915,7 @@ pub(crate) fn spawn_yahoo_stream_for_instrument(
                     .unwrap_or("wss://streamer.finance.yahoo.com/");
                 let connect_started = Instant::now();
 
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _)) => {
                         configure_low_latency_socket(socket.get_mut());
                         let handshake_rtt = connect_started

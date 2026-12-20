@@ -70,7 +70,7 @@ use gpui::{
     prelude::*, px, relative,
 };
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -434,6 +434,15 @@ pub struct GalerWorkstationView {
     historical_fetch_inflight: BTreeSet<(String, u32)>,
     /// `(symbol, tf_secs)` pairs where exchanges returned no older candles.
     historical_exhausted: BTreeSet<(String, u32)>,
+    /// `(symbol, tf_secs)` pairs currently executing `fetch_live_instrument_snapshot` off-thread
+    /// (prevents piling up duplicate blocking HTTP jobs on GPUI's background executor pool).
+    live_sync_inflight: RefCell<BTreeSet<(String, u32)>>,
+    /// Guard preventing overlapping batch Watchlist/Screener quote refreshes.
+    multi_quotes_sync_inflight: Cell<bool>,
+    /// Guard preventing overlapping secondary-venue L2 REST polls.
+    secondary_venues_sync_inflight: Cell<bool>,
+    /// Consecutive empty secondary-venue REST polls (drives adaptive backoff when venues are blocked).
+    secondary_venues_fail_streak: Cell<u8>,
     /// T3-style GitHub Releases desktop auto-update status.
     pub update_status: UpdateStatus,
     /// Release version explicitly dismissed by the user in this session.
@@ -772,6 +781,10 @@ impl GalerWorkstationView {
             active_watchlist_idx: 0,
             historical_fetch_inflight: BTreeSet::new(),
             historical_exhausted: BTreeSet::new(),
+            live_sync_inflight: RefCell::new(BTreeSet::new()),
+            multi_quotes_sync_inflight: Cell::new(false),
+            secondary_venues_sync_inflight: Cell::new(false),
+            secondary_venues_fail_streak: Cell::new(0),
             update_status: UpdateStatus::Idle,
             update_dismissed_version: None,
             last_update_check_at: None,
@@ -2898,6 +2911,10 @@ impl GalerWorkstationView {
         if self.offline_mode {
             return;
         }
+        let inflight_key = (sym.as_str().to_owned(), tf.seconds);
+        if !self.live_sync_inflight.borrow_mut().insert(inflight_key.clone()) {
+            return;
+        }
         cx.spawn(async move |weak, cx| {
             let sym_bg = sym.clone();
             let snap = cx
@@ -2905,6 +2922,7 @@ impl GalerWorkstationView {
                 .spawn(async move { fetch_live_instrument_snapshot(&sym_bg, tf, 240) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                this.live_sync_inflight.borrow_mut().remove(&inflight_key);
                 if snap.live {
                     let src = snap.source_label.clone();
                     let sym_key = sym.as_str().to_owned();
@@ -2999,6 +3017,7 @@ impl GalerWorkstationView {
     ) {
         if sym_changed {
             self.clear_cached_route_plan();
+            self.secondary_venues_fail_streak.set(0);
         }
         if !self.offline_mode && self.live_streaming {
             if sym_changed || sync_all_visible {
@@ -3051,22 +3070,24 @@ impl GalerWorkstationView {
     /// Forex + Commodities + Bonds) off-thread so Watchlist, Screener, and Multi-Pane charts
     /// start 100% live immediately and newly added tickers never freeze at `100.0`.
     pub fn trigger_multi_market_quotes_sync(&self, cx: &mut Context<Self>) {
-        if self.offline_mode {
+        if self.offline_mode || self.multi_quotes_sync_inflight.get() {
             return;
         }
         let syms = self.engine.all_watched_symbols();
         if syms.is_empty() {
             return;
         }
+        self.multi_quotes_sync_inflight.set(true);
         cx.spawn(async move |weak, cx| {
             let live_quotes = cx
                 .background_executor()
                 .spawn(async move { fetch_live_multi_market_quotes(&syms) })
                 .await;
-            if live_quotes.is_empty() {
-                return;
-            }
             let _ = weak.update(cx, |this, cx| {
+                this.multi_quotes_sync_inflight.set(false);
+                if live_quotes.is_empty() {
+                    return;
+                }
                 let (alerts, fills) = this.engine.ingest_live_multi_quotes(&live_quotes);
                 if !fills.is_empty() {
                     this.status_banner = format!("Auto-filled {} resting/bracket order(s)", fills.len());
@@ -3258,21 +3279,26 @@ impl GalerWorkstationView {
     /// Refreshes secondary L2 exchange books (OKX, Bybit, Kraken) off-thread without touching
     /// Binance's real-time 100ms WebSocket candles or book.
     pub fn trigger_secondary_venues_sync(&self, cx: &mut Context<Self>) {
-        if self.offline_mode {
+        if self.offline_mode || self.secondary_venues_sync_inflight.get() {
             return;
         }
         let Some(sym) = self.engine.active_symbol() else {
             return;
         };
+        self.secondary_venues_sync_inflight.set(true);
         cx.spawn(async move |weak, cx| {
             let books = cx
                 .background_executor()
                 .spawn(async move { fetch_live_secondary_venue_books(&sym, 16) })
                 .await;
-            if books.is_empty() {
-                return;
-            }
             let _ = weak.update(cx, |this, cx| {
+                this.secondary_venues_sync_inflight.set(false);
+                if books.is_empty() {
+                    let next = this.secondary_venues_fail_streak.get().saturating_add(1);
+                    this.secondary_venues_fail_streak.set(next);
+                    return;
+                }
+                this.secondary_venues_fail_streak.set(0);
                 this.engine.ingest_ws_secondary_books(books);
                 cx.notify();
             });
@@ -4082,10 +4108,36 @@ impl GalerWorkstationView {
                                     .is_none_or(is_crypto_instrument);
                                 if ws_connected {
                                     if active_is_crypto {
-                                        // WebSocket drives active crypto 5-venue depth + candles;
-                                        // keep REST backup depth fresh every 4s for any venue not yet pushed!
-                                        if sec.is_multiple_of(4) {
+                                        // WebSocket drives active crypto depth + candles;
+                                        // adaptively back off REST secondary-venue polls if those venues
+                                        // are blocked on the user's network so background threads stay free.
+                                        let sec_interval: u64 =
+                                            match this.secondary_venues_fail_streak.get() {
+                                                0 => 4,
+                                                1..=2 => 16,
+                                                _ => 48,
+                                            };
+                                        if sec.is_multiple_of(sec_interval) {
                                             this.trigger_secondary_venues_sync(cx);
+                                        }
+                                        // If WS connected before REST historical candles hydrated (or REST
+                                        // failed transiently), keep retrying historical hydration every 8s.
+                                        if sec.is_multiple_of(8)
+                                            && let Some(active_sym) = this.engine.active_symbol()
+                                        {
+                                            let active_tf = this.engine.active_timeframe();
+                                            let active_key =
+                                                (active_sym.as_str().to_owned(), active_tf.seconds);
+                                            let bar_len = this
+                                                .engine
+                                                .series_cache
+                                                .get(&active_key)
+                                                .map_or(0, galer_series::BarSeries::len);
+                                            if !this.live_synced_series.contains(&active_key)
+                                                || bar_len < 20
+                                            {
+                                                this.trigger_visible_cells_live_sync(cx);
+                                            }
                                         }
                                     } else if sec.is_multiple_of(45) {
                                         // Yahoo Live WS drives sub-second TradFi/FX/Commodity ticks;

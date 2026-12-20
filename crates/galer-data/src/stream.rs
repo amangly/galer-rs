@@ -18,21 +18,29 @@ use tungstenite::{Message, WebSocket};
 
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(50);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const RECONNECT_SLICE_MS: u64 = 50;
 const INITIAL_BACKOFF_MS: u64 = 150;
 const MAX_BACKOFF_MS: u64 = 2_500;
+const SECONDARY_MAX_BACKOFF_MS: u64 = 15_000;
 const MAX_DRAIN_EVENTS: usize = 4_096;
 const MAX_COALESCED_TAPE_TRADES: usize = 32;
 
-const BINANCE_WS_HOSTS: [&str; 3] = [
+const BINANCE_WS_HOSTS: [&str; 4] = [
+    "wss://data-stream.binance.vision:443/stream?streams=",
+    "wss://data-stream.binance.vision:9443/stream?streams=",
     "wss://stream.binance.com:9443/stream?streams=",
     "wss://stream.binance.com:443/stream?streams=",
-    "wss://data-stream.binance.vision:9443/stream?streams=",
 ];
-const BINANCE_PERP_WS_HOSTS: [&str; 2] = [
+const BINANCE_PERP_WS_HOSTS: [&str; 3] = [
     "wss://fstream.binance.com/stream?streams=",
     "wss://fstream.binance.com:443/stream?streams=",
+    "wss://data-stream.binance.vision:443/stream?streams=",
 ];
+static PREFERRED_BINANCE_WS_HOST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static PREFERRED_BINANCE_PERP_WS_HOST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 const BYBIT_SPOT_WS_URL: &str = "wss://stream.bybit.com/v5/public/spot";
 const OKX_PUBLIC_WS_URL: &str = "wss://ws.okx.com:8443/ws/v5/public";
 const KRAKEN_V2_WS_URL: &str = "wss://ws.kraken.com/v2";
@@ -797,6 +805,118 @@ pub fn binance_combined_stream_url(
     Some((sym_upper, format!("{primary_host}{streams}")))
 }
 
+/// Parses `(is_tls, host, port)` from a `ws://` or `wss://` URL without unsafe code or panics.
+pub(crate) fn parse_ws_host_port(url: &str) -> Option<(bool, String, u16)> {
+    let (is_tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
+        (true, r)
+    } else {
+        (false, url.strip_prefix("ws://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if is_tls { 443 } else { 80 };
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if let Some(port_str) = tail.strip_prefix(':') {
+            port_str.parse::<u16>().ok()?
+        } else {
+            default_port
+        };
+        return Some((is_tls, host.to_owned(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some((is_tls, host.to_owned(), port));
+    }
+    Some((is_tls, authority.to_owned(), default_port))
+}
+
+/// Connects to a WebSocket endpoint with a strict TCP + TLS handshake timeout (`timeout`) and
+/// early cancellation via `stop`, preventing Windows' 21-second TCP SYN hang on blocked hosts.
+pub(crate) fn connect_ws_with_timeout(
+    url: &str,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<
+    (
+        WebSocket<MaybeTlsStream<TcpStream>>,
+        tungstenite::handshake::client::Response,
+    ),
+    String,
+> {
+    use std::net::ToSocketAddrs;
+
+    if stop.load(Ordering::Acquire) {
+        return Err("stopped".to_owned());
+    }
+    let (is_tls, host, port) =
+        parse_ws_host_port(url).ok_or_else(|| format!("invalid websocket url: {url}"))?;
+    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("dns resolve failed for {host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {host}:{port}"));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut connected_tcp: Option<TcpStream> = None;
+    let mut last_err = String::new();
+    // Prefer IPv4 first on dual-stack hosts, bounded to a tight shared deadline.
+    let mut ordered_addrs = Vec::with_capacity(addrs.len());
+    for a in &addrs {
+        if a.is_ipv4() {
+            ordered_addrs.push(*a);
+        }
+    }
+    for a in &addrs {
+        if a.is_ipv6() {
+            ordered_addrs.push(*a);
+        }
+    }
+    for addr in ordered_addrs.into_iter().take(4) {
+        if stop.load(Ordering::Acquire) {
+            return Err("stopped".to_owned());
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            last_err = format!("connect deadline exceeded for {host}:{port}");
+            break;
+        };
+        let attempt_timeout = remaining.min(Duration::from_millis(1_500)).max(Duration::from_millis(200));
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(tcp) => {
+                connected_tcp = Some(tcp);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    let tcp = connected_tcp.ok_or_else(|| {
+        if last_err.is_empty() {
+            format!("tcp connect failed for {host}:{port}")
+        } else {
+            format!("tcp connect failed for {host}:{port}: {last_err}")
+        }
+    })?;
+
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    let _ = is_tls;
+    tungstenite::client_tls(url, tcp).map_err(|e| e.to_string())
+}
+
 pub(crate) fn configure_low_latency_socket(stream: &mut MaybeTlsStream<TcpStream>) {
     let apply = |tcp: &TcpStream| {
         let _ = tcp.set_nodelay(true);
@@ -929,15 +1049,22 @@ pub fn start_live_ws_stream(
     let spawn_res = std::thread::Builder::new()
         .name("galer-ws-rt".to_owned())
         .spawn(move || {
-            let mut host_idx = 0_usize;
+            let preferred_atomic = if is_perp {
+                &PREFERRED_BINANCE_PERP_WS_HOST
+            } else {
+                &PREFERRED_BINANCE_WS_HOST
+            };
+            let mut host_idx = preferred_atomic.load(Ordering::Relaxed) % urls.len().max(1);
             let mut backoff_ms = INITIAL_BACKOFF_MS;
             while !worker_stop.load(Ordering::Acquire) {
+                let active_idx = host_idx % urls.len().max(1);
                 let url = urls
-                    .get(host_idx % urls.len().max(1))
+                    .get(active_idx)
                     .map(String::as_str)
                     .unwrap_or_default();
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &worker_stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _response)) => {
+                        preferred_atomic.store(active_idx, Ordering::Relaxed);
                         configure_low_latency_socket(socket.get_mut());
                         backoff_ms = INITIAL_BACKOFF_MS;
                         worker_telemetry.set_connected(true, None);
@@ -1797,9 +1924,16 @@ fn spawn_secondary_venue_worker(
         .name(thread_name)
         .spawn(move || {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
+            let max_backoff = if emit_connection_status {
+                MAX_BACKOFF_MS
+            } else {
+                SECONDARY_MAX_BACKOFF_MS
+            };
             while !stop.load(Ordering::Acquire) {
                 let connect_started = Instant::now();
-                if let Ok((mut socket, _)) = tungstenite::connect(ws_url) {
+                if let Ok((mut socket, _)) =
+                    connect_ws_with_timeout(ws_url, &stop, WS_CONNECT_TIMEOUT)
+                {
                     configure_low_latency_socket(socket.get_mut());
                     let handshake_rtt = connect_started
                         .elapsed()
@@ -1928,7 +2062,7 @@ fn spawn_secondary_venue_worker(
                     }
                     std::thread::sleep(Duration::from_millis(RECONNECT_SLICE_MS));
                 }
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
             }
         })
         .is_ok()
@@ -2058,15 +2192,18 @@ pub fn start_multi_venue_ws_stream(
     let spawn_res = std::thread::Builder::new()
         .name("galer-ws-binance".to_owned())
         .spawn(move || {
-            let mut host_idx = 0_usize;
+            let mut host_idx =
+                PREFERRED_BINANCE_WS_HOST.load(Ordering::Relaxed) % urls.len().max(1);
             let mut backoff_ms = INITIAL_BACKOFF_MS;
             while !b_stop.load(Ordering::Acquire) {
+                let active_idx = host_idx % urls.len().max(1);
                 let url = urls
-                    .get(host_idx % urls.len().max(1))
+                    .get(active_idx)
                     .map(String::as_str)
                     .unwrap_or_default();
-                match tungstenite::connect(url) {
+                match connect_ws_with_timeout(url, &b_stop, WS_CONNECT_TIMEOUT) {
                     Ok((mut socket, _)) => {
+                        PREFERRED_BINANCE_WS_HOST.store(active_idx, Ordering::Relaxed);
                         configure_low_latency_socket(socket.get_mut());
                         backoff_ms = INITIAL_BACKOFF_MS;
                         b_tel.set_connected(true, None);
@@ -2165,7 +2302,7 @@ mod tests {
         assert_eq!(sym, "BTCUSDT");
         assert_eq!(
             url,
-            "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade/btcusdt@kline_15m/btcusdt@depth20@100ms"
+            "wss://data-stream.binance.vision:443/stream?streams=btcusdt@bookTicker/btcusdt@aggTrade/btcusdt@kline_15m/btcusdt@depth20@100ms"
         );
 
         // Custom intervals subscribe to their largest exact divisor base interval (never hardcoded 15m)
@@ -2807,5 +2944,52 @@ mod tests {
         } else {
             panic!("expected BookTicker");
         }
+    }
+
+    #[test]
+    fn ws_host_port_parser_and_binance_vision_priority_prevent_21s_connect_freezes() {
+        assert_eq!(
+            parse_ws_host_port("wss://data-stream.binance.vision:443/stream?streams=btcusdt@aggTrade"),
+            Some((true, "data-stream.binance.vision".to_owned(), 443))
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://stream.binance.com:9443/ws/!miniTicker@arr"),
+            Some((true, "stream.binance.com".to_owned(), 9443))
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://streamer.finance.yahoo.com/"),
+            Some((true, "streamer.finance.yahoo.com".to_owned(), 443))
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://[::1]:8080/ws"),
+            Some((false, "::1".to_owned(), 8080))
+        );
+        assert_eq!(parse_ws_host_port("https://example.com"), None);
+
+        assert!(
+            BINANCE_WS_HOSTS
+                .first()
+                .is_some_and(|h| h.starts_with("wss://data-stream.binance.vision:443/")),
+            "global unblocked Binance Vision WS mirror must be tried first"
+        );
+        assert!(
+            BINANCE_PERP_WS_HOSTS
+                .iter()
+                .any(|h| h.contains("data-stream.binance.vision")),
+            "perp WS hosts must include Binance Vision failover"
+        );
+
+        let stopped = AtomicBool::new(true);
+        let started = Instant::now();
+        let res = connect_ws_with_timeout(
+            "wss://stream.binance.com:9443/ws/!miniTicker@arr",
+            &stopped,
+            WS_CONNECT_TIMEOUT,
+        );
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "stopped WS dial must abort immediately instead of hanging 21s"
+        );
     }
 }

@@ -272,11 +272,12 @@ pub fn quote_from_series(series: &BarSeries) -> Option<QuoteTick> {
 }
 
 pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    let dur = Duration::from_secs(timeout_secs.max(1));
+    let connect_dur = Duration::from_secs(timeout_secs.clamp(1, 3));
+    let read_dur = Duration::from_secs(timeout_secs.max(1));
     ureq::AgentBuilder::new()
-        .timeout_connect(dur)
-        .timeout_read(dur)
-        .user_agent("galer-rs/0.1")
+        .timeout_connect(connect_dur)
+        .timeout_read(read_dur)
+        .user_agent("Mozilla/5.0 (compatible; GALER/0.1.6)")
         .build()
 }
 
@@ -1032,6 +1033,17 @@ fn parse_yahoo_chart_json(
     BarSeries::from_bars(instrument.clone(), timeframe, trimmed)
 }
 
+/// Official Binance public market-data REST hosts ordered for global reachability.
+/// `data-api.binance.vision` is Binance's official unblocked market-data mirror serving identical
+/// real-time spot klines, depth, aggTrades, and 24h tickers globally.
+pub(crate) const BINANCE_SPOT_API_HOSTS: [&str; 3] = [
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+    "https://api-gcp.binance.com",
+];
+static PREFERRED_BINANCE_SPOT_API_HOST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) fn get_json_with_agent(agent: &ureq::Agent, url: &str, label: &str) -> GalerResult<Value> {
     let resp = agent
         .get(url)
@@ -1040,6 +1052,40 @@ pub(crate) fn get_json_with_agent(agent: &ureq::Agent, url: &str, label: &str) -
         .map_err(|e| GalerError::Network(format!("{label} request failed: {e}")))?;
     resp.into_json::<Value>()
         .map_err(|e| GalerError::Network(format!("{label} json parse failed: {e}")))
+}
+
+/// Fetches a Binance Spot public REST JSON endpoint (`path_and_query`, e.g. `"/api/v3/klines?..."`)
+/// using sticky failover across [`BINANCE_SPOT_API_HOSTS`] so blocked/geo-filtered regions reach
+/// `data-api.binance.vision` immediately without stalling on dead hosts.
+pub(crate) fn get_binance_spot_json_with_agent(
+    agent: &ureq::Agent,
+    path_and_query: &str,
+    label: &str,
+) -> GalerResult<Value> {
+    use std::sync::atomic::Ordering;
+
+    let count = BINANCE_SPOT_API_HOSTS.len();
+    let start = PREFERRED_BINANCE_SPOT_API_HOST.load(Ordering::Relaxed) % count;
+    let mut last_err = GalerError::Network(format!("{label}: no Binance spot hosts configured"));
+
+    for offset in 0..count {
+        let idx = (start + offset) % count;
+        let Some(host) = BINANCE_SPOT_API_HOSTS.get(idx).copied() else {
+            continue;
+        };
+        let url = format!("{host}{path_and_query}");
+        match get_json_with_agent(agent, &url, label) {
+            Ok(val) => {
+                PREFERRED_BINANCE_SPOT_API_HOST.store(idx, Ordering::Relaxed);
+                return Ok(val);
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 fn select_coinbase_base_timeframe(target: Timeframe) -> (Timeframe, u32) {
@@ -1190,10 +1236,10 @@ fn fetch_binance_klines_with_agent(
     } else {
         target_limit
     };
-    let url = format!(
-        "https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={fetch_limit}"
+    let path = format!(
+        "/api/v3/klines?symbol={symbol}&interval={interval}&limit={fetch_limit}"
     );
-    let payload = get_json_with_agent(agent, &url, "binance klines")?;
+    let payload = get_binance_spot_json_with_agent(agent, &path, "binance klines")?;
     let base_series = parse_binance_klines_json(instrument, base_tf, &payload)?;
     if factor > 1 {
         let resampled = resample_bar_series(&base_series, timeframe)?;
@@ -1334,10 +1380,14 @@ fn fetch_live_klines_with_source(
             Ok(series) => return Ok((series, "Bybit")),
             Err(e) => e,
         };
-        match fetch_coinbase_klines_with_agent(&agent, instrument, timeframe, limit) {
-            Ok(series) => Ok((series, "Coinbase")),
-            Err(cb_err) => Err(GalerError::Network(format!(
-                "all crypto kline venues failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err}), coinbase=({cb_err})"
+        let cb_err = match fetch_coinbase_klines_with_agent(&agent, instrument, timeframe, limit) {
+            Ok(series) => return Ok((series, "Coinbase")),
+            Err(e) => e,
+        };
+        match fetch_yahoo_klines_with_agent(&agent, instrument, timeframe, limit) {
+            Ok(series) => Ok((series, "Yahoo Finance")),
+            Err(yf_err) => Err(GalerError::Network(format!(
+                "all crypto kline venues failed for {instrument}: binance=({binance_err}), okx=({okx_err}), bybit=({bybit_err}), coinbase=({cb_err}), yahoo=({yf_err})"
             ))),
         }
     } else {
@@ -1671,10 +1721,10 @@ pub fn fetch_candles_around(
                 return Ok(bars);
             }
         }
-        let binance_url = format!(
-            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&startTime={window_start_ms}&endTime={window_end_ms}&limit={fetch_limit}"
+        let binance_path = format!(
+            "/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&startTime={window_start_ms}&endTime={window_end_ms}&limit={fetch_limit}"
         );
-        let binance_err = match get_json_with_agent(&agent, &binance_url, "binance around klines")
+        let binance_err = match get_binance_spot_json_with_agent(&agent, &binance_path, "binance around klines")
             .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
             .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
         {
@@ -1684,10 +1734,10 @@ pub fn fetch_candles_around(
         };
 
         // Fallback to endTime-only Binance query in case startTime predated listing date
-        let binance_end_url = format!(
-            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={window_end_ms}&limit={fetch_limit}"
+        let binance_end_path = format!(
+            "/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={window_end_ms}&limit={fetch_limit}"
         );
-        if let Ok(bars) = get_json_with_agent(&agent, &binance_end_url, "binance around fallback")
+        if let Ok(bars) = get_binance_spot_json_with_agent(&agent, &binance_end_path, "binance around fallback")
             .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
             .and_then(|s| select_bars_around_target(&s, timeframe, target_ms, target_limit))
             && !bars.is_empty()
@@ -1825,10 +1875,10 @@ pub fn fetch_older_candles(
                 return Ok(bars);
             }
         }
-        let binance_url = format!(
-            "https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={end_ms}&limit={fetch_limit}"
+        let binance_path = format!(
+            "/api/v3/klines?symbol={binance_sym}&interval={binance_iv}&endTime={end_ms}&limit={fetch_limit}"
         );
-        let binance_err = match get_json_with_agent(&agent, &binance_url, "binance older klines")
+        let binance_err = match get_binance_spot_json_with_agent(&agent, &binance_path, "binance older klines")
             .and_then(|v| parse_binance_klines_json(instrument, base_tf, &v))
             .and_then(|s| filter_and_resample_older_bars(&s, timeframe, before_ms, target_limit))
         {
@@ -2527,10 +2577,8 @@ pub fn fetch_live_multi_venue_books(
             scope.spawn(|| {
                 let started = Instant::now();
                 let agent = http_agent(4);
-                let url = format!(
-                    "https://api.binance.com/api/v3/depth?symbol={binance_sym}&limit={lvl}"
-                );
-                let payload = get_json_with_agent(&agent, &url, "binance depth")?;
+                let path = format!("/api/v3/depth?symbol={binance_sym}&limit={lvl}");
+                let payload = get_binance_spot_json_with_agent(&agent, &path, "binance depth")?;
                 parse_binance_book_json(instrument, &payload, elapsed_ms_u32(started), now_ms())
             })
         });
@@ -2766,10 +2814,10 @@ pub fn fetch_live_agg_trades(
     let clamped = limit.clamp(1, 500);
     let agent = http_agent(4);
     let binance_sym = normalize_binance_symbol(instrument);
-    let binance_url = format!(
-        "https://api.binance.com/api/v3/aggTrades?symbol={binance_sym}&limit={clamped}"
+    let binance_path = format!(
+        "/api/v3/aggTrades?symbol={binance_sym}&limit={clamped}"
     );
-    let binance_err = match get_json_with_agent(&agent, &binance_url, "binance aggTrades")
+    let binance_err = match get_binance_spot_json_with_agent(&agent, &binance_path, "binance aggTrades")
         .and_then(|v| parse_binance_agg_trades_json(&v))
     {
         Ok(trades) => return Ok(trades),
@@ -2962,8 +3010,8 @@ pub fn fetch_live_24h_quotes(instruments: &[InstrumentId]) -> Vec<QuoteTick> {
             continue;
         };
         let encoded = percent_encode_query_value(&json_array);
-        let url = format!("https://api.binance.com/api/v3/ticker/24hr?symbols={encoded}");
-        if let Ok(payload) = get_json_with_agent(&agent, &url, "binance 24hr ticker")
+        let path = format!("/api/v3/ticker/24hr?symbols={encoded}");
+        if let Ok(payload) = get_binance_spot_json_with_agent(&agent, &path, "binance 24hr ticker")
             && let Ok(mut batch) = parse_binance_24h_tickers_json(instruments, &payload)
         {
             out.append(&mut batch);
@@ -3231,8 +3279,9 @@ fn fetch_or_refresh_binance_pairs() -> Vec<(String, f64)> {
     }
 
     let agent = http_agent(3);
-    let url = "https://api.binance.com/api/v3/ticker/price";
-    if let Ok(payload) = get_json_with_agent(&agent, url, "binance ticker price") {
+    if let Ok(payload) =
+        get_binance_spot_json_with_agent(&agent, "/api/v3/ticker/price", "binance ticker price")
+    {
         let parsed = parse_binance_ticker_prices(&payload);
         if !parsed.is_empty() {
             let mut guard = cache
@@ -6078,5 +6127,14 @@ mod tests {
         let ts = parse_iso_timestamp_ms("2026-12-19T13:20:02Z").unwrap();
         assert_eq!(format_iso_utc_from_ms(ts), "2026-12-19T13:20:02Z");
         assert_eq!(format_iso_utc_from_ms(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn binance_spot_api_hosts_prioritize_global_binance_vision_mirror() {
+        assert_eq!(
+            BINANCE_SPOT_API_HOSTS.first().copied(),
+            Some("https://data-api.binance.vision")
+        );
+        assert!(BINANCE_SPOT_API_HOSTS.contains(&"https://api.binance.com"));
     }
 }

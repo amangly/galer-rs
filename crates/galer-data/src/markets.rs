@@ -1,10 +1,11 @@
 use crate::{
     LiveTickerQuote, MarketSession, classify_headline_sentiment, crypto_base_quote,
     days_from_civil, days_in_month, default_symbol_directory, fetch_crypto_derivatives,
-    fetch_fear_and_greed, format_iso_utc_from_ms, format_relative_age, get_json_with_agent,
-    http_agent, is_binance_perp_instrument, is_crypto_instrument, json_f64, json_i64,
-    normalize_binance_symbol, normalize_coinbase_product_id, normalize_okx_inst_id,
-    normalize_yahoo_symbol, now_ms, percent_encode_query_value,
+    fetch_fear_and_greed, format_iso_utc_from_ms, format_relative_age,
+    get_binance_spot_json_with_agent, get_json_with_agent, http_agent, is_binance_perp_instrument,
+    is_crypto_instrument, json_f64, json_i64, normalize_binance_symbol,
+    normalize_coinbase_product_id, normalize_okx_inst_id, normalize_yahoo_symbol, now_ms,
+    percent_encode_query_value,
 };
 use galer_types::{AssetClass, GalerError, GalerResult, InstrumentId};
 use serde::{Deserialize, Serialize};
@@ -679,13 +680,9 @@ fn fetch_or_refresh_crypto_catalog() -> Vec<CryptoCatalogEntry> {
     std::thread::scope(|scope| {
         let h_bin = scope.spawn(|| {
             let agent = http_agent(3);
-            get_json_with_agent(
-                &agent,
-                "https://api.binance.com/api/v3/ticker/price",
-                "binance catalog",
-            )
-            .map(|v| parse_binance_catalog_json(&v))
-            .unwrap_or_default()
+            get_binance_spot_json_with_agent(&agent, "/api/v3/ticker/price", "binance catalog")
+                .map(|v| parse_binance_catalog_json(&v))
+                .unwrap_or_default()
         });
         let h_cb = scope.spawn(|| {
             let agent = http_agent(3);
@@ -1675,8 +1672,8 @@ fn fetch_crypto_fundamentals(instrument: &InstrumentId, fetched_at_ms: i64) -> L
     std::thread::scope(|scope| {
         let h_ticker = scope.spawn(|| {
             let agent = http_agent(4);
-            let url = format!("https://api.binance.com/api/v3/ticker/24hr?symbol={binance_sym}");
-            get_json_with_agent(&agent, &url, "binance 24hr stats").ok()
+            let path = format!("/api/v3/ticker/24hr?symbol={binance_sym}");
+            get_binance_spot_json_with_agent(&agent, &path, "binance 24hr stats").ok()
         });
         let h_deriv = scope.spawn(|| fetch_crypto_derivatives(instrument.as_str()));
         let h_global = scope.spawn(fetch_coingecko_global_cached);
@@ -3148,11 +3145,12 @@ fn fetch_crypto_multi_quotes(instruments: &[InstrumentId]) -> Vec<LiveMultiQuote
             coinbase_instruments.push(inst.clone());
         } else if is_binance_perp_instrument(inst) {
             perp_instruments.push(inst.clone());
-        } else {
-            let sym = normalize_binance_symbol(inst);
-            if spot_seen.insert(sym.clone()) {
-                spot_syms.push(sym);
-            }
+        }
+        // Always include normalized spot symbol in the single Binance Vision batch call so
+        // perp/Coinbase instruments still receive live quotes if fapi/Coinbase is blocked.
+        let sym = normalize_binance_symbol(inst);
+        if spot_seen.insert(sym.clone()) {
+            spot_syms.push(sym);
         }
     }
 
@@ -3170,9 +3168,9 @@ fn fetch_crypto_multi_quotes(instruments: &[InstrumentId]) -> Vec<LiveMultiQuote
                         continue;
                     };
                     let encoded = percent_encode_query_value(&arr_json);
-                    let url = format!("https://api.binance.com/api/v3/ticker/24hr?symbols={encoded}");
+                    let path = format!("/api/v3/ticker/24hr?symbols={encoded}");
                     if let Ok(Value::Array(rows)) =
-                        get_json_with_agent(&agent, &url, "binance multi 24hr")
+                        get_binance_spot_json_with_agent(&agent, &path, "binance multi 24hr")
                     {
                         for row in rows {
                             let Some(sym) = row.get("symbol").and_then(Value::as_str) else {
